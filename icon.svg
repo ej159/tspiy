@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="100" fill="#1b1b2f"/>
+  <!-- pint glass -->
+  <path d="M166 158 L346 158 L324 404 Q322 420 306 420 L206 420 Q190 420 188 404 Z" fill="#f2a33c"/>
+  <!-- highlight -->
+  <path d="M190 178 L228 178 L214 398 L206 398 Z" fill="#ffc46b" opacity="0.65"/>
+  <!-- foam -->
+  <rect x="160" y="126" width="192" height="42" rx="21" fill="#fdf6e8"/>
+  <circle cx="182" cy="126" r="22" fill="#fdf6e8"/>
+  <circle cx="224" cy="110" r="27" fill="#fdf6e8"/>
+  <circle cx="270" cy="104" r="29" fill="#fdf6e8"/>
+  <circle cx="314" cy="114" r="25" fill="#fdf6e8"/>
+  <circle cx="344" cy="130" r="18" fill="#fdf6e8"/>
+</svg>

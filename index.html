@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>TSPIY — bar crawl planner</title>
+  <meta name="description" content="Plan a bar crawl: pick an area, find pubs, get an efficient route, then navigate it live.">
+  <meta name="theme-color" content="#14141f">
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon.svg">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <header>
+    <h1>TSPIY</h1>
+    <nav class="modes" aria-label="Mode">
+      <button id="mode-planner" class="mode-btn active" type="button">Plan</button>
+      <button id="mode-oncrawl" class="mode-btn" type="button">On the crawl</button>
+    </nav>
+  </header>
+
+  <main>
+    <div id="map" aria-label="Map"></div>
+
+    <section id="panel">
+      <!-- ============ PLANNER ============ -->
+      <div id="planner-view">
+        <div class="card" id="area-card">
+          <h2>1 · Pick an area</h2>
+          <div class="row">
+            <button class="btn" type="button" data-action="draw-poly">Draw polygon</button>
+            <button class="btn" type="button" data-action="draw-circle">Radius</button>
+            <button class="btn ghost" type="button" data-action="clear-area" id="btn-clear-area">Clear</button>
+          </div>
+          <div id="area-status" class="hint"></div>
+          <div id="draw-controls" class="row" hidden>
+            <button class="btn primary" type="button" data-action="finish-draw" id="btn-finish-draw" disabled>Finish</button>
+            <button class="btn ghost" type="button" data-action="cancel-draw" id="btn-cancel-draw">Cancel</button>
+          </div>
+          <div id="radius-controls" hidden>
+            <label class="slider-row">
+              <input type="range" id="radius-slider" min="100" max="3000" step="50" value="500">
+              <span id="radius-label">500 m</span>
+            </label>
+            <button class="btn primary" type="button" data-action="use-radius" id="btn-use-radius" disabled>Use this area</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>2 · Find pubs <span id="pub-count" class="count"></span></h2>
+          <button class="btn primary wide" type="button" data-action="find" id="btn-find" disabled>Find pubs in area</button>
+          <div id="pub-list" class="pub-list"></div>
+        </div>
+
+        <div class="card">
+          <h2>3 · Route</h2>
+          <div class="row spread">
+            <div class="segmented" role="group" aria-label="Travel mode">
+              <button class="seg-btn active" type="button" data-action="travel" data-mode="walking">🚶 Walk</button>
+              <button class="seg-btn" type="button" data-action="travel" data-mode="driving">🚗 Drive</button>
+            </div>
+            <button class="btn ghost tiny" type="button" data-action="reoptimize">Re-optimise</button>
+          </div>
+          <div id="route-summary" class="route-summary"></div>
+          <div id="route-list" class="route-list"></div>
+          <button class="btn primary wide" type="button" data-action="start-crawl" id="btn-start-crawl" disabled>Start crawl →</button>
+        </div>
+      </div>
+
+      <!-- ============ ON THE CRAWL ============ -->
+      <div id="oncrawl-view" hidden>
+        <div class="card">
+          <div class="row spread">
+            <strong id="crawl-progress">0 of 0 visited</strong>
+            <button class="btn ghost tiny" type="button" data-action="end-crawl">End crawl</button>
+          </div>
+          <div id="crawl-stats" class="route-summary"></div>
+        </div>
+
+        <div class="card next-card" id="next-hop-card"></div>
+
+        <div class="card suggestion" id="suggestion-banner" hidden></div>
+
+        <div class="card" id="alt-card" hidden>
+          <h2>Alternatives</h2>
+          <div id="alt-list" class="alt-list"></div>
+        </div>
+
+        <div class="card">
+          <h2>Route from here</h2>
+          <div id="route-order" class="order-row"></div>
+        </div>
+
+        <div class="card" id="skip-card" hidden>
+          <h2>Skipped — not now</h2>
+          <div id="skipped-list" class="chip-row"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

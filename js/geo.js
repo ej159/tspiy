@@ -1,0 +1,97 @@
+// geo.js — distance, time, formatting and geolocation helpers (straight-line model).
+
+export const R_EARTH_KM = 6371;
+
+// Assumed average speeds (km/h) for the straight-line time estimates.
+// Driving is deliberately conservative: straight lines underestimate real road
+// distance, so a lower effective speed keeps the estimate honest-ish.
+export const SPEEDS = { walking: 5, driving: 30 };
+
+export function toRad(deg) { return (deg * Math.PI) / 180; }
+export function toDeg(rad) { return (rad * 180) / Math.PI; }
+
+// Great-circle distance between two {lat,lng} points, in kilometres.
+export function haversine(a, b) {
+  const dLat = toRad(b.lat - a.lat);
+  const dLng = toRad(b.lng - a.lng);
+  const la1 = toRad(a.lat);
+  const la2 = toRad(b.lat);
+  const h =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(la1) * Math.cos(la2) * Math.sin(dLng / 2) ** 2;
+  return 2 * R_EARTH_KM * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+// Estimated travel time in minutes for a distance (km) under a travel mode.
+export function travelMinutes(km, mode) {
+  return (km / (SPEEDS[mode] || SPEEDS.walking)) * 60;
+}
+
+export function formatDistance(km) {
+  if (km == null || isNaN(km)) return '—';
+  if (km < 1) return `${Math.round(km * 1000)} m`;
+  return `${km.toFixed(km < 10 ? 1 : 0)} km`;
+}
+
+export function formatTime(minutes) {
+  if (minutes == null || isNaN(minutes)) return '—';
+  if (minutes < 1) return '<1 min';
+  if (minutes < 60) return `${Math.round(minutes)} min`;
+  const h = Math.floor(minutes / 60);
+  const m = Math.round(minutes % 60);
+  return m ? `${h}h ${m}m` : `${h}h`;
+}
+
+// Watch the device position. Returns the watchId (or null if unsupported).
+export function watchPosition(onUpdate, onError) {
+  if (!('geolocation' in navigator)) {
+    if (onError) onError('Geolocation is not supported by this browser.');
+    return null;
+  }
+  return navigator.geolocation.watchPosition(
+    (pos) =>
+      onUpdate({
+        lat: pos.coords.latitude,
+        lng: pos.coords.longitude,
+        accuracy: pos.coords.accuracy,
+        at: pos.timestamp,
+      }),
+    (err) => { if (onError) onError(err.message); },
+    { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 }
+  );
+}
+
+export function stopPosition(watchId) {
+  if (watchId != null && 'geolocation' in navigator) {
+    navigator.geolocation.clearWatch(watchId);
+  }
+}
+
+// Approximate a circle (centre {lat,lng}, radius metres) as a closed polygon
+// of [lat,lng] vertices — used because Overpass queries areas, not radii.
+export function circleToPolygon(center, radiusM, vertices = 40) {
+  const pts = [];
+  const latRad = toRad(center.lat);
+  const mPerDegLat = 111320;
+  const mPerDegLng = 111320 * Math.cos(latRad);
+  for (let i = 0; i < vertices; i++) {
+    const brg = (i / vertices) * 2 * Math.PI;
+    const dLat = (radiusM * Math.cos(brg)) / mPerDegLat;
+    const dLng = mPerDegLng ? (radiusM * Math.sin(brg)) / mPerDegLng : 0;
+    pts.push([center.lat + dLat, center.lng + dLng]);
+  }
+  pts.push(pts[0].slice()); // close the ring
+  return pts;
+}
+
+// Bounding box of a set of [lat,lng] points -> {south,west,north,east}.
+export function boundsOf(points) {
+  let south = 90, west = 180, north = -90, east = -180;
+  for (const [lat, lng] of points) {
+    if (lat < south) south = lat;
+    if (lat > north) north = lat;
+    if (lng < west) west = lng;
+    if (lng > east) east = lng;
+  }
+  return { south, west, north, east };
+}

@@ -1,0 +1,25 @@
+{
+  "name": "TSPIY — Bar Crawl Planner",
+  "short_name": "TSPIY",
+  "description": "Pick an area, find pubs, get an efficient crawl route, then navigate it live.",
+  "start_url": ".",
+  "scope": ".",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#14141f",
+  "theme_color": "#14141f",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}
