@@ -285,12 +285,37 @@ main {
 .route-leg { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .route-btns { display: flex; gap: 4px; }
 
+/* v0.4.2: S/F endpoints in the tour list (green, like the map's depot marker)
+   and the "D" dinner chip on the on-crawl pane (amber, like the map's D). */
+.route-num.endpoint-s { background: var(--green); color: #06180d; }
+.d-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px; height: 18px;
+  border-radius: 50%;
+  background: var(--amber);
+  color: #1a1206;
+  font-size: 11px;
+  font-weight: 800;
+  flex: 0 0 auto;
+}
+
 /* ---- on-crawl ---- */
 
 .next-card { border-color: var(--amber); }
 
 .next-name { font-size: 20px; font-weight: 700; margin: 4px 0; }
 .next-meta { color: var(--muted); margin-bottom: 10px; }
+
+/* v0.4.2: the geo: "Navigate" link on the NEXT STOP box — compact, amber to
+   match the orange box, no underline so it reads as a tappable affordance. */
+.next-nav { margin: -4px 0 10px; }
+.next-nav a {
+  text-decoration: none;
+  color: var(--amber);
+  border-color: var(--amber);
+}
 
 .suggestion { border-color: var(--amber); background: #2b2438; }
 .suggestion .row { margin-top: 8px; }
@@ -526,6 +551,18 @@ main {
 
 .sim-ok { color: var(--green); font-size: 13px; margin: 4px 0; }
 
+/* v0.4.2: on-crawl dinner status — amber for "too early" (between sim-ok and sim-bad) */
+.sim-warn {
+  color: var(--amber);
+  font-size: 13px;
+  font-weight: 600;
+  border: 1px solid var(--amber);
+  border-radius: 8px;
+  padding: 6px 9px;
+  margin: 6px 0;
+  background: rgba(242, 163, 60, 0.1);
+}
+
 .sim-bad {
   color: var(--red);
   font-size: 13px;
@@ -536,6 +573,19 @@ main {
   margin: 6px 0;
   background: rgba(233, 79, 100, 0.1);
 }
+
+/* v0.4.2: the plan report — dropped candidates (collapsible) under the tour */
+.plan-drops { margin: 8px 0; }
+.plan-drops summary {
+  cursor: pointer;
+  color: var(--amber);
+  font-size: 13px;
+  font-weight: 600;
+  padding: 4px 2px;
+  user-select: none;
+}
+.plan-drops summary:hover { color: var(--text); }
+.plan-drops .hint { margin-top: 4px; line-height: 1.5; }
 
 /* depot "S" + dinner "D" markers */
 .special-marker { background: none; border: none; }

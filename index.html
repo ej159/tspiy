@@ -77,7 +77,11 @@
             <label class="field">Start by
               <input type="time" id="start-target-time" class="input" aria-label="Start by time">
             </label>
+            <label class="field">Finish by
+              <input type="time" id="end-time" class="input" aria-label="Finish by time, default midnight">
+            </label>
           </div>
+          <div class="hint">You must be able to <strong>depart the last pub</strong> by <strong>Finish by</strong> (default midnight; a time behind the start is read as the next day) — travel + every dwell, dinner included, counted up to that point. The walk back to the start is untimed (but minimised). Plan tour fits as many candidate pubs as it can into [start, finish-by].</div>
           <label class="slider-row">Time at the start
             <input type="range" id="start-dwell-slider" min="0" max="120" step="5" value="0">
             <input type="number" id="start-dwell-num" class="dwell-num" min="0" max="600" step="5" value="0" aria-label="Minutes at the start before departure">
@@ -142,11 +146,12 @@
         </div>
 
         <div class="card">
-          <h2>5 · Route</h2>
+          <h2>5 · Tour</h2>
           <div id="route-summary" class="route-summary"></div>
           <div id="route-list" class="route-list"></div>
+          <div id="plan-report" hidden></div>
           <div class="row spread solve-row">
-            <div class="segmented" role="group" aria-label="Solve basis">
+            <div class="segmented" role="group" aria-label="Plan basis">
               <button class="seg-btn active" type="button" data-action="basis" data-mode="crow">Crow</button>
               <button class="seg-btn" type="button" data-action="basis" data-mode="drive">Drive</button>
             </div>
@@ -154,9 +159,9 @@
               <button class="seg-btn active" type="button" data-action="units" data-mode="km">km</button>
               <button class="seg-btn" type="button" data-action="units" data-mode="mi">mi</button>
             </div>
-            <button class="btn solve" type="button" data-action="solve" id="btn-solve">Solve route</button>
+            <button class="btn solve" type="button" data-action="plan" id="btn-plan">Plan tour</button>
           </div>
-          <div id="solve-hint" class="hint" hidden></div>
+          <div id="plan-hint" class="hint" hidden></div>
           <div id="matrix-attr" class="attr" hidden>Road times &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &mdash; routing by <a href="https://wiki.openstreetmap.org/wiki/OSRM">OSRM</a>, <a href="https://www.openstreetmap.org/fixthe-map">fix the map</a></div>
           <button class="btn primary wide" type="button" data-action="start-crawl" id="btn-start-crawl" disabled>Start crawl →</button>
         </div>
@@ -176,6 +181,7 @@
           </div>
           <div id="crawl-stats" class="route-summary"></div>
           <div id="crawl-attr" class="attr" hidden>Road times &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &mdash; routing by <a href="https://wiki.openstreetmap.org/wiki/OSRM">OSRM</a>, <a href="https://www.openstreetmap.org/fixthe-map">fix the map</a></div>
+          <div id="dinner-status" hidden></div>
         </div>
 
         <div class="card loc-card" id="current-loc-card"></div>

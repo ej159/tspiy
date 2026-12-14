@@ -1,8 +1,8 @@
 // oncrawl.js — the live view model for "on the crawl" mode.
 // The crawl NEVER re-solves: the remaining route is `routeIds` order minus
 // visited/skipped, and the next hop is simply the head. "Go next" moves a pub
-// to the front (store.moveToFront); "Remove" is plain route-removal
-// (store.removeFromRoute — re-addable from the dropdown).
+// to the front (store.moveToFront); "Remove" excludes the pub from candidacy
+// and the current tour (store.excludePub — re-addable from the dropdown).
 
 import { suggestDrop } from './route.js';
 import { DINNER_ID } from './store.js';
@@ -19,6 +19,17 @@ function placeIn(state, id, bucket) {
 export function skipPub(state, id) { placeIn(state, id, 'skippedIds'); }
 export function unskipPub(state, id) { placeIn(state, id, null); }
 export function markVisited(state, id) { placeIn(state, id, 'visitedIds'); }
+
+// v0.4.2: classify an estimated dinner arrival against the reservation
+// window. late = past the latest bound; early = before the earliest bound;
+// on = inside, with `minutes` of slack until the latest bound. The bounds are
+// the app's dinner window (mode 1: [T−30, T]; mode 2: the range, or the
+// optimiser's picked time as the latest bound when known).
+export function dinnerSlack(etaMin, earliestMin, latestMin) {
+  if (etaMin > latestMin) return { status: 'late', minutes: etaMin - latestMin };
+  if (etaMin < earliestMin) return { status: 'early', minutes: earliestMin - etaMin };
+  return { status: 'on', minutes: latestMin - etaMin };
+}
 
 // Display-only re-rooting (v0.4 bug A): when a remaining pub is selected via
 // "Route from here", the route NUMBERING counts from it — the selected pub is

@@ -70,6 +70,32 @@ export function parseClock(s) {
   return h * 60 + min;
 }
 
+// Resolve a clock bound that may fall behind its anchor across midnight — the
+// v0.4.1 crawl rule (a latest bound behind the start is read as the NEXT day),
+// extended in v0.4.2 to the whole-tour "finish by" budget. A bound strictly
+// behind the anchor wraps to the next day; an EQUAL bound stays equal (the
+// caller treats end ≤ start as no time at all).
+export function wrapPastMidnight(anchorMinutes, boundMinutes) {
+  return boundMinutes < anchorMinutes ? boundMinutes + 1440 : boundMinutes;
+}
+
+// v0.4.2: a geo: URI that hands the device's maps app a destination — the
+// "Navigate" link on the on-crawl NEXT STOP box. geo:lat,lng is the widely
+// supported base (iOS Apple Maps + Android); the ?q=lat,lng(label) part gives
+// Android Google Maps a NAMED destination. Coordinates are decimal degrees,
+// latitude FIRST (geo: is lat,lng — the opposite of the OSRM matrix's lon,lat).
+// Returns null when the coordinates aren't finite, so the caller can omit the
+// link rather than render a broken href. The label is URL-encoded; ( and ) are
+// escaped too (encodeURIComponent leaves them alone) so a name containing
+// parentheses can't break the q=lat,lng(label) wrapper.
+export function geoHref(lat, lng, name) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  const coords = `${lat},${lng}`;
+  const label = encodeURIComponent(name == null ? '' : String(name))
+    .replace(/\(/g, '%28').replace(/\)/g, '%29');
+  return `geo:${coords}?q=${coords}(${label})`;
+}
+
 // Watch the device position. Returns the watchId (or null if unsupported).
 export function watchPosition(onUpdate, onError) {
   if (!('geolocation' in navigator)) {

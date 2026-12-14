@@ -1,6 +1,10 @@
 // store.js — shared app state + localStorage persistence.
-// `routeIds` is the single source of truth: the ordered route stops. The
-// planner and the crawl both read it; nothing re-solves behind the user's back.
+// `routeIds` is the single source of truth for THE TOUR. v0.4.2 (the OP
+// planner): routeIds is the PLAN'S OUTPUT — "Plan tour" selects the
+// max-count subset of the candidate pool (found pubs − exclusions −
+// role-locked) within the start→finish-by budget and writes the tour here.
+// The planner and the crawl both read it; nothing re-solves behind the
+// user's back.
 
 import { DEFAULT_DWELL_PER_STOP, DEFAULT_DWELL_DINNER, DEFAULT_DWELL_START } from './route.js';
 export { DEFAULT_DWELL_PER_STOP, DEFAULT_DWELL_DINNER, DEFAULT_DWELL_START };
@@ -16,10 +20,15 @@ export const state = {
   mode: 'planner',          // 'planner' | 'oncrawl'
   area: null,               // {type:'polygon',points:[[lat,lng],..]} | {type:'circle',center:{lat,lng},radius}
   pois: [],                 // [{id,name,lat,lng,amenity,openingHours}]
-  routeIds: [],             // THE route: ordered stop ids. Single source of truth.
-  starredIds: [],           // "must visit" pubs — protected from removal while starred
-  routeSolved: false,       // routeIds is the result of the last Solve (else: stale)
-  solveBasis: 'crow',       // what Solve used: 'crow' (straight-line) | 'drive' (OSRM road times)
+  routeIds: [],             // THE tour: the planned order of stop ids — the Plan
+                            // tour's output (v0.4.2). Before the first plan it may
+                            // be empty or hold pre-plan candidates (v0.4.1 saves).
+  excludedIds: [],          // v0.4.2: pubs the user ✕'d out of candidacy (the
+                            // candidate pool = found − these − role-locked). Add
+                            // re-includes them.
+  starredIds: [],           // "must visit" pubs — mandatory in every planned tour
+  routeSolved: false,       // routeIds is the result of the last Plan tour (else: stale)
+  solveBasis: 'crow',       // what the plan used: 'crow' (straight-line) | 'drive' (OSRM road times)
   visitedIds: [],           // on-crawl: reached
   skippedIds: [],           // on-crawl: "not now" pool (stay in routeIds, re-addable)
   position: null,           // {lat,lng,accuracy,manual?} (transient)
@@ -34,6 +43,9 @@ export const state = {
                             // {targetTime:'HH:MM'|null, dwell:minutes} — the start's target
                             // time absorbs the old crawl-start-time input; the simulation
                             // departs at targetTime + dwell.
+  endTime: null,            // v0.4.2: the "finish by" bound, 'HH:MM' or null (= midnight
+                            // default). You must be able to DEPART the last pub by then (the
+                            // walk home is untimed); a bound behind the start reads across midnight.
   dinner: null,             // dinner reservation: {poiId:id|null, point:{lat,lng}|null,
                             //   timeMode:'fixed'|'range', targetTime:'HH:MM'|null,
                             //   rangeStart/rangeEnd:'HH:MM'|null, dwellPerStop, dwellDinner}
@@ -85,27 +97,36 @@ export function markRouteStale() {
   state.routeSolved = false;
 }
 
-// Add a pub to the end of the route (planner dropdown / map click). Refused
-// for role-locked pubs (pool exclusion): they serve as dinner/start instead.
-export function addPubToRoute(id) {
-  if (state.routeIds.includes(id)) return false;
+// ---- candidate pool (v0.4.2 OP planner) --------------------------------------
+
+// The candidate pool is found pubs − exclusions − role-locked pubs (see
+// isRoleLocked). routeIds is the PLAN'S OUTPUT, so these verbs edit CANDIDACY,
+// not the tour — with one exception: excluding a pub also pulls it out of the
+// CURRENT tour, so the live view reflects it at once (the next Plan tour
+// re-plans without it).
+
+// Re-include a pub as a candidate (the Add verb). Refused for role-locked
+// pubs (pool exclusion): the start pub serves its role only. Already a
+// candidate → true, no-op.
+export function includePub(id) {
   if (isRoleLocked(id)) return false;
-  state.routeIds.push(id);
+  const i = state.excludedIds.indexOf(id);
+  if (i < 0) return true;
+  state.excludedIds.splice(i, 1);
   markRouteStale();
   return true;
 }
 
-// Remove a pub from the route. It stays in the found-pub dropdown (re-addable).
-// Starred pubs are protected: they cannot be removed until un-starred.
-// Removing the DINNER stop removes the reservation too (v0.4: the dinner point
-// is editable/removable, not star-protected — but a starred pub keeps its
-// protection like any other until un-starred).
-export function removeFromRoute(id) {
+// Exclude a pub from candidacy (the ✕ Remove verb). Starred pubs are
+// protected (mandatory): refusal until un-starred. The dinner stop is handled
+// by the caller (removeDinner cancels the reservation). Also leaves the
+// current tour so the live view drops it immediately.
+export function excludePub(id) {
   if (isStarred(id)) return false;
+  if (isRoleLocked(id)) return false;
+  if (!state.excludedIds.includes(id)) state.excludedIds.push(id);
   const i = state.routeIds.indexOf(id);
-  if (i < 0) return false;
-  state.routeIds.splice(i, 1);
-  if (isDinnerStopId(id)) state.dinner = null;
+  if (i >= 0) state.routeIds.splice(i, 1);
   markRouteStale();
   return true;
 }
@@ -163,6 +184,13 @@ export function setStartPlan(patch) {
   if (!state.startPlan) state.startPlan = { targetTime: null, dwell: DEFAULT_DWELL_START };
   if (patch.targetTime !== undefined) state.startPlan.targetTime = patch.targetTime;
   if (patch.dwell !== undefined) state.startPlan.dwell = patch.dwell;
+}
+
+// The "finish by" bound (v0.4.2): 'HH:MM' or null (= the midnight default).
+// Like the other time inputs it does NOT mark the route stale — the simulation
+// reports feasibility, and Plan tour re-plans against the budget when asked.
+export function setEndTime(v) {
+  state.endTime = timeStr(v) || null;
 }
 
 // Place the dinner reservation. poiId: a found pub (it leaves the visitable
@@ -235,6 +263,7 @@ export function migratePersisted(data) {
     delete data[dead];
   }
   migrateV041(data);
+  migrateV042(data);
   return data;
 }
 
@@ -301,6 +330,18 @@ function migrateV041(data) {
   data.startPoint = validPoint(sp) ? { lat: sp.lat, lng: sp.lng, poiId: startPoi } : null;
 }
 
+// v0.4.2: the OP planner adds the candidate-pool exclusions and the
+// "finish by" bound. routeIds keeps whatever it held — under v0.4.1 it was
+// the user's curated route, now it is the planned tour's output; either way
+// it stays usable (the planner reads it, the first Plan tour overwrites it).
+// Garbage or missing → defaults, never a crash.
+function migrateV042(data) {
+  data.excludedIds = Array.isArray(data.excludedIds)
+    ? data.excludedIds.filter((x) => typeof x === 'string' && x)
+    : [];
+  data.endTime = timeStr(data.endTime); // missing/garbage → null (midnight default)
+}
+
 function validPoint(p) {
   return !!p && typeof p === 'object' && Number.isFinite(p.lat) && Number.isFinite(p.lng)
     && Math.abs(p.lat) <= 90 && Math.abs(p.lng) <= 180;
@@ -335,6 +376,7 @@ export function clearAll() {
     area: null,
     pois: [],
     routeIds: [],
+    excludedIds: [],
     starredIds: [],
     routeSolved: false,
     solveBasis: 'crow',
@@ -344,6 +386,7 @@ export function clearAll() {
     units: 'km',
     startPoint: null,
     startPlan: null,
+    endTime: null,
     dinner: null,
   });
   try { localStorage.removeItem(STORAGE_KEY); } catch (e) { /* ignore */ }

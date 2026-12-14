@@ -7,9 +7,12 @@
 // solveCircuit opts.window makes it search for tours whose dinner arrival
 // falls inside [earliest, latest], preferring feasible tours, minimising
 // cycle cost among them; when none is found it returns the closest-to-
-// feasible tour so the caller can flag INFEASIBLE and say why. The open-path
-// planRoute stays for on-crawl helpers (drop suggestions) and for routes with
-// no resolvable start.
+// feasible tour so the caller can flag INFEASIBLE and say why. v0.4.2: the
+// ORIENTEERING planner (planTour) sits on top of this machinery — it SELECTS
+// the max-count subset of candidates that fits the [departure, finish-by]
+// budget (mandatory nodes always in) and delegates the ordering to the same
+// windowed 2-opt/repair passes. The open-path planRoute stays for on-crawl
+// helpers (drop suggestions) and for routes with no resolvable start.
 
 import { haversine, travelMinutes } from './geo.js';
 
@@ -425,6 +428,180 @@ export function solveCircuit(nodes, opts = {}) {
   return best.order;
 }
 
+// ---- orienteering tour planner (v0.4.2) --------------------------------------
+
+/**
+ * OP planner: SELECT the largest-count subset of `candidates` that fits the
+ * time budget, keeping every `mandatory` node in the tour, and order it as a
+ * closed circuit leaving the depot (nodes[0]). Greedy insertion — each round
+ * inserts the candidate whose cheapest slot costs the least EXTRA TIME (every
+ * insertion adds exactly one pub, so least time per pub = most pubs that fit)
+ * — then windowed 2-opt local search. TIE-BREAK: equal counts are broken by
+ * least total travel time, the same criterion the 2-opt passes minimise
+ * (documented per spec; cycle length is the solver's cost throughout).
+ *
+ * The dinner window machinery is REUSED from v0.4.1 (dinnerArrival,
+ * windowViolation, repairTour, twoOptCycleWindowed) — this layer only picks
+ * the subset; solveCircuit's passes still order it.
+ *
+ * opts:
+ *   mandatory: node indices (≥1) that must be in the tour (starred pubs; the
+ *     dinner node is forced in automatically when `window` or `dinnerIndex`
+ *     names it).
+ *   candidates: node indices (≥1) eligible for selection.
+ *   dinnerIndex: node index of the reserved dinner (omit when there is none) —
+ *     forced into the tour and charged dwellDinner even with NO window, so the
+ *     budget check never under-counts a reservation's dwell.
+ *   budget: { departureMin, endMin } — ABSOLUTE minutes from the same epoch
+ *     the window uses (midnight wrap is the caller's job — see the app's
+ *     endByMinutes). The budget ends at the LAST PUB: departure from the last
+ *     stop (its arrival + its dwell) must be ≤ endMin; the closing leg home
+ *     is untimed but still minimised (2-opt cycle cost). endMin ≤
+ *     departureMin ⇒ INFEASIBLE 'no-time'.
+ *   dwellPerStop / dwellDinner: minutes per stop / at dinner (simulateRoute
+ *     semantics: the dwell counts AFTER arriving, before moving on).
+ *   window: { dinnerIndex, earliestMin, latestMin, departureMin, dwellPerStop,
+ *     matrix } — the v0.4.1 shape; departureMin should equal budget.
+ *     departureMin. The tour's dinner arrival must land inside
+ *     [earliestMin, latestMin]; insertions may never worsen the violation.
+ *   durationMatrix: N×N seconds (Drive basis) — else straight-line crow.
+ *
+ * Returns { order, included, dropped, feasible, violation, reason }:
+ *   order    node indices, depot (0) first — the planned tour;
+ *   included every index in `order` (depot + mandatory + selected candidates);
+ *   dropped  candidate indices that did NOT fit (the caller shows why);
+ *   feasible true when the budget fits AND (with a window) the dinner arrival
+ *     is inside it;
+ *   violation minutes the best tour's dinner arrival is outside the window
+ *     (0 when feasible or no window);
+ *   reason   null | 'no-time' (end ≤ start) | 'mandatory-overflow' (the
+ *     starred + dinner core alone exceeds the budget) | 'window' (no tour of
+ *     mandatory + candidates lands dinner inside the window). Infeasible
+ *     results still carry the best/closest tour so the caller can explain.
+ *
+ * Heuristic by design ("a good tour", not provably optimal): greedy insertion
+ * + 2-opt at the ≤100-pub scale. With no window the selection is plain budget
+ * knapsack-by-time; unroutable matrix legs fall back to crow walking minutes
+ * (simulateRoute semantics) so the budget check agrees with the display.
+ */
+export function planTour(nodes, opts = {}) {
+  const n = nodes.length;
+  const none = { order: [], included: [], dropped: [], feasible: true, violation: 0, reason: null };
+  if (n === 0) return none;
+  const budget = opts.budget || {};
+  const dep = Number.isFinite(budget.departureMin) ? budget.departureMin : 0;
+  const end = Number.isFinite(budget.endMin) ? budget.endMin : Infinity;
+  if (end <= dep) {
+    return { order: [], included: [], dropped: [], feasible: false, violation: 0, reason: 'no-time' };
+  }
+  const dwellPerStop = Number.isFinite(opts.dwellPerStop) ? opts.dwellPerStop : DEFAULT_DWELL_PER_STOP;
+  const dwellDinner = Number.isFinite(opts.dwellDinner) ? opts.dwellDinner : DEFAULT_DWELL_DINNER;
+  const m = opts.durationMatrix ? prepMatrix(opts.durationMatrix) : distanceMatrix(nodes);
+  const win = opts.window && opts.window.dinnerIndex >= 1 && opts.window.dinnerIndex < n
+    ? opts.window
+    : null;
+  // v0.4.2: opts.dinnerIndex names the reserved dinner when NO window is set —
+  // a reservation is never optional: forced into the tour, charged dwellDinner.
+  const dinnerIndex = win ? win.dinnerIndex
+    : (Number.isInteger(opts.dinnerIndex) && opts.dinnerIndex >= 1 && opts.dinnerIndex < n
+      ? opts.dinnerIndex
+      : -1);
+
+  const mandatory = new Set([0]);
+  for (const i of opts.mandatory || []) {
+    if (Number.isInteger(i) && i >= 1 && i < n) mandatory.add(i);
+  }
+  if (dinnerIndex >= 0) mandatory.add(dinnerIndex); // dinner is always in the tour
+  const candidates = (opts.candidates || []).filter(
+    (i) => Number.isInteger(i) && i >= 1 && i < n && !mandatory.has(i)
+  );
+
+  // simulateRoute's timing model: matrix legs when routable, else crow walking
+  // minutes; dwell AFTER arriving (dinner's dwell counts too). The BUDGET
+  // check stops at the LAST PUB: departure from the last stop (arrival + its
+  // dwell) must beat `end` — the closing leg home is untimed ("it doesn't
+  // matter how long it takes me to get home") but stays in the cycle cost the
+  // 2-opt passes minimise.
+  const tourEnd = (order) => {
+    let t = dep;
+    for (let i = 1; i < order.length; i++) {
+      t += legMinutes(nodes, opts.durationMatrix || null, order[i - 1], order[i]);
+      t += order[i] === dinnerIndex ? dwellDinner : dwellPerStop;
+    }
+    return t;
+  };
+  const violationOf = (order) => (win ? windowViolation(dinnerArrival(nodes, order, win), win) : 0);
+  // Shortening-only local search (true reversal gain — exact on asymmetric
+  // matrices), window-aware when a window is set: accepted moves leave the
+  // dinner arrival feasible, and a shorter cycle can only help the budget.
+  const reorder = (order, v) => {
+    if (!win) return twoOptCycle(order, m, null);
+    return v > 0 ? repairTour(order, m, win, nodes) : twoOptCycleWindowed(order, m, win, nodes);
+  };
+
+  // 1. Order the mandatory core (depot + starred + dinner) first.
+  let order = nnOver(m, [...mandatory], 0);
+  let curV = violationOf(order);
+  if (win && curV > 0) order = repairTour(order, m, win, nodes);
+  else order = reorder(order, curV);
+  curV = violationOf(order);
+  let curEnd = tourEnd(order);
+  if (curEnd > end + 1e-9) {
+    // The core alone overruns the budget: nothing fits, but show the attempt.
+    return {
+      order, included: order, dropped: candidates,
+      feasible: false, violation: curV, reason: 'mandatory-overflow',
+    };
+  }
+
+  // 2. Greedy insertion. FEASIBLE core (or no window): insert the candidate
+  //    whose cheapest slot costs the least EXTRA TIME — every insertion adds
+  //    exactly one pub, so least time per pub = most pubs that fit (and the
+  //    tie-break: equal counts are broken by least travel time). WINDOW-
+  //    INFEASIBLE core (e.g. dinner lands too early): insertions must STRICTLY
+  //    reduce the violation — pick the biggest repair, ties by least cost —
+  //    so candidates can still rescue the window instead of the budget being
+  //    burned on neutral after-dinner stops.
+  const remaining = new Set(candidates);
+  let progress = true;
+  while (progress) {
+    progress = false;
+    let best = null; // { c, s, end, v, cost }
+    for (const c of remaining) {
+      for (let s = 1; s <= order.length; s++) {
+        const cand = [...order.slice(0, s), c, ...order.slice(s)];
+        const e = tourEnd(cand);
+        if (e > end + 1e-9) continue; // over budget
+        const v2 = violationOf(cand);
+        if (win) {
+          if (curV === 0) { if (v2 > 1e-9) continue; } // keep the window feasible
+          else if (v2 >= curV - 1e-9) continue; // infeasible: repair only
+        }
+        const cost = e - curEnd;
+        const wins = !best || (curV > 0
+          ? (v2 < best.v - 1e-9 || (Math.abs(v2 - best.v) <= 1e-9 && cost < best.cost - 1e-9))
+          : cost < best.cost - 1e-9);
+        if (wins) best = { c, s, end: e, v: v2, cost };
+      }
+    }
+    if (best) {
+      order = [...order.slice(0, best.s), best.c, ...order.slice(best.s)];
+      remaining.delete(best.c);
+      curV = best.v;
+      order = reorder(order, curV); // shortening-only ⇒ the budget still holds
+      curV = violationOf(order);
+      curEnd = tourEnd(order);
+      progress = true;
+    }
+  }
+
+  const dropped = candidates.filter((i) => !order.includes(i));
+  if (win && curV > 0) {
+    return { order, included: order, dropped, feasible: false, violation: curV, reason: 'window' };
+  }
+  return { order, included: order, dropped, feasible: true, violation: 0, reason: null };
+}
+
 // ---- dwell-inclusive forward simulation (v0.4, windowed in v0.4.1) ---------
 
 export const DEFAULT_DWELL_PER_STOP = 20; // minutes per pub ("a drink")
@@ -449,7 +626,10 @@ export const DEFAULT_DWELL_START = 0;     // minutes at the start before departu
  *           dinnerArrivalMin|null, slackMin|null (latest − arrival; <0 = late),
  *           feasible (arrival inside the window, or no window set),
  *           totalTravelMin (incl. the closing leg home),
- *           totalDwellMin (incl. the start dwell), endMin (back at the depot),
+ *           totalDwellMin (incl. the start dwell),
+ *           lastDepartMin (departure from the LAST stop — the v0.4.2 budget
+ *             bound: the finish-by applies here, the walk home is untimed),
+ *           endMin (back at the depot, incl. the closing leg),
  *           fallbackLegs }.
  * A window bound at or before the start is read as the NEXT day (crawls cross
  * midnight). Matrix legs that are null/unroutable fall back to straight-line
@@ -501,6 +681,10 @@ export function simulateRoute(nodes, order, opts = {}) {
     t += stay;
   }
   // The closing leg: the circuit ends back at the depot (no dwell there).
+  // lastDepartMin = departure from the LAST stop (arrival + its dwell) — the
+  // v0.4.2 budget bound: the finish-by applies to leaving the last pub, the
+  // walk home is untimed. endMin keeps the full return for the display.
+  const lastDepartMin = t; // departure from the last stop (arrival + its dwell)
   let endMin = t;
   if (order.length >= 2) {
     const { min, fellBack } = legMin(order[order.length - 1], order[0]);
@@ -526,6 +710,7 @@ export function simulateRoute(nodes, order, opts = {}) {
     feasible,
     totalTravelMin: travel,
     totalDwellMin: dwell,
+    lastDepartMin,
     endMin,
     fallbackLegs,
   };

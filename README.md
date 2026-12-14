@@ -4,13 +4,56 @@ Pick an area on a map, find the pubs/bars inside it, get an efficient
 **closed-circuit** route from your start point (optionally weaving around a
 dinner reservation), then run the night live with "on the crawl" mode.
 
-The route (`routeIds`) is the single source of truth: Find pubs fills it and
-solves it once (straight-line); every later edit is yours, and **Solve route**
-re-optimises only when you ask. Toggling Plan ↔ On the crawl draws the
-identical line — the crawl never re-solves behind your back.
+The route (`routeIds`) is the single source of truth. **Find pubs** fills the
+candidate pool and plans it once (straight-line); **Plan tour** is the
+orienteering planner — it selects the most pubs that fit your night and orders
+them. Toggling Plan ↔ On the crawl draws the identical line — the crawl never
+re-solves behind your back.
 
 No build step: vanilla ES modules + [Leaflet 1.9.4](https://leafletjs.com/) from a
 pinned CDN. Installable as a PWA.
+
+## v0.4.2: orienteering tour planner
+
+The planner now **selects** the night, not just orders it. **Plan tour** picks
+the largest set of pubs that fits your start→finish-by budget — always including
+the mandatory core (starred ★ + dinner + the start/depot) — then orders them.
+Manual ↑/↓ reordering is gone; choosing the tour is the planner's job.
+
+- **Candidate pool.** Found pubs minus the ones you **✕ excluded** and the
+  role-locked ones (the start pub and dinner, which leave the visitable pool).
+  Starred pubs and dinner are **mandatory** — always in, never dropped.
+- **Objective.** Maximise the number of pubs; break ties by least total travel
+  time. Greedy insertion (least extra time per pub) + true-reversal 2-opt,
+  reusing the dinner-window machinery from the circuit solver.
+- **Finish-by budget.** A new **Finish by** input (default midnight) bounds the
+  night; a bound behind the start is read across midnight. The budget runs from
+  the start's target time + start dwell. It ends at **departing the last pub** —
+  arrival at the last stop plus its dwell must beat finish-by; the final leg home
+  is untimed ("it doesn't matter how long it takes me to get home") but still
+  counts toward the travel-time objective. If start ≥ finish-by the plan is
+  **INFEASIBLE — no time**.
+- **S and F are the same point.** The tour is a circuit back to the start, so the
+  route list shows **S** (start) and **F** (finish) as endpoints around the pubs;
+  the map's green **S** marker is unchanged. Stop numbering counts **pubs only**
+  (S/F are endpoints, not stops).
+- **Dropped pubs, explained.** The plan report lists every candidate the planner
+  left out and why (collapsible, in the route card). Infeasible plans name the
+  bound that broke: **mandatory-overflow** (the core alone exceeds the budget),
+  **dinner window unmeetable**, or **no-time**.
+- **No line until you plan.** The route polyline is withheld until you press
+  **Plan tour** (markers still show), so an unpicked pool doesn't draw a bogus
+  tour. The v0.3 blue selection lines are a separate feature, untouched.
+- **Dinner, live.** The on-crawl pane badges the dinner stop with **D** and tells
+  you late / too early / on track with the slack ("Dinner 20:30 — 15 min early",
+  "8 min late", "on track, X to spare"), derived from the live timeline against
+  the reservation window.
+- **Navigate to the next stop.** The orange **Next stop** box gains a **📍
+  Navigate** link — a `geo:` URI (latitude first) that hands your device's maps
+  app the next stop's coordinates (Apple Maps / Google Maps). Omitted if the stop
+  has no resolvable coordinates.
+- **Migration.** Pre-OP saves load cleanly (`excludedIds` / `endTime` default;
+  garbage → defaults, never crashes).
 
 ## v0.4.1: dinner joins the optimisation; selectable start
 
@@ -73,28 +116,32 @@ snap your position onto it (the GPS-drift fix).
 npm test           # node test/solver.test.mjs
 ```
 
-Covers the haversine/circle math and clock helpers, the open-TSP solver
-(nearest neighbour + 2-opt) against brute force, the closed-circuit solver
-(depot pin, **dinner as a free node with a hard arrival window**,
-asymmetric-matrix termination) against brute force, matrix-based solving
-(Drive basis) incl. null-cell handling, the dwell-inclusive windowed
-simulation (start dwell, arrivals, slack, too-early/too-late infeasibility,
-midnight wrap, fallback legs), OSRM response validation, the star-protection
-rule, **pool exclusion for role-locked pubs (start/dinner leave the visitable
-pool; removing the role returns it)**, dinner start/point/move/remove
-semantics, the v0.1→v0.2, v0.4 and v0.4.1 state migrations and the km/mi
-distance formatting.
+Covers the haversine/circle math, clock helpers and the `geo:` Navigate-URI
+builder; the open-TSP solver (nearest neighbour + 2-opt) against brute force;
+the closed-circuit solver (depot pin, **dinner as a free node with a hard arrival
+window**, asymmetric-matrix termination) against brute force; the **v0.4.2
+orienteering `planTour`** (max-pub-count selection vs brute force, finish-by
+budget ending at the last pub's departure, mandatory/excluded pools, dinner-window
+rescue in both modes, dropped-pub reporting + INFEASIBLE reasons, least-travel
+tie-break, midnight-wrap finish-by); matrix-based solving (Drive basis) incl.
+null-cell handling; the dwell-inclusive windowed simulation (start dwell,
+arrivals, slack, too-early/too-late infeasibility, midnight wrap, fallback legs,
+`lastDepartMin`); OSRM response validation; the star-protection rule and
+**pool exclusion for role-locked pubs (start/dinner leave the visitable pool;
+removing the role returns it)**; dinner start/point/move/remove semantics; the
+on-crawl `dinnerSlack` classifier; the v0.1→v0.2, v0.4, v0.4.1 and **v0.4.2**
+state migrations; and the km/mi distance formatting.
 
 ## How it works
 
 | File | Role |
 |---|---|
-| `js/geo.js` | haversine distance, speed-based time estimates, formatting, clocks, geolocation watch, circle→polygon |
-| `js/route.js` | open-path TSP + closed-circuit solver (`solveCircuit`: depot pinned, dinner a free node constrained by a hard arrival window, true reversal gain on asymmetric matrices), dwell-inclusive windowed forward simulation (`simulateRoute`: start dwell, dinner window), drop suggestions |
+| `js/geo.js` | haversine distance, speed-based time estimates, formatting, clocks, geolocation watch, circle→polygon, `geo:` navigate-URI builder |
+| `js/route.js` | open-path TSP + closed-circuit solver (`solveCircuit`: depot pinned, dinner a free node constrained by a hard arrival window, true reversal gain on asymmetric matrices), **orienteering `planTour`** (greedy insertion + 2-opt selecting the max-pub-count subset within a finish-by budget), dwell-inclusive windowed forward simulation (`simulateRoute`: start dwell, dinner window, `lastDepartMin`), drop suggestions |
 | `js/matrix.js` | OSRM Table API road-time matrix: validated, cached per pub-set in localStorage, crow fallback on any failure |
 | `js/overpass.js` | Overpass API lookup of `amenity=pub/bar` inside a polygon (nodes + ways, with mirror fallback) |
-| `js/store.js` | app state + localStorage persistence; `routeIds` is the source of truth; start point (with pub role), dinner reservation, star protection, pool exclusion for role-locked pubs |
-| `js/oncrawl.js` | live view model: next hop = head of the remaining route, alternatives, skip/visit, drop suggestion, display re-rooting |
+| `js/store.js` | app state + localStorage persistence; `routeIds` is the source of truth; start point (with pub role), dinner reservation, star protection, **candidate-pool exclusion (`excludedIds`) + finish-by (`endTime`)**, v0.4.2 migration |
+| `js/oncrawl.js` | live view model: next hop = head of the remaining route, alternatives, skip/visit, drop suggestion, display re-rooting, **dinner slack classifier** |
 | `js/map.js` | Leaflet wiring: drawing, markers (S/D specials), circuit line, selection lines + labels, position, locate control |
 | `js/app.js` | UI wiring for the two screens |
 | `sw.js` | app-shell offline cache (tiles/Overpass/OSRM deliberately not cached) |
@@ -119,7 +166,7 @@ from the Find-pubs dropdown too. Every travel stat states its basis:
 between two POIs (position snapped to a pub, or any two route stops) uses the
 cached OSRM road matrix; from a free GPS/manual point that leg stays
 straight-line, computed at driving speed, labelled as such. The **km ⇄ mi**
-toggle (beside Solve) is persisted; minutes are always minutes.
+toggle (beside Plan tour) is persisted; minutes are always minutes.
 
 ## Known limits (by design, for now)
 

@@ -1,22 +1,22 @@
 // Solver/geo/simulation/migration sanity checks. Run: node test/solver.test.mjs
 import assert from 'node:assert';
 import {
-  haversine, formatDistance, formatTime, formatClock, parseClock,
-  circleToPolygon, KM_PER_MI,
+  haversine, formatDistance, formatTime, formatClock, parseClock, wrapPastMidnight,
+  circleToPolygon, KM_PER_MI, geoHref,
 } from '../js/geo.js';
 import {
   distanceMatrix, planRoute, planFromPosition, suggestDrop, tourLength,
-  prepMatrix, UNROUTABLE, solveCircuit, cycleLength, simulateRoute,
+  prepMatrix, UNROUTABLE, solveCircuit, cycleLength, simulateRoute, planTour,
 } from '../js/route.js';
 import {
   validateRoadResponse, pubSetKey, getRoadMatrix, MAX_STOPS,
 } from '../js/matrix.js';
 import {
-  state, migratePersisted, clearAll, toggleStar, removeFromRoute, addPubToRoute, moveToFront,
-  setDinner, removeDinner, isDinnerStopId,
+  state, migratePersisted, clearAll, toggleStar, includePub, excludePub, moveToFront,
+  setDinner, removeDinner, isDinnerStopId, setEndTime,
   setStartPoint, clearStartPoint, setStartPlan, startPoiId, isRoleLocked,
 } from '../js/store.js';
-import { computeOncrawl, routeOrderFrom } from '../js/oncrawl.js';
+import { computeOncrawl, routeOrderFrom, dinnerSlack } from '../js/oncrawl.js';
 
 let passed = 0;
 function ok(name, fn) {
@@ -312,31 +312,36 @@ await okAsync(`over ${MAX_STOPS} stops -> crow fallback reason, no network`, asy
   assert.match(r.reason, /100/);
 });
 
-console.log('store.js: stars + route mutations');
-ok('starred pub cannot be removed until un-starred, then re-adds', () => {
+console.log('store.js: stars + candidate-pool mutations (v0.4.2)');
+ok('starred pub cannot be excluded until un-starred, then re-includes', () => {
   state.pois = [{ id: 'a', lat: 0, lng: 0 }, { id: 'b', lat: 1, lng: 1 }];
   state.routeIds = ['a', 'b'];
+  state.excludedIds = [];
   state.starredIds = [];
   state.routeSolved = true;
   toggleStar('a');
   assert.ok(state.starredIds.includes('a'));
   assert.strictEqual(state.routeSolved, false, 'star toggle is a planning edit -> stale');
-  assert.strictEqual(removeFromRoute('a'), false, 'removal must be refused while starred');
+  assert.strictEqual(excludePub('a'), false, 'exclusion must be refused while starred');
   assert.deepStrictEqual(state.routeIds, ['a', 'b']);
   toggleStar('a'); // un-star
-  assert.strictEqual(removeFromRoute('a'), true);
-  assert.deepStrictEqual(state.routeIds, ['b']);
-  addPubToRoute('a'); // re-add from the dropdown
-  assert.deepStrictEqual(state.routeIds, ['b', 'a']);
+  assert.strictEqual(excludePub('a'), true);
+  assert.deepStrictEqual(state.routeIds, ['b'], 'exclusion leaves the current tour');
+  assert.deepStrictEqual(state.excludedIds, ['a']);
+  assert.strictEqual(includePub('a'), true, 'Add re-includes as a candidate');
+  assert.deepStrictEqual(state.excludedIds, []);
+  assert.deepStrictEqual(state.routeIds, ['b'],
+    're-include does not touch the tour — Plan tour decides the subset');
 });
 ok('edits mark stale; Go next (moveToFront) does not', () => {
   state.routeIds = ['a', 'b'];
+  state.excludedIds = [];
   state.starredIds = [];
   state.routeSolved = true;
   moveToFront('b'); // "Go next": crawl progression, not a planning edit
   assert.deepStrictEqual(state.routeIds, ['b', 'a']);
-  assert.strictEqual(state.routeSolved, true, 'Go next must not light up Solve');
-  addPubToRoute('c'); // a real edit
+  assert.strictEqual(state.routeSolved, true, 'Go next must not light up Plan tour');
+  excludePub('a'); // a real edit
   assert.strictEqual(state.routeSolved, false);
 });
 
@@ -782,19 +787,18 @@ ok('setDinner adds/moves the stop; removeDinner cancels even on a starred pub', 
   clearAll();
   state.pois = [{ id: 'a', lat: 0, lng: 0 }];
   state.starredIds = ['a'];
-  addPubToRoute('a');
-  setDinner('a', null);
+  setDinner('a', null); // the star does not block the role
   assert.deepStrictEqual(state.routeIds, ['a']);
   assert.strictEqual(removeDinner(), true);
   assert.strictEqual(state.dinner, null);
   assert.deepStrictEqual(state.routeIds, [], 'dinner stop left the route');
-  addPubToRoute('a');
-  assert.strictEqual(removeFromRoute('a'), false, 'plain starred stops stay protected');
-  // Removing the dinner stop via removeFromRoute cancels the reservation too.
+  assert.strictEqual(excludePub('a'), false, 'plain starred stops stay protected');
+  // Cancelling the reservation takes the dinner stop out of the tour (the ✕
+  // on the dinner stop routes through removeDinner — app.js).
   clearAll();
   state.pois = [{ id: 'a', lat: 0, lng: 0 }];
   setDinner('a', null);
-  removeFromRoute('a');
+  removeDinner();
   assert.strictEqual(state.dinner, null);
   assert.deepStrictEqual(state.routeIds, []);
 });
@@ -803,16 +807,15 @@ console.log('store.js: v0.4.1 pool exclusion + one pub, one role + start plan');
 ok('start pub leaves the visitable pool; removing the role returns it', () => {
   clearAll();
   state.pois = [{ id: 'a', lat: 0, lng: 0 }, { id: 'b', lat: 1, lng: 1 }];
-  addPubToRoute('a');
-  addPubToRoute('b');
+  state.routeIds = ['a', 'b'];
   assert.strictEqual(setStartPoint(0, 0, 'a'), true);
-  assert.deepStrictEqual(state.routeIds, ['b'], 'the start pub left the route');
+  assert.deepStrictEqual(state.routeIds, ['b'], 'the start pub left the tour — it IS the depot');
   assert.strictEqual(startPoiId(), 'a');
   assert.ok(isRoleLocked('a') && !isRoleLocked('b'));
-  assert.strictEqual(addPubToRoute('a'), false, 'role-locked pub cannot rejoin the pool');
+  assert.strictEqual(includePub('a'), false, 'role-locked pub cannot rejoin the pool');
   assert.strictEqual(clearStartPoint(), true);
   assert.strictEqual(startPoiId(), null);
-  assert.strictEqual(addPubToRoute('a'), true, 'removing the role returns it to the pool');
+  assert.strictEqual(includePub('a'), true, 'removing the role returns it to the pool');
 });
 ok('one pub, one role: start and dinner refuse each other', () => {
   clearAll();
@@ -830,14 +833,12 @@ ok('a starred pub serves via its role; the star survives and protects it again',
   clearAll();
   state.pois = [{ id: 'a', lat: 0, lng: 0 }];
   state.starredIds = ['a'];
-  addPubToRoute('a');
   setDinner('a', null); // the star does not block the role change
   assert.deepStrictEqual(state.routeIds, ['a'], 'starred pub serves as dinner via its role');
   assert.ok(state.starredIds.includes('a'), 'the star survives the role change');
   removeDinner();
   assert.ok(state.starredIds.includes('a'));
-  assert.strictEqual(addPubToRoute('a'), true, 'back in the pool');
-  assert.strictEqual(removeFromRoute('a'), false, 'and the star protects it again');
+  assert.strictEqual(excludePub('a'), false, 'back in the pool, but the star protects it');
 });
 ok('setDinner keeps time settings across re-placing; start plan patches partially', () => {
   clearAll();
@@ -857,6 +858,17 @@ ok('setDinner keeps time settings across re-placing; start plan patches partiall
   setStartPlan({ dwell: 0 });
   assert.strictEqual(state.startPlan.targetTime, '18:00', 'patches are partial');
   assert.strictEqual(state.startPlan.dwell, 0);
+});
+ok('setEndTime: valid HH:MM kept, garbage → null (midnight default), no stale flag', () => {
+  clearAll();
+  state.routeSolved = true;
+  setEndTime('23:30');
+  assert.strictEqual(state.endTime, '23:30');
+  setEndTime('noon');
+  assert.strictEqual(state.endTime, null);
+  setEndTime('');
+  assert.strictEqual(state.endTime, null);
+  assert.strictEqual(state.routeSolved, true, 'time edits never mark the tour stale');
 });
 
 console.log('oncrawl.js: display re-rooting (bug A) + dinner pseudo-stop');
@@ -899,6 +911,345 @@ ok('formatClock / parseClock round-trip, incl. past-midnight wrap', () => {
   assert.strictEqual(parseClock('24:00'), null);
   assert.strictEqual(parseClock('noon'), null);
   assert.strictEqual(parseClock(null), null);
+});
+ok('wrapPastMidnight: a bound behind the anchor reads as the NEXT day', () => {
+  assert.strictEqual(wrapPastMidnight(23 * 60, 60), 60 + 1440, '01:00 after a 23:00 start → next day');
+  assert.strictEqual(wrapPastMidnight(23 * 60, 23 * 60 + 30), 23 * 60 + 30, 'a same-day bound stays');
+  assert.strictEqual(wrapPastMidnight(1200, 1200), 1200, 'equal → equal (the caller reads zero budget)');
+});
+ok('geoHref: lat-FIRST geo: URI with an encoded named destination', () => {
+  // Latitude FIRST — the opposite of the OSRM matrix's lon,lat. Base geo:lat,lng
+  // (iOS + Android) plus ?q=lat,lng(name) so Android Google Maps gets a label.
+  assert.strictEqual(
+    geoHref(51.5, -0.1, 'The Red Lion'),
+    'geo:51.5,-0.1?q=51.5,-0.1(The%20Red%20Lion)',
+    'spaces → %20 in the label'
+  );
+  // The label is URL-encoded so the href stays valid whatever the name holds.
+  assert.strictEqual(
+    geoHref(1, 2, 'Dog & Parrot'),
+    'geo:1,2?q=1,2(Dog%20%26%20Parrot)',
+    'ampersand → %26'
+  );
+  assert.strictEqual(
+    geoHref(1, 2, 'The (Old) Bell'),
+    'geo:1,2?q=1,2(The%20%28Old%29%20Bell)',
+    'parentheses inside the name are escaped so the q=(...) wrapper stays valid'
+  );
+  // No finite coords → null, so the caller omits the link rather than a broken href.
+  assert.strictEqual(geoHref(null, 2, 'x'), null);
+  assert.strictEqual(geoHref(1, NaN, 'x'), null);
+  assert.strictEqual(geoHref(undefined, undefined, 'x'), null);
+  // Missing name → empty label, still a valid href.
+  assert.strictEqual(geoHref(1, 2, null), 'geo:1,2?q=1,2()');
+});
+
+console.log('route.js: simulateRoute — the v0.4.2 budget bound');
+ok('lastDepartMin is the finish-by bound; endMin keeps the untimed walk home', () => {
+  const nodes = [{ lat: 0, lng: 0 }, { lat: 0.01, lng: 0 }, { lat: 0.02, lng: 0 }];
+  const m = [ // seconds: 10-min legs out, a 30-min walk home
+    [0, 600, 0],
+    [0, 0, 600],
+    [1800, 0, 0],
+  ];
+  const sim = simulateRoute(nodes, [0, 1, 2], { matrix: m, dwellPerStop: 0, startMinutes: 0 });
+  assert.strictEqual(sim.lastDepartMin, 20, 'arrive at the last pub at 20, no dwell → leave at 20');
+  assert.strictEqual(sim.endMin, 50, 'the walk home is still displayed (back at the depot)');
+  const dwelled = simulateRoute(nodes, [0, 1, 2], { matrix: m, dwellPerStop: 15, startMinutes: 0 });
+  assert.strictEqual(dwelled.lastDepartMin, 50, 'each stop\'s dwell counts before departing it');
+});
+
+console.log('route.js: planTour — the v0.4.2 orienteering planner');
+
+// Synthetic cost matrix (minutes → seconds) using an ARRIVAL-COST model:
+// arriving at a stop costs a fixed amount no matter where you come from,
+// m[i][j] = costs[j-1] for every i≠j. So a tour's travel time = the SUM of its
+// stops' costs, independent of ordering — which makes greedy insertion's
+// "least extra time" exactly "cheapest pub first", and the count-vs-brute-force
+// check meaningful (with candidate→candidate = 0 every stop after the first
+// would be free and everything would fit). m[j][0] = homeMin is the return leg:
+// huge in most tests, to prove the budget check EXCLUDES the untimed walk home
+// (v0.4.2: the finish-by applies to departing the LAST pub).
+function costMatrix(count, costs, homeMin) {
+  const n = count + 1;
+  const m = Array.from({ length: n }, () => new Array(n).fill(0));
+  for (let j = 1; j < n; j++) {
+    for (let i = 0; i < n; i++) {
+      if (i === j) continue;
+      m[i][j] = costs[j - 1] * 60; // arriving at j always costs costs[j-1]
+    }
+    m[j][0] = homeMin * 60; // return to depot (untimed by the budget)
+  }
+  return m;
+}
+const lineNodes = (count) => [
+  { lat: 0, lng: 0 },
+  ...Array.from({ length: count }, (_, i) => ({ lat: 0.01 * (i + 1), lng: 0 })),
+];
+
+// Brute force: the largest candidate subset with SOME ordering whose departure
+// from the last stop (arrival + dwell; the return leg untimed) fits the budget.
+function bruteMaxCount(m, n, budgetMin, dep, dwell) {
+  const perms = (arr) => (arr.length <= 1
+    ? [arr]
+    : arr.flatMap((x, i) => perms([...arr.slice(0, i), ...arr.slice(i + 1)]).map((p) => [x, ...p])));
+  let best = 0;
+  const cands = [];
+  for (let i = 1; i < n; i++) cands.push(i);
+  for (let mask = 0; mask < (1 << cands.length); mask++) {
+    const subset = cands.filter((_, i) => mask & (1 << i));
+    if (subset.length <= best) continue;
+    for (const p of perms(subset)) {
+      const order = [0, ...p];
+      let t = dep;
+      for (let i = 1; i < order.length; i++) {
+        t += m[order[i - 1]][order[i]] / 60;
+        t += dwell; // the dwell counts AFTER arriving — including the last stop
+      }
+      if (t <= budgetMin + 1e-9) { best = subset.length; break; }
+    }
+  }
+  return best;
+}
+
+ok('maximises the pub count vs brute force (5 candidates)', () => {
+  const m = costMatrix(5, [10, 20, 30, 40, 50], 999); // 999-min returns must NOT count
+  const nodes = lineNodes(5);
+  const res = planTour(nodes, {
+    candidates: [1, 2, 3, 4, 5],
+    budget: { departureMin: 0, endMin: 60 },
+    dwellPerStop: 0,
+    durationMatrix: m,
+  });
+  const brute = bruteMaxCount(m, nodes.length, 60, 0, 0);
+  assert.strictEqual(brute, 3, 'the 3 cheapest (10+20+30 = 60) fit exactly');
+  assert.strictEqual(res.feasible, true);
+  assert.strictEqual(res.included.length - 1, brute, 'count matches brute force');
+  assert.deepStrictEqual(res.included.slice(1).sort((a, b) => a - b), [1, 2, 3]);
+  assert.deepStrictEqual(res.dropped, [4, 5], 'the rest are reported as dropped');
+  assert.strictEqual(res.order[0], 0, 'the depot leads the planned circuit');
+});
+ok('budget ends at the LAST PUB: the untimed return leg never overruns it', () => {
+  const m = costMatrix(3, [10, 20, 30], 999); // 999-min walk home
+  const nodes = lineNodes(3);
+  // {10,20} departs the last pub at 30 ≤ 30 — FEASIBLE even though the walk
+  // home would blow past any sane bound.
+  const fit = planTour(nodes, {
+    candidates: [1, 2, 3], budget: { departureMin: 0, endMin: 30 },
+    dwellPerStop: 0, durationMatrix: m,
+  });
+  assert.strictEqual(fit.feasible, true);
+  assert.deepStrictEqual(fit.included.slice(1).sort((a, b) => a - b), [1, 2]);
+  assert.deepStrictEqual(fit.dropped, [3]);
+  // The LAST pub's dwell counts: with 5 min dwell, {10,20} departs at 40 > 30.
+  const dwelled = planTour(nodes, {
+    candidates: [1, 2, 3], budget: { departureMin: 0, endMin: 30 },
+    dwellPerStop: 5, durationMatrix: m,
+  });
+  assert.deepStrictEqual(dwelled.included.slice(1).sort((a, b) => a - b), [1],
+    'last-pub dwell included in the budget check');
+});
+ok('mandatory nodes are always in; non-candidates never are', () => {
+  const m = costMatrix(3, [10, 20, 30], 999);
+  const nodes = lineNodes(3);
+  const res = planTour(nodes, {
+    mandatory: [3], candidates: [1, 2, 3], // 3 is mandatory AND listed: forced in
+    budget: { departureMin: 0, endMin: 40 }, dwellPerStop: 0, durationMatrix: m,
+  });
+  assert.ok(res.included.includes(3), 'the mandatory (starred) node is in the tour');
+  // Budget 40: mandatory 30 + the cheapest other (10) = 40 fits exactly.
+  assert.deepStrictEqual(res.included.slice(1).sort((a, b) => a - b), [1, 3]);
+  assert.deepStrictEqual(res.dropped, [2]);
+});
+ok('dinner window mode 1: a candidate rescues a LATE direct arrival', () => {
+  // depot→dinner direct = 200 min — LATE for the [120,150] window. Via the
+  // candidate: 60 + 70 = 130 — inside. Insertions that reduce the violation
+  // are allowed, so the planner uses the candidate to fix the window.
+  const m = [
+    [0, 200 * 60, 60 * 60],
+    [0, 0, 0],
+    [0, 70 * 60, 0],
+  ];
+  const nodes = lineNodes(2);
+  const win = { dinnerIndex: 1, earliestMin: 120, latestMin: 150, departureMin: 0, dwellPerStop: 20, matrix: m };
+  const res = planTour(nodes, {
+    candidates: [2],
+    budget: { departureMin: 0, endMin: 400 },
+    dwellPerStop: 20, dwellDinner: 90,
+    window: win,
+    durationMatrix: m,
+  });
+  assert.strictEqual(res.feasible, true, 'the candidate rescues the window');
+  assert.deepStrictEqual(res.order, [0, 2, 1], 'dinner reached via the candidate');
+  assert.deepStrictEqual(res.dropped, []);
+});
+ok('dinner window mode 2: the tour lands the arrival inside the range', () => {
+  // Range [100,200]: a direct 150-min arrival is inside — no candidates needed.
+  const m1 = [[0, 150 * 60], [0, 0]];
+  const nodes1 = lineNodes(1);
+  const win1 = { dinnerIndex: 1, earliestMin: 100, latestMin: 200, departureMin: 0, dwellPerStop: 20, matrix: m1 };
+  const direct = planTour(nodes1, {
+    candidates: [], budget: { departureMin: 0, endMin: 400 },
+    dwellPerStop: 20, dwellDinner: 90, window: win1, durationMatrix: m1,
+  });
+  assert.strictEqual(direct.feasible, true);
+  assert.deepStrictEqual(direct.order, [0, 1]);
+  // Range [160,200]: the direct 150 arrival is EARLY — a candidate that
+  // delays dinner into the range (50 + 120 = 170) rescues it.
+  const m2 = [
+    [0, 150 * 60, 50 * 60],
+    [0, 0, 0],
+    [0, 120 * 60, 0],
+  ];
+  const nodes2 = lineNodes(2);
+  const win2 = { dinnerIndex: 1, earliestMin: 160, latestMin: 200, departureMin: 0, dwellPerStop: 20, matrix: m2 };
+  const delayed = planTour(nodes2, {
+    candidates: [2], budget: { departureMin: 0, endMin: 400 },
+    dwellPerStop: 20, dwellDinner: 90, window: win2, durationMatrix: m2,
+  });
+  assert.strictEqual(delayed.feasible, true, 'the candidate delays dinner into the range');
+  assert.deepStrictEqual(delayed.order, [0, 2, 1]);
+});
+ok('a reserved dinner is forced in even with NO window (v0.4.2)', () => {
+  // Node 2 is the dinner reservation (no window). It costs MORE than the
+  // other candidates — without the reservation rule the planner would drop it.
+  const m = costMatrix(3, [10, 30, 20], 999);
+  const nodes = lineNodes(3);
+  // Budget 40: the core (dinner 30) fits; the cheapest other pub (10) joins it
+  // exactly; the dearer node 3 (20) would overrun and is dropped.
+  const res = planTour(nodes, {
+    candidates: [1, 2, 3], dinnerIndex: 2,
+    budget: { departureMin: 0, endMin: 40 },
+    dwellPerStop: 0, dwellDinner: 0, durationMatrix: m,
+  });
+  assert.strictEqual(res.feasible, true);
+  assert.ok(res.included.includes(2), 'the reserved dinner is in the tour');
+  assert.deepStrictEqual(res.included.slice(1).sort((a, b) => a - b), [1, 2]);
+  assert.deepStrictEqual(res.dropped, [3]);
+  // Control: with no reservation named, the dearer pub IS dropped — the test
+  // above proves node 2 survived BECAUSE it is the reserved dinner.
+  const free = planTour(nodes, {
+    candidates: [1, 2, 3],
+    budget: { departureMin: 0, endMin: 40 },
+    dwellPerStop: 0, dwellDinner: 0, durationMatrix: m,
+  });
+  assert.ok(!free.included.includes(2), 'without the reservation the dearer pub is dropped');
+});
+ok('the dinner dwell is charged with no window (budget honesty)', () => {
+  // One pub, the reserved dinner: 50-min walk + 60-min dinner dwell = 110 >
+  // the 100-min budget → mandatory-overflow (the core alone overruns).
+  const m = costMatrix(1, [50], 999);
+  const nodes = lineNodes(1);
+  const over = planTour(nodes, {
+    candidates: [1], dinnerIndex: 1,
+    budget: { departureMin: 0, endMin: 100 },
+    dwellPerStop: 0, dwellDinner: 60, durationMatrix: m,
+  });
+  assert.strictEqual(over.reason, 'mandatory-overflow');
+  assert.strictEqual(over.feasible, false);
+  // Control: without naming the dinner node its 60-min dwell is unknown and
+  // the 50-min tour fits — proving the overflow came from dwellDinner, not travel.
+  const fits = planTour(nodes, {
+    candidates: [1],
+    budget: { departureMin: 0, endMin: 100 },
+    dwellPerStop: 0, dwellDinner: 60, durationMatrix: m,
+  });
+  assert.strictEqual(fits.feasible, true);
+});
+ok('INFEASIBLE reasons: no-time, mandatory-overflow, window', () => {
+  // node 2 costs 30 (the "starred pub") so the core alone overruns a 20-min budget.
+  const m = costMatrix(2, [10, 30], 999);
+  const nodes = lineNodes(2);
+  // end == start → zero budget; end before start → no time at all.
+  const zero = planTour(nodes, { candidates: [1, 2], budget: { departureMin: 600, endMin: 600 }, durationMatrix: m });
+  assert.strictEqual(zero.reason, 'no-time');
+  assert.strictEqual(zero.feasible, false);
+  const backwards = planTour(nodes, { candidates: [1], budget: { departureMin: 600, endMin: 500 }, durationMatrix: m });
+  assert.strictEqual(backwards.reason, 'no-time');
+  // The mandatory core alone overruns: the 30-min starred pub vs a 20-min budget.
+  const over = planTour(nodes, {
+    mandatory: [2], candidates: [1], budget: { departureMin: 0, endMin: 20 },
+    dwellPerStop: 0, durationMatrix: m,
+  });
+  assert.strictEqual(over.reason, 'mandatory-overflow');
+  assert.strictEqual(over.feasible, false);
+  assert.deepStrictEqual(over.dropped, [1], 'nothing fits — all candidates dropped');
+  // The window is unmeetable: dinner 200 min away, window [120,150], no candidates.
+  const mw = [[0, 200 * 60], [0, 0]];
+  const nw = lineNodes(1);
+  const ww = { dinnerIndex: 1, earliestMin: 120, latestMin: 150, departureMin: 0, dwellPerStop: 20, matrix: mw };
+  const late = planTour(nw, {
+    candidates: [], budget: { departureMin: 0, endMin: 400 },
+    dwellPerStop: 20, dwellDinner: 90, window: ww, durationMatrix: mw,
+  });
+  assert.strictEqual(late.reason, 'window');
+  assert.strictEqual(late.feasible, false);
+  assert.strictEqual(late.violation, 50, 'the best tour is 50 min LATE');
+});
+ok('tie-break: equal counts are broken by least total travel time', () => {
+  const m = costMatrix(3, [10, 20, 30], 999);
+  const nodes = lineNodes(3);
+  // Budget 40 fits {10,30} (40) AND {10,20} (30) — equal counts, different
+  // travel. The planner must prefer the cheaper {10,20}.
+  const res = planTour(nodes, {
+    candidates: [1, 2, 3], budget: { departureMin: 0, endMin: 40 },
+    dwellPerStop: 0, durationMatrix: m,
+  });
+  assert.strictEqual(res.feasible, true);
+  assert.deepStrictEqual(res.included.slice(1).sort((a, b) => a - b), [1, 2], 'least travel time wins');
+  assert.deepStrictEqual(res.dropped, [3]);
+});
+ok('finish-by behind the start reads as the NEXT DAY (midnight wrap)', () => {
+  const m = costMatrix(4, [10, 20, 30, 50], 999);
+  const nodes = lineNodes(4);
+  const dep = 23 * 60;                       // 23:00 start
+  const end = wrapPastMidnight(dep, 40);     // 00:40 → next day = 100 min of budget
+  const res = planTour(nodes, {
+    candidates: [1, 2, 3, 4], budget: { departureMin: dep, endMin: end },
+    dwellPerStop: 0, durationMatrix: m,
+  });
+  assert.strictEqual(res.feasible, true, 'the wrapped budget is 100 min, not a negative one');
+  assert.deepStrictEqual(res.included.slice(1).sort((a, b) => a - b), [1, 2, 3],
+    '10+20+30 = 60 ≤ 100, +50 would not fit');
+});
+
+console.log('store.js: v0.4.2 migration (pre-OP state)');
+ok('pre-OP saves load: exclusions/endTime default, curated routeIds stay usable', () => {
+  const out = migratePersisted({
+    routeIds: ['a', 'b'],
+    pois: [{ id: 'a', lat: 0, lng: 0 }, { id: 'b', lat: 1, lng: 1 }],
+  });
+  assert.deepStrictEqual(out.excludedIds, []);
+  assert.strictEqual(out.endTime, null, 'missing endTime → the midnight default');
+  assert.deepStrictEqual(out.routeIds, ['a', 'b'], 'a pre-first-plan route stays usable');
+  const g = migratePersisted({ routeIds: [], excludedIds: 'garbage', endTime: 'noon' });
+  assert.deepStrictEqual(g.excludedIds, []);
+  assert.strictEqual(g.endTime, null);
+  const kept = migratePersisted({ routeIds: [], excludedIds: ['a', 5, '', null], endTime: '23:30' });
+  assert.deepStrictEqual(kept.excludedIds, ['a'], 'garbage entries are dropped');
+  assert.strictEqual(kept.endTime, '23:30');
+});
+
+console.log('oncrawl.js: dinner slack + the planned tour (v0.4.2)');
+ok('dinnerSlack: late / too early / on-track, with the slack amount', () => {
+  assert.deepStrictEqual(dinnerSlack(218, 180, 210), { status: 'late', minutes: 8 }, '8 min past the reservation');
+  assert.deepStrictEqual(dinnerSlack(170, 180, 210), { status: 'early', minutes: 10 }, '10 min before the window opens');
+  assert.deepStrictEqual(dinnerSlack(195, 180, 210), { status: 'on', minutes: 15 }, 'on track, 15 min to spare');
+  assert.deepStrictEqual(dinnerSlack(210, 180, 210), { status: 'on', minutes: 0 }, 'right at the bound: on track, no slack');
+});
+ok('on-crawl reads a planned tour: head is next, Go next re-fronts, pubs only count', () => {
+  clearAll();
+  state.pois = [{ id: 'a', lat: 51.5, lng: -0.1 }, { id: 'b', lat: 51.51, lng: -0.1 }, { id: 'c', lat: 51.52, lng: -0.1 }];
+  state.routeIds = ['a', 'b', 'c']; // a Plan tour output — the depot is NOT in routeIds
+  let vm = computeOncrawl(state);
+  assert.strictEqual(vm.nextHop.id, 'a');
+  assert.strictEqual(vm.totalCount, 3, 'S/F are endpoints, not stops — only pubs count');
+  moveToFront('b'); // "Go next": crawl progression
+  assert.deepStrictEqual(state.routeIds, ['b', 'a', 'c']);
+  vm = computeOncrawl(state);
+  assert.strictEqual(vm.nextHop.id, 'b');
+  assert.deepStrictEqual(routeOrderFrom(vm.routePubs, 'c').map((p) => p.id), ['c', 'b', 'a'],
+    'display re-rooting works on the planned tour');
 });
 
 console.log('\n' + passed + ' checks passed' + (process.exitCode ? ' (with failures)' : ''));

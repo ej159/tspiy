@@ -1,23 +1,26 @@
 // app.js — wires state, map, routing and the two screens together.
-// `routeIds` (store.js) is the single source of truth: the planner edits it,
-// the crawl reads it, the map draws it. The ONLY automatic solve is the
-// straight-line one that runs when Find pubs returns results.
+// `routeIds` (store.js) is the single source of truth for THE TOUR. v0.4.2:
+// the planner is an ORIENTEERING planner — "Plan tour" SELECTS the max-count
+// subset of the candidate pool (found − excluded − role-locked) that fits the
+// start→finish-by budget and writes the tour into routeIds. The ONLY
+// automatic plan is the straight-line one that runs when Find pubs returns.
 
 import {
   state, save, load, clearAll, pubById,
-  isStarred, toggleStar, addPubToRoute, removeFromRoute, moveToFront, markRouteStale,
-  DINNER_ID, START_ID, DEFAULT_DWELL_START,
-  setStartPoint, clearStartPoint, setStartPlan, setDinner, removeDinner,
+  isStarred, toggleStar, includePub, excludePub, moveToFront, markRouteStale,
+  DINNER_ID, START_ID, DEFAULT_DWELL_START, DEFAULT_DWELL_PER_STOP, DEFAULT_DWELL_DINNER,
+  setStartPoint, clearStartPoint, setStartPlan, setEndTime, setDinner, removeDinner,
   isDinnerStopId, isRoleLocked, startPoiId,
 } from './store.js';
 import { findPubs } from './overpass.js';
-import { planRoute, solveCircuit, simulateRoute } from './route.js';
+import { planRoute, planTour, simulateRoute } from './route.js';
 import { getRoadMatrix, cachedMatrixFor, projectedMatrixFor } from './matrix.js';
 import {
   haversine, travelMinutes, formatDistance, formatTime, formatClock, parseClock,
-  circleToPolygon, watchPosition, stopPosition, pointInPolygon,
+  wrapPastMidnight, circleToPolygon, watchPosition, stopPosition, pointInPolygon,
+  geoHref,
 } from './geo.js';
-import { computeOncrawl, routeOrderFrom, skipPub, unskipPub, markVisited } from './oncrawl.js';
+import { computeOncrawl, routeOrderFrom, skipPub, unskipPub, markVisited, dinnerSlack } from './oncrawl.js';
 import {
   initMap, setDraft, clearDraft, showArea, renderPois, renderRoute, renderSpecial,
   renderPosition, renderSelection, addLocateControl, removeLocateControl,
@@ -48,6 +51,10 @@ let solving = false;        // a Drive solve is in flight
 let matrixHint = null;      // visible "road times unavailable — using crow" hint
 let selectedPoiId = null;   // on-crawl: pub picked for the Location card
 let crawlStartMinutes = nowMinutes(); // crawl start time (default: now, editable)
+let lastPlan = null;        // v0.4.2: the last Plan tour's report (transient):
+                            // { droppedIds, reason, violation, feasible } — what
+                            // was dropped and why a plan is infeasible. Not
+                            // persisted: re-planning regenerates it.
 
 function nowMinutes() {
   const d = new Date();
@@ -149,6 +156,15 @@ $('#start-target-time').addEventListener('change', (e) => {
   setStartPlan({ targetTime: e.target.value || null });
   const m = parseClock(e.target.value);
   if (m != null) crawlStartMinutes = m;
+  save();
+  render();
+});
+// Finish-by (v0.4.2): you must be able to DEPART the last pub by then — travel
+// + every dwell counted up to that point (the walk home is untimed but still
+// minimised). Default midnight; a time behind the start is read as the next day
+// (midnight-wrap-safe, like the dinner window).
+$('#end-time').addEventListener('change', (e) => {
+  setEndTime(e.target.value || null);
   save();
   render();
 });
@@ -345,6 +361,42 @@ function dinnerNodeIndex(nodes) {
   return nodes.findIndex((p) => p.id === DINNER_ID || (!!poiId && p.id === poiId));
 }
 
+/**
+ * The node set for a Plan tour (v0.4.2 OP planner): the depot (when
+ * resolvable) + every CANDIDATE pub — found − manually excluded − role-locked
+ * — + the dinner node (a POI dinner or the hand-picked point; the dinner POI
+ * is role-locked out of the pool but is still a node, v0.4.1). Returns
+ * { nodes, mandatory, candidates, dinnerIdx }: mandatory = starred nodes,
+ * candidates = the rest; dinnerIdx names the reserved dinner node, which
+ * planTour forces in (charging its dwell) whether or not a window is set.
+ */
+function planningSet() {
+  const s = startNode();
+  const nodes = s ? [s] : [];
+  for (const p of state.pois) {
+    if (isRoleLocked(p.id)) continue; // the start/dinner pubs serve their role
+    if (state.excludedIds.includes(p.id)) continue;
+    nodes.push(p);
+  }
+  if (state.dinner && state.dinner.poiId) {
+    const p = pubById(state.dinner.poiId); // a POI dinner joins as the dinner node
+    if (p && !nodes.some((x) => x.id === p.id)) nodes.push(p);
+  }
+  if (state.dinner && !state.dinner.poiId && state.dinner.point) {
+    const pt = state.dinner.point;
+    nodes.push({ id: DINNER_ID, name: 'Dinner', lat: pt.lat, lng: pt.lng, synthetic: true });
+  }
+  const dinnerIdx = dinnerNodeIndex(nodes);
+  const mandatory = [];
+  const candidates = [];
+  nodes.forEach((p, i) => {
+    if (i === 0) return; // the depot is never a candidate
+    if (isStarred(p.id)) mandatory.push(i);
+    else candidates.push(i);
+  });
+  return { nodes, mandatory, candidates, dinnerIdx };
+}
+
 // ---- time anchors and the dinner window (v0.4.1) ----------------------------
 
 // The crawl's start anchor in minutes: the start's target time when set (it
@@ -365,6 +417,20 @@ function startDwellMinutes() {
 // The simulation/solver depart the start at its target time + start dwell.
 function departureMinutes() {
   return startTargetMinutes() + startDwellMinutes();
+}
+
+/**
+ * The "finish by" bound in ABSOLUTE minutes (v0.4.2). Default: midnight.
+ * A bound behind the start is read across midnight — the v0.4.1 wrap rule
+ * extended to the whole-tour budget (crawls run late). The budget ends at
+ * the LAST PUB: departure from the last stop (arrival + its dwell) must beat
+ * it; the walk home is untimed. Equal to the start ⇒ zero budget: planTour
+ * flags it INFEASIBLE ('no-time').
+ */
+function endByMinutes() {
+  const raw = state.endTime != null ? parseClock(state.endTime) : 0; // null → midnight
+  if (raw == null) return startTargetMinutes(); // garbage → no bound (degraded)
+  return wrapPastMidnight(startTargetMinutes(), raw);
 }
 
 /**
@@ -519,6 +585,8 @@ function legStats(from, to, fromPub = null) {
 // handle drag — "we can't go that far"). Returns how many were dropped.
 // A hand-picked dinner point is exempt (the reservation stands anywhere);
 // a dinner POI that gets pruned cancels its reservation with the stop.
+// v0.4.2: dropped pubs are also EXCLUDED from candidacy, so the next Plan
+// tour doesn't re-insert them (starred pubs stay mandatory — the star wins).
 function pruneRouteToArea() {
   if (!state.area || state.routeIds.length === 0) return 0;
   const ring = state.area.type === 'polygon'
@@ -532,6 +600,9 @@ function pruneRouteToArea() {
   if (!outside.length) return 0;
   const drop = new Set(outside);
   state.routeIds = state.routeIds.filter((id) => !drop.has(id));
+  for (const id of outside) {
+    if (!isStarred(id) && !state.excludedIds.includes(id)) state.excludedIds.push(id);
+  }
   if (state.dinner && state.dinner.poiId && drop.has(state.dinner.poiId)) {
     state.dinner = null;
   }
@@ -553,14 +624,17 @@ function onPanelClick(e) {
     case 'finish-draw': finishPolygon(); break;
     case 'use-radius': confirmRadius(); break;
     case 'find': doFindPubs(); break;
-    case 'add-pub': addPubToRoute(id); save(); render(); break;
+    // v0.4.2: Add/✕ Remove edit CANDIDACY (the candidate pool), not the tour —
+    // "Plan tour" selects the subset that fits. Removing also leaves the
+    // current tour so the live view reflects it at once (store.excludePub).
+    case 'add-pub': includePub(id); save(); render(); break;
     case 'remove-pub':
       // The dinner point is removable regardless of stars (spec v0.4): removing
       // it cancels the reservation. Other stops keep star protection (which
-      // lives in store.removeFromRoute: it refuses starred ids).
+      // lives in store.excludePub: it refuses starred ids).
       if (isDinnerStopId(id)) removeDinner();
       else if (isStarred(id)) flashHint('Un-star to remove this stop first.');
-      else removeFromRoute(id);
+      else excludePub(id);
       save();
       render();
       break;
@@ -619,8 +693,6 @@ function onPanelClick(e) {
       render();
       break;
     case 'clear-selection': selectedPoiId = null; render(); break;
-    case 'move-up': moveRouteItem(id, -1); break;
-    case 'move-down': moveRouteItem(id, 1); break;
     case 'basis':
       state.solveBasis = mode;
       markRouteStale(); // switching basis after solving means re-solve
@@ -632,7 +704,7 @@ function onPanelClick(e) {
       save();
       render();
       break;
-    case 'solve': solveRoute(); break;
+    case 'plan': doPlanTour(); break;
     case 'start-crawl': setMode('oncrawl'); break;
     case 'visited': markVisited(state, id); afterCrawlAction(); break;
     case 'skip': skipPub(state, id); afterCrawlAction(); break;
@@ -658,54 +730,88 @@ function afterCrawlAction() {
   render();
 }
 
-// ---- solving ---------------------------------------------------------------
+// ---- planning (v0.4.2: the OP tour planner) ----------------------------------
 
-// The only user-triggered solve. Crow: straight-line NN+2-opt circuit,
-// synchronous. Drive: OSRM road times (cached per node-set); ANY failure falls
-// back to crow with a visible hint — planning never blocks on the network.
-// The depot joins the matrix as an extra coordinate; over the 100-node cap
-// getRoadMatrix refuses → crow fallback. v0.4.1: the dinner stop joins the
-// optimisation as a FREE node — when a time window is set, solveCircuit
-// searches for tours whose dinner arrival lands inside it (preferring
-// feasible tours; otherwise it returns the closest and the simulation flags
-// INFEASIBLE with a reason). With no resolvable start the route stays an open
-// path (degraded mode — the start card says so; no window applies).
-async function solveRoute() {
-  const nodes = circuitNodes();
-  if (nodes.length < 2 || solving) return;
+// The planTour opts for the CURRENT settings: the budget [departure,
+// finish-by], the dinner window (v0.4.1 shape — dinnerArrival/windowViolation
+// reuse it) and the dwells. `matrix` (seconds, or null for crow) feeds both
+// the cycle cost and the window check, so solve-time and display-time agree.
+function planOptsFor(set, matrix) {
+  const win = dinnerWindow();
+  return {
+    mandatory: set.mandatory,
+    candidates: set.candidates,
+    // v0.4.2: a reserved dinner is ALWAYS in the tour — the window (when set)
+    // bounds its ARRIVAL; without one it is still mandatory, and its dwell
+    // must be charged in the budget check (planTour's dinnerIndex).
+    dinnerIndex: set.dinnerIdx >= 0 ? set.dinnerIdx : undefined,
+    budget: { departureMin: departureMinutes(), endMin: endByMinutes() },
+    dwellPerStop: state.dinner ? state.dinner.dwellPerStop : DEFAULT_DWELL_PER_STOP,
+    dwellDinner: state.dinner ? state.dinner.dwellDinner : DEFAULT_DWELL_DINNER,
+    window: win && set.dinnerIdx >= 0
+      ? { ...win, dinnerIndex: set.dinnerIdx, matrix: matrix || undefined }
+      : undefined,
+    durationMatrix: matrix || undefined,
+  };
+}
+
+// Write a plan result into the state: routeIds BECOMES the planned tour;
+// lastPlan records the drops / infeasibility for the route card. A 'no-time'
+// result (finish-by at/before the start) plans nothing — the current tour is
+// kept and the card says why.
+function applyPlan(set, result, basis) {
+  if (result.reason === 'no-time') {
+    lastPlan = { droppedIds: [], reason: 'no-time', violation: 0, feasible: false };
+    return;
+  }
+  state.routeIds = result.order.slice(1).map((i) => set.nodes[i].id); // depot leads → drop it
+  state.solveBasis = basis;
+  state.routeSolved = true;
+  lastPlan = {
+    droppedIds: result.dropped.map((i) => set.nodes[i].id),
+    reason: result.reason,
+    violation: result.violation,
+    feasible: result.feasible,
+  };
+}
+
+// The only user-triggered plan. Crow: straight-line greedy insertion +
+// windowed 2-opt, synchronous. Drive: OSRM road times (cached per node-set);
+// ANY failure falls back to crow with a visible hint — planning never blocks
+// on the network. The depot joins the matrix as an extra coordinate; over the
+// 100-node cap getRoadMatrix refuses → crow fallback. With no resolvable
+// start the route stays an open path (degraded mode — the start card says
+// so): no depot, no budget, no selection (v0.4.1 behaviour).
+async function doPlanTour() {
+  const set = planningSet();
+  if (set.nodes.length < 2 || solving) return;
   solving = true;
   matrixHint = null;
   render();
   let basis = state.solveBasis;
-  let order = null;
-  const hasStart = !!startNode();
-  const win = dinnerWindow();
-  const windowOpts = win ? { ...win, dinnerIndex: dinnerNodeIndex(nodes) } : undefined;
-  const seed = nodes.map((_, i) => i); // the user's current order
-  if (basis === 'drive' && hasStart) {
-    const res = await getRoadMatrix(nodes);
+  let result = null;
+  if (basis === 'drive' && startNode()) {
+    const res = await getRoadMatrix(set.nodes);
     if (res.ok) {
-      order = solveCircuit(nodes, {
-        durationMatrix: res.durations,
-        // The window check must use the SAME road times the cycle cost does.
-        window: windowOpts ? { ...windowOpts, matrix: res.durations } : undefined,
-        seed,
-      });
+      result = planTour(set.nodes, planOptsFor(set, res.durations));
     } else {
       console.info('OSRM fallback:', res.reason);
       basis = 'crow';
       matrixHint = 'road times unavailable — using crow';
     }
   }
-  if (!order) {
-    order = hasStart
-      ? solveCircuit(nodes, { window: windowOpts, seed })
-      : planRoute(nodes); // no start: open path (v0.3 behaviour)
-  }
-  state.routeIds = order.slice(hasStart ? 1 : 0).map((i) => nodes[i].id);
-  state.solveBasis = basis;
-  state.routeSolved = true;
   solving = false;
+  if (result) {
+    applyPlan(set, result, basis);
+  } else if (startNode()) {
+    applyPlan(set, planTour(set.nodes, planOptsFor(set, null)), basis);
+  } else {
+    // Degraded open path (v0.4.1): no depot, no budget, no selection.
+    state.routeIds = planRoute(set.nodes).map((i) => set.nodes[i].id);
+    state.solveBasis = basis;
+    state.routeSolved = true;
+    lastPlan = null;
+  }
   save();
   render();
 }
@@ -781,48 +887,44 @@ async function doFindPubs() {
       : circleToPolygon(state.area.center, state.area.radius);
     const pois = await findPubs(polygon);
     state.pois = pois;
-    // EVERYTHING found goes into the route, then the one automatic solve runs.
+    // v0.4.2: Find fills the CANDIDATE POOL (everything found, minus the
+    // role-locked pubs); the one automatic solve becomes an automatic PLAN
+    // TOUR on the crow basis — the one-shot behaviour is unchanged.
     state.starredIds = [];
+    state.excludedIds = [];
     state.visitedIds = [];
     state.skippedIds = [];
     state.solveBasis = 'crow';
     state.routeSolved = false;
     matrixHint = null;
     selectedPoiId = null;
+    lastPlan = null;
     // The dinner reservation survives Find when its stop survives: a POI dinner
     // must still be a known pub, else the reservation is dropped. A hand-picked
     // dinner point is independent of the pub set and joins as an extra node.
     if (state.dinner && state.dinner.poiId && !pois.some((p) => p.id === state.dinner.poiId)) {
       state.dinner = null;
     }
-    const nodes = [];
-    const s = startNode();
-    if (s) nodes.push(s);
-    // v0.4.1 pool exclusion: a found pub serving as the start is already the
-    // depot node — it must not also join as a regular stop. A dinner POI stays
-    // in the node set (the optimiser places it as the free, constrained node).
-    const startPub = startPoiId();
-    const pubNodes = pois.filter((p) => p.id !== startPub);
-    if (state.dinner && !state.dinner.poiId && state.dinner.point) {
-      pubNodes.push({ id: DINNER_ID, name: 'Dinner', lat: state.dinner.point.lat, lng: state.dinner.point.lng, synthetic: true });
-    }
-    nodes.push(...pubNodes);
-    const hasStart = !!s;
-    let order;
-    if (nodes.length >= 2 && hasStart) {
-      const win = dinnerWindow();
-      order = solveCircuit(nodes, {
-        window: win ? { ...win, dinnerIndex: dinnerNodeIndex(nodes) } : undefined,
-        seed: nodes.map((_, i) => i),
-      });
+    const set = planningSet();
+    const hasStart = !!startNode();
+    if (set.nodes.length >= 2 && hasStart) {
+      const result = planTour(set.nodes, planOptsFor(set, null));
+      if (result.reason === 'no-time') {
+        // Degenerate budget (finish-by at/before the start): no auto-plan —
+        // the route card explains it when Plan tour is pressed.
+        state.routeSolved = false;
+      } else {
+        applyPlan(set, result, 'crow');
+      }
     } else {
-      order = planRoute(nodes); // no start: open path (v0.3 behaviour)
+      state.routeIds = planRoute(set.nodes).map((i) => set.nodes[i].id); // degraded open path
+      state.routeSolved = true;
     }
-    state.routeIds = order.slice(hasStart ? 1 : 0).map((i) => nodes[i].id);
-    state.routeSolved = true;
     loading = false;
     findMessage = pois.length
-      ? `${pois.length} pub${pois.length === 1 ? '' : 's'} found — all added to the route.`
+      ? (lastPlan && !lastPlan.feasible
+        ? `${pois.length} pub${pois.length === 1 ? '' : 's'} found — the plan is INFEASIBLE, see the route card.`
+        : `${pois.length} pub${pois.length === 1 ? '' : 's'} found — tour planned (${state.routeIds.length} stops).`)
       : 'No pubs found in that area. Try a bigger area.';
     if (pois.length) fitPubs(pois);
     save();
@@ -834,16 +936,6 @@ async function doFindPubs() {
 }
 
 // ---- crawl lifecycle -----------------------------------------------------
-
-function moveRouteItem(id, dir) {
-  const i = state.routeIds.indexOf(id);
-  const j = i + dir;
-  if (i < 0 || j < 0 || j >= state.routeIds.length) return;
-  [state.routeIds[i], state.routeIds[j]] = [state.routeIds[j], state.routeIds[i]];
-  markRouteStale();
-  save();
-  render();
-}
 
 function endCrawl() {
   state.visitedIds = [];
@@ -879,6 +971,7 @@ function doClearAll() {
   solving = false;
   matrixHint = null;
   selectedPoiId = null;
+  lastPlan = null;
   pickStart = false;
   pickDinner = false;
   dinnerFormOpen = false;
@@ -979,9 +1072,10 @@ function renderPlanner() {
   $('#btn-start-crawl').disabled = route.length === 0;
   renderRouteSummary(route);
   renderRouteList(route);
-  renderSolveControls();
+  renderPlanControls();
+  renderPlanReport();
 
-  // map markers — ALL found POIs; out-of-route stay dimmed
+  // map markers — ALL found POIs; out-of-tour stay dimmed
   const routeIds = route.map((p) => p.id);
   const dinnerId = state.dinner ? (state.dinner.poiId || DINNER_ID) : null;
   const key = `planner|${routeIds.join(',')}|${state.starredIds.join(',')}|${state.pois.length}|${dinnerId || ''}`;
@@ -991,13 +1085,16 @@ function renderPlanner() {
       starredIds: state.starredIds,
       dinnerId,
       onClick: (pub) => {
-        // Marker click toggles route membership; starred stops are protected.
-        // The dinner stop is managed from its card — no toggle here.
+        // Marker click toggles CANDIDACY (v0.4.2 OP planner): tap a candidate
+        // to exclude it from the next Plan tour, tap an excluded pub to
+        // re-include it. Starred stops are protected; the dinner stop is
+        // managed from its card — no toggle here.
         if (isDinnerStopId(pub.id)) return;
-        if (state.routeIds.includes(pub.id)) {
-          if (isStarred(pub.id)) flashHint('Un-star to remove this stop first.');
-          else removeFromRoute(pub.id);
-        } else if (!addPubToRoute(pub.id)) {
+        if (state.excludedIds.includes(pub.id)) {
+          includePub(pub.id);
+        } else if (isStarred(pub.id)) {
+          flashHint('Un-star to exclude this pub.');
+        } else if (!excludePub(pub.id)) {
           // Pool exclusion (v0.4.1): the start pub serves its role only.
           if (isRoleLocked(pub.id)) flashHint('That pub is the start point — one pub, one role.');
         }
@@ -1008,19 +1105,26 @@ function renderPlanner() {
     markerKey = key;
   }
   const start = startNode();
-  renderRoute(route, { start }); // the circuit line closes back to the depot
+  // v0.4.2: NO route lines until the tour is planned — "the route between the
+  // points should not be drawn until I press optimise". Markers stay; only the
+  // connecting path waits for Plan tour (or the one-shot plan after Find).
+  if (state.routeSolved) renderRoute(route, { start }); // circuit closes at the depot
+  else renderRoute([]);
   renderSpecial(start, state.dinner && !state.dinner.poiId ? state.dinner.point : null);
   renderSelection(null); // no selection in the planner — clear any leftover ring/lines
 }
 
 function pubRow(pub) {
-  const inRoute = state.routeIds.includes(pub.id);
+  // v0.4.2: the dropdown's Add/✕ verbs edit CANDIDACY (the candidate pool),
+  // not tour membership — "Plan tour" selects the subset that fits.
+  const excluded = state.excludedIds.includes(pub.id);
   const starred = isStarred(pub.id);
   const name = esc(pub.name || `Unnamed ${pub.amenity || 'pub'}`);
   const hours = pub.openingHours ? `<span class="hrs">${esc(pub.openingHours)}</span>` : '';
   // Pool exclusion (v0.4.1): a found pub serving as the START leaves the
   // visitable pool — no Add button until the role is removed. (The dinner pub
-  // stays in the route as the dinner stop, so it keeps its Remove button.)
+  // stays in the route as the dinner stop, so it keeps its Remove button —
+  // which cancels the reservation.)
   if (startPoiId() === pub.id) {
     return `<div class="pub-row">
       <span class="pub-name">${starred ? '<span class="star-ic" title="Must visit">★</span> ' : ''}${name}</span>
@@ -1032,9 +1136,9 @@ function pubRow(pub) {
     <span class="pub-name">${starred ? '<span class="star-ic" title="Must visit">★</span> ' : ''}${name}</span>
     <span class="badge">${pub.amenity === 'bar' ? 'bar' : 'pub'}</span>
     ${hours}
-    ${inRoute
-      ? `<button class="btn tiny danger" type="button" data-action="remove-pub" data-id="${esc(pub.id)}" ${starred ? 'disabled title="Un-star to remove"' : 'title="Remove from route"'} aria-label="Remove from route">✕ Remove</button>`
-      : `<button class="btn tiny" type="button" data-action="add-pub" data-id="${esc(pub.id)}">Add</button>`}
+    ${excluded
+      ? `<button class="btn tiny" type="button" data-action="add-pub" data-id="${esc(pub.id)}" title="Re-include as a candidate for the next Plan tour">Add</button>`
+      : `<button class="btn tiny danger" type="button" data-action="remove-pub" data-id="${esc(pub.id)}" ${starred ? 'disabled title="Un-star to remove"' : 'title="Exclude from the next Plan tour"'} aria-label="Exclude from candidacy">✕ Remove</button>`}
   </div>`;
 }
 
@@ -1043,19 +1147,20 @@ function starBtn(pub) {
   return `<button class="btn tiny star-btn${on ? ' on' : ''}" type="button" data-action="toggle-star" data-id="${esc(pub.id)}" aria-label="${on ? 'Un-star' : 'Star'} — must visit" title="${on ? 'Must visit — un-star to allow removal' : 'Mark as must visit'}">${on ? '★' : '☆'}</button>`;
 }
 
-function renderSolveControls() {
+function renderPlanControls() {
   document.querySelectorAll('[data-action="basis"]').forEach((b) => {
     b.classList.toggle('active', b.dataset.mode === state.solveBasis);
   });
   document.querySelectorAll('[data-action="units"]').forEach((b) => {
     b.classList.toggle('active', b.dataset.mode === state.units);
   });
-  const btn = $('#btn-solve');
-  const stale = !state.routeSolved && state.routeIds.length >= 2;
-  btn.disabled = solving || state.routeIds.length < 2;
-  btn.textContent = solving ? 'Solving…' : 'Solve route';
-  btn.classList.toggle('cta', stale); // stale route: Solve is the primary CTA
-  const hint = $('#solve-hint');
+  const btn = $('#btn-plan');
+  const { nodes } = planningSet();
+  const stale = !state.routeSolved && nodes.length >= 2;
+  btn.disabled = solving || nodes.length < 2;
+  btn.textContent = solving ? 'Planning…' : 'Plan tour';
+  btn.classList.toggle('cta', stale); // stale plan: Plan tour is the primary CTA
+  const hint = $('#plan-hint');
   if (matrixHint) {
     hint.textContent = matrixHint;
     hint.hidden = false;
@@ -1064,15 +1169,59 @@ function renderSolveControls() {
   }
 }
 
+// The plan report (v0.4.2): what the last Plan tour dropped and why, or why
+// the plan is INFEASIBLE — the OP planner may DROP non-mandatory candidates
+// that don't fit the [start, finish-by] budget; mandatory (starred + dinner)
+// are never dropped, they make the plan infeasible instead.
+function renderPlanReport() {
+  const el = $('#plan-report');
+  if (!el) return;
+  if (!lastPlan) { el.innerHTML = ''; el.hidden = true; return; }
+  el.hidden = false;
+  const endLabel = formatClock(endByMinutes());
+  let html = '';
+  if (lastPlan.reason === 'no-time') {
+    html += `<div class="sim-bad">INFEASIBLE — the finish-by time (${endLabel}) is at or before the start. Set a later finish-by (or an earlier start) and plan again.</div>`;
+  } else if (lastPlan.reason === 'mandatory-overflow') {
+    html += `<div class="sim-bad">INFEASIBLE — even the must-visits alone (starred pubs + dinner) don't fit before ${endLabel}. Un-star some stops, shorten the dwells, or finish later. The tour shown is the best attempt.</div>`;
+  } else if (lastPlan.reason === 'window') {
+    const win = dinnerWindow();
+    const v = lastPlan.violation;
+    // Which bound broke: the planned tour's projected dinner arrival
+    // (simulateCurrent runs the forward sim on the current routeIds order).
+    const res = simulateCurrent();
+    const arr = res ? res.sim.dinnerArrivalMin : null;
+    const side = win && arr != null
+      ? (arr < win.earliestMin ? ' EARLY' : arr > win.latestMin ? ' LATE' : '')
+      : '';
+    html += `<div class="sim-bad">INFEASIBLE — no tour of the candidates fits the budget AND lands dinner inside its window${win ? ` (${formatClock(win.earliestMin)}–${formatClock(win.latestMin)})` : ''}${side ? `: the best tour arrives ${formatTime(v)} ${side}` : ''}. Move the dinner reservation, widen the window, or plan again with more time.</div>`;
+  }
+  if (lastPlan.droppedIds.length) {
+    const names = lastPlan.droppedIds
+      .map((id) => pubById(id))
+      .filter(Boolean)
+      .map((p) => esc(p.name || `Unnamed ${p.amenity || 'pub'}`));
+    if (names.length) {
+      html += `<details class="plan-drops">
+        <summary>Dropped ${names.length} pub${names.length === 1 ? '' : 's'} — didn't fit before ${endLabel}</summary>
+        <div class="hint">They stay candidates — plan again with a later finish-by or shorter dwells to fit more. ${names.join(' · ')}</div>
+      </details>`;
+    }
+  }
+  el.innerHTML = html;
+}
+
 function renderRouteSummary(route) {
   const el = $('#route-summary');
   if (route.length === 0) {
-    el.innerHTML = '<span class="hint">Add pubs to build a route — dropdown above or tap markers.</span>';
+    el.innerHTML = state.pois.length
+      ? '<span class="hint">No tour yet — press <strong>Plan tour</strong> to pick the pubs that fit your night.</span>'
+      : '<span class="hint">Find pubs (or tap markers) to build the candidate pool, then press <strong>Plan tour</strong>.</span>';
     $('#matrix-attr').hidden = true;
     return;
   }
   if (!state.routeSolved) {
-    el.innerHTML = `<strong>${route.length} ${route.length === 1 ? 'stop' : 'stops'}</strong> · <span class="stale-tag">not optimised</span>`;
+    el.innerHTML = `<strong>${route.length} ${route.length === 1 ? 'stop' : 'stops'}</strong> · <span class="stale-tag">not planned</span>`;
     $('#matrix-attr').hidden = true;
     return;
   }
@@ -1084,8 +1233,26 @@ function renderRouteSummary(route) {
 function renderRouteList(route) {
   const el = $('#route-list');
   if (route.length === 0) { el.innerHTML = ''; return; }
-  let prev = null;
-  el.innerHTML = route.map((pub, i) => {
+  // v0.4.2: no manual ↑/↓ — the OP planner owns the order ("Plan tour").
+  // ✕ excludes the pub from candidacy (and from this tour); ★ marks a
+  // must-visit (mandatory in every plan). S and F are the SAME point (the
+  // depot): the circuit starts and ends there, so both endpoints appear in
+  // the list — pubs keep the stop numbering (1..n), S/F are the endpoints.
+  const start = startNode();
+  let html = '';
+  if (start) {
+    const startPub = startPoiId() ? pubById(startPoiId()) : null;
+    const sName = startPub
+      ? esc(startPub.name || 'Unnamed pub')
+      : state.startPoint ? 'Your start point' : 'Your location';
+    html += `<div class="route-row route-endpoint">
+      <span class="route-num endpoint-s">S</span>
+      <span class="route-name">${sName}</span>
+      <span class="route-leg hint">start &amp; finish — same point</span>
+    </div>`;
+  }
+  let prev = start;
+  html += route.map((pub, i) => {
     const leg = prev ? formatDistance(haversine(prev, pub), state.units) : '';
     prev = pub;
     const name = esc(pub.name || `Unnamed ${pub.amenity || 'pub'}`);
@@ -1096,12 +1263,19 @@ function renderRouteList(route) {
       <span class="route-name">${name}</span>
       <span class="route-leg">${leg}</span>
       <span class="route-btns">
-        <button class="btn tiny" type="button" data-action="move-up" data-id="${esc(pub.id)}" ${i === 0 ? 'disabled' : ''} aria-label="Move up">↑</button>
-        <button class="btn tiny" type="button" data-action="move-down" data-id="${esc(pub.id)}" ${i === route.length - 1 ? 'disabled' : ''} aria-label="Move down">↓</button>
-        <button class="btn tiny" type="button" data-action="remove-pub" data-id="${esc(pub.id)}" ${starred ? 'disabled title="Un-star to remove"' : 'title="Remove — stays in the dropdown"'} aria-label="Remove from route">✕</button>
+        <button class="btn tiny" type="button" data-action="remove-pub" data-id="${esc(pub.id)}" ${starred ? 'disabled title="Un-star to remove"' : 'title="Exclude — stays a candidate in the dropdown"'} aria-label="Exclude from the tour">✕</button>
       </span>
     </div>`;
   }).join('');
+  if (start) {
+    const backLeg = route.length ? formatDistance(haversine(route[route.length - 1], start), state.units) : '';
+    html += `<div class="route-row route-endpoint">
+      <span class="route-num endpoint-s">F</span>
+      <span class="route-name">Finish — back at the start</span>
+      <span class="route-leg">${backLeg}</span>
+    </div>`;
+  }
+  el.innerHTML = html;
 }
 
 // ---- start point + dinner reservation cards (v0.4) -------------------------
@@ -1142,15 +1316,18 @@ function renderStartCard() {
 
   const plan = state.startPlan || { targetTime: null, dwell: DEFAULT_DWELL_START };
   setInput($('#start-target-time'), plan.targetTime || formatClock(crawlStartMinutes));
+  setInput($('#end-time'), state.endTime || '00:00');
   setInput($('#start-dwell-slider'), String(plan.dwell));
   setInput($('#start-dwell-num'), String(plan.dwell));
 
-  // Departure preview: target + dwell (the simulation departs then).
+  // Departure preview: target + dwell (the simulation departs then); the
+  // finish-by shows the wrapped absolute bound the tour must beat.
   const hint = $('#start-sim-hint');
   const dep = departureMinutes();
-  hint.textContent = plan.targetTime
+  hint.textContent = (plan.targetTime
     ? `Departs at ${formatClock(dep)} (start by ${plan.targetTime}${plan.dwell ? ` + ${formatTime(plan.dwell)} at the start` : ''}).`
-    : 'No start time set — the crawl departs "now" (the time you loaded the page).';
+    : 'No start time set — the crawl departs "now" (the time you loaded the page).')
+    + ` You must leave the last pub by ${formatClock(endByMinutes())} (the walk home isn't timed).`;
 }
 
 // Only touch an input when it isn't focused — re-renders fire on every GPS
@@ -1237,6 +1414,7 @@ function renderDinnerCard() {
     <div><span class="hint">Dinner arrival</span><strong>${sim.dinnerArrivalMin != null ? formatClock(sim.dinnerArrivalMin) : '—'}</strong></div>
     ${!range && d.targetTime ? `<div><span class="hint">Reservation</span><strong>${esc(d.targetTime)}</strong></div>` : ''}
     ${range && win && sim.dinnerArrivalMin != null ? `<div><span class="hint">Effective reservation</span><strong>${formatClock(sim.dinnerArrivalMin)}</strong></div>` : ''}
+    <div><span class="hint">Leave last pub</span><strong>${formatClock(sim.lastDepartMin)}</strong></div>
     <div><span class="hint">Back at start</span><strong>${formatClock(sim.endMin)}</strong></div>
   </div>`;
   if (win && sim.dinnerArrivalMin != null) {
@@ -1253,8 +1431,82 @@ function renderDinnerCard() {
   } else if (!range && !d.targetTime) {
     html += '<div class="hint">No reservation time set — set one to check the window.</div>';
   }
+  // v0.4.2: the budget ends at the LAST PUB — departure from the last stop
+  // (arrival + its dwell) must beat the finish-by bound. The walk home is
+  // untimed ("it doesn't matter how long it takes me to get home"), so the
+  // check is on lastDepartMin, not endMin.
+  const endBy = endByMinutes();
+  if (sim.lastDepartMin > endBy) {
+    html += `<div class="sim-bad">INFEASIBLE — you'd leave the last pub at ${formatClock(sim.lastDepartMin)}, after your finish-by (${formatClock(endBy)}). The walk home isn't timed, but the last drink must end by then. Plan tour will drop what doesn't fit; un-star, shorten dwells, or finish later to keep more.</div>`;
+  }
   html += `<div class="hint">Travel ${formatTime(sim.totalTravelMin)} + dwell ${formatTime(sim.totalDwellMin)} = <strong>${formatTime(total)}</strong> total · ${road ? 'OSRM road times' : 'straight-line crow estimates'}${sim.fallbackLegs ? ` · ${sim.fallbackLegs} leg${sim.fallbackLegs === 1 ? '' : 's'} fell back to straight-line` : ''}</div>`;
   out.innerHTML = html;
+}
+
+/**
+ * Live dinner status for the on-crawl pane (v0.4.2): are we running late or
+ * too early for dinner, and by how much? The ETA comes from the timeline the
+ * pane already has: with a position, walk the REMAINING stops from where we
+ * are (each stop before dinner adds its dwell); without one, fall back to the
+ * planned timeline (simulateCurrent). Mode 1 compares against the hard window
+ * [T−30, T]; mode 2 against the optimiser's picked time (when the plan knows
+ * it) and the user's range. Returns null when there is nothing to say.
+ */
+function dinnerLiveStatus(vm) {
+  const d = state.dinner;
+  if (!d) return null;
+  const dinnerId = d.poiId || DINNER_ID;
+  if (state.visitedIds.includes(dinnerId)) return { visited: true };
+  if (!state.routeIds.includes(dinnerId)) return null; // dinner left the route
+  const win = dinnerWindow();
+  if (!win) return null; // no usable window → nothing to be late/early for
+  let etaMin = null;
+  if (state.position) {
+    // ETA from NOW along the remaining route, stopping AT dinner's arrival.
+    const snapPub = state.position.manual && state.manualPos && state.manualPos.snapId
+      ? pubById(state.manualPos.snapId)
+      : null;
+    let t = nowMinutes();
+    let prev = state.position;
+    let prevPub = snapPub;
+    for (const p of vm.routePubs) {
+      t += legStats(prev, p, prevPub).min;
+      if (p.id === dinnerId) { etaMin = t; break; }
+      t += d.dwellPerStop;
+      prev = p;
+      prevPub = pubById(p.id) || null; // a hand-picked dinner point is not a POI
+    }
+  } else {
+    const res = simulateCurrent();
+    if (res && res.sim.dinnerArrivalMin != null) etaMin = res.sim.dinnerArrivalMin;
+  }
+  if (etaMin == null) return null; // dinner not reachable on the remaining route
+  // Mode 2: the LATE bound is the optimiser's picked time when the plan knows
+  // one inside the range; else the range end. The EARLY bound is always the
+  // window's earliest (range start / T−30).
+  let lateRef = win.latestMin;
+  if (d.timeMode === 'range') {
+    const res = simulateCurrent();
+    const pick = res ? res.sim.dinnerArrivalMin : null;
+    if (pick != null && pick >= win.earliestMin && pick <= win.latestMin) lateRef = pick;
+  }
+  return { ...dinnerSlack(etaMin, win.earliestMin, lateRef), etaMin, win };
+}
+
+function renderDinnerStatus(vm) {
+  const el = $('#dinner-status');
+  const info = dinnerLiveStatus(vm);
+  if (!info) { el.hidden = true; el.innerHTML = ''; return; }
+  el.hidden = false;
+  if (info.visited) { el.innerHTML = '<div class="sim-ok">Dinner — visited ✓</div>'; return; }
+  const eta = `Dinner ${formatClock(info.etaMin)}`;
+  if (info.status === 'late') {
+    el.innerHTML = `<div class="sim-bad">${eta} — ${formatTime(info.minutes)} late</div>`;
+  } else if (info.status === 'early') {
+    el.innerHTML = `<div class="sim-warn">Too early — window opens ${formatClock(info.win.earliestMin)} · ${eta} is ${formatTime(info.minutes)} early</div>`;
+  } else {
+    el.innerHTML = `<div class="sim-ok">${eta} — on track, ${formatTime(info.minutes)} to spare</div>`;
+  }
 }
 
 function renderOncrawl() {
@@ -1299,6 +1551,9 @@ function renderOncrawl() {
   }
   $('#crawl-attr').hidden = !roadUsed;
 
+  // v0.4.2: live dinner status — late / too early / on track, with the slack.
+  renderDinnerStatus(vm);
+
   renderLocationCards();
   renderNearby();
 
@@ -1319,10 +1574,17 @@ function renderOncrawl() {
     // (position snapped to a pub); from a free GPS/manual point this one leg
     // stays straight-line at driving speed — labelled either way.
     const leg = legStats(state.position, pub, snapPub);
+    // v0.4.2: "Navigate" hands the device's maps app the next stop's coords via
+    // a geo: URI (latitude FIRST). The next stop is a found POI or a hand-picked
+    // dinner point — both carry lat/lng; the link is omitted if coords aren't
+    // finite rather than rendering a broken href.
+    const stopName = pub.name || 'Unnamed ' + (pub.amenity || 'pub');
+    const navHref = geoHref(pub.lat, pub.lng, stopName);
     body.innerHTML = `
       <div class="hint">Next stop</div>
-      <div class="next-name">${starBtn(pub)} ${esc(pub.name || 'Unnamed ' + (pub.amenity || 'pub'))}</div>
+      <div class="next-name">${starBtn(pub)} ${isDinnerStopId(pub.id) ? '<span class="d-badge" title="Dinner reservation">D</span> ' : ''}${esc(stopName)}</div>
       <div class="next-meta">${formatDistance(leg.km, state.units)} · ${formatTime(leg.min)} ${leg.mode} <span class="hint">(${leg.label})</span></div>
+      ${navHref ? `<div class="next-nav"><a class="btn small ghost" href="${navHref}" rel="noopener">📍 Navigate to ${esc(stopName)}</a></div>` : ''}
       <div class="row">
         <button class="btn primary" type="button" data-action="visited" data-id="${esc(pub.id)}">I’m here ✓</button>
         <button class="btn" type="button" data-action="skip" data-id="${esc(pub.id)}">Skip for now</button>
@@ -1363,8 +1625,9 @@ function renderOncrawl() {
         const fromHere = selectedPoiId === p.id;
         return `<div class="sel-row${fromHere ? ' selected' : ''}">
           <span class="route-num">${i + 1}</span>
+          ${isDinnerStopId(p.id) ? '<span class="d-badge" title="Dinner reservation">D</span>' : ''}
           <button class="sel-name" type="button" data-action="select-pub" data-id="${esc(p.id)}">${esc(p.name || 'unnamed')}${fromHere ? ' <span class="sel-from-tag">· from here</span>' : ''}</button>
-          <button class="btn tiny danger" type="button" data-action="remove-pub" data-id="${esc(p.id)}" ${starred ? 'disabled title="Un-star to remove"' : 'title="Remove from route"'} aria-label="Remove from route">✕</button>
+          <button class="btn tiny danger" type="button" data-action="remove-pub" data-id="${esc(p.id)}" ${starred ? 'disabled title="Un-star to remove"' : 'title="Exclude from candidacy and the tour"'} aria-label="Exclude from the tour">✕</button>
         </div>`;
       }).join('')
     : '<div class="hint">—</div>';
@@ -1510,7 +1773,7 @@ function renderLocationCards() {
       <div class="row">
         <button class="btn small" type="button" data-action="snap" data-id="${esc(sel.id)}" title="Move my position to this pub">I’m here</button>
         ${inRoute
-          ? `<button class="btn small danger" type="button" data-action="remove-pub" data-id="${esc(sel.id)}" ${isStarred(sel.id) ? 'disabled title="Un-star to remove"' : ''}>Remove from route</button>`
+          ? `<button class="btn small danger" type="button" data-action="remove-pub" data-id="${esc(sel.id)}" ${isStarred(sel.id) ? 'disabled title="Un-star to remove"' : 'title="Exclude from candidacy and the tour"'}>Exclude</button>`
           : ''}
         <button class="btn small ghost" type="button" data-action="clear-selection">Clear selection</button>
       </div>`;
