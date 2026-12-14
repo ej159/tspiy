@@ -161,6 +161,14 @@ main {
 .btn.tiny { padding: 4px 9px; font-size: 13px; border-radius: 8px; }
 .btn.small { padding: 6px 10px; font-size: 13px; }
 
+/* armed = first click of the two-step "clear all" confirmation */
+.btn.armed {
+  border-color: var(--red);
+  color: var(--red);
+  background: rgba(233, 79, 100, 0.12);
+  font-weight: 600;
+}
+
 .segmented {
   display: inline-flex;
   border: 1px solid var(--line);
@@ -193,6 +201,20 @@ main {
 .hint.error { color: var(--red); }
 
 /* ---- pub list ---- */
+
+.pub-search {
+  width: 100%;
+  margin-top: 8px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--card-2);
+  color: var(--text);
+  font-size: 14px;
+}
+
+.pub-search:focus { outline: none; border-color: var(--amber); }
+.pub-search::placeholder { color: var(--muted); }
 
 .pub-list { margin-top: 10px; }
 

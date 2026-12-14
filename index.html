@@ -51,6 +51,7 @@
         <div class="card">
           <h2>2 · Find pubs <span id="pub-count" class="count"></span></h2>
           <button class="btn primary wide" type="button" data-action="find" id="btn-find" disabled>Find pubs in area</button>
+          <input type="search" id="pub-search" class="pub-search" placeholder="Filter by name…" aria-label="Filter pubs by name" autocomplete="off" hidden>
           <div id="pub-list" class="pub-list"></div>
         </div>
 
@@ -67,6 +68,8 @@
           <div id="route-list" class="route-list"></div>
           <button class="btn primary wide" type="button" data-action="start-crawl" id="btn-start-crawl" disabled>Start crawl →</button>
         </div>
+
+        <button class="btn ghost wide" type="button" data-action="clear-all" id="btn-clear-all">Clear all</button>
       </div>
 
       <!-- ============ ON THE CRAWL ============ -->

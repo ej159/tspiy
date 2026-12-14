@@ -1,6 +1,6 @@
 // app.js — wires state, map, routing and the two screens together.
 
-import { state, save, load, pubById } from './store.js';
+import { state, save, load, clearAll, pubById } from './store.js';
 import { findPubs } from './overpass.js';
 import { planRoute } from './route.js';
 import {
@@ -29,6 +29,9 @@ let watchId = null;
 let locateControl = null;
 let lastOptKey = null;      // selection key the current route was optimised for
 let markerKey = '';         // skip marker re-render when nothing changed
+let pubFilter = '';         // search-bar filter for the pub checklist (transient)
+let clearArmed = false;     // "clear all": first click arms, second click confirms
+let clearArmTimer = null;
 
 // ---- boot ---------------------------------------------------------------
 
@@ -67,6 +70,10 @@ $('#radius-slider').addEventListener('input', (e) => {
 });
 $('#mode-planner').addEventListener('click', () => setMode('planner'));
 $('#mode-oncrawl').addEventListener('click', () => setMode('oncrawl'));
+$('#pub-search').addEventListener('input', (e) => {
+  pubFilter = e.target.value;
+  render();
+});
 
 if (state.mode === 'oncrawl') startWatch();
 render();
@@ -81,6 +88,7 @@ if ('serviceWorker' in navigator) {
 
 function setMode(mode) {
   if (mode === state.mode) return;
+  disarmClear();
   if (mode === 'oncrawl' && state.selectedIds.length === 0) {
     findMessage = '';
     render();
@@ -158,6 +166,7 @@ function onPanelClick(e) {
   const el = e.target.closest('[data-action]');
   if (!el || el.disabled) return;
   const { action, id, mode } = el.dataset;
+  if (action !== 'clear-all') disarmClear(); // any other action cancels a pending clear
   switch (action) {
     case 'draw-poly': startDraw('polygon'); break;
     case 'draw-circle': startDraw('circle'); break;
@@ -177,6 +186,17 @@ function onPanelClick(e) {
     case 'force-next': setForcedNext(state, id); afterCrawlAction(); break;
     case 'unskip': unskipPub(state, id); afterCrawlAction(); break;
     case 'end-crawl': endCrawl(); break;
+    case 'clear-all':
+      if (!clearArmed) {
+        clearArmed = true;
+        clearTimeout(clearArmTimer);
+        clearArmTimer = setTimeout(() => { clearArmed = false; clearArmTimer = null; render(); }, 10000);
+        render();
+      } else {
+        disarmClear();
+        doClearAll();
+      }
+      break;
   }
 }
 
@@ -253,6 +273,9 @@ function confirmRadius() {
 
 async function doFindPubs() {
   if (!state.area || loading) return;
+  disarmClear();
+  pubFilter = '';
+  $('#pub-search').value = '';
   loading = true;
   findMessage = 'Searching for pubs…';
   render();
@@ -310,6 +333,37 @@ function endCrawl() {
   render();
 }
 
+function disarmClear() {
+  clearArmed = false;
+  if (clearArmTimer != null) {
+    clearTimeout(clearArmTimer);
+    clearArmTimer = null;
+  }
+}
+
+// Wipe everything — area, pub list, selection, route, crawl progress — and start over.
+function doClearAll() {
+  clearAll(); // store: reset state + drop the persisted copy
+  drawMode = null;
+  draftPoints = [];
+  draftCenter = null;
+  pubFilter = '';
+  $('#pub-search').value = '';
+  findMessage = '';
+  loading = false;
+  lastOptKey = null;
+  markerKey = '';
+  stopWatch();
+  removeLocateControl(locateControl);
+  locateControl = null;
+  clearDraft();
+  showArea(null);
+  renderPois([]);
+  renderRoute([]);
+  renderPosition(null);
+  render();
+}
+
 // ---- rendering -----------------------------------------------------------
 
 function render() {
@@ -353,19 +407,35 @@ function renderPlanner() {
   $('#btn-find').disabled = !state.area || loading;
   $('#btn-clear-area').disabled = !state.area && !drawMode;
 
-  // pub list
+  // pub list — the search bar filters the checklist; the map keeps showing everything
   const pois = visiblePois();
+  const q = pubFilter.trim().toLowerCase();
+  const shown = q
+    ? pois.filter((p) => (p.name || '').toLowerCase().includes(q) || (p.amenity || '') === q)
+    : pois;
+  $('#pub-search').hidden = loading || !pois.length;
   const list = $('#pub-list');
   if (loading) {
     list.innerHTML = '<div class="hint">Searching Overpass…</div>';
   } else if (!pois.length) {
     list.innerHTML = findMessage ? `<div class="hint">${esc(findMessage)}</div>` : '';
   } else {
-    list.innerHTML = pois.map(pubRow).join('');
+    const head = q
+      ? `<div class="hint">${shown.length
+          ? `Showing ${shown.length} of ${pois.length}`
+          : `No pubs match &ldquo;${esc(pubFilter.trim())}&rdquo;`}</div>`
+      : '';
+    list.innerHTML = head + shown.map(pubRow).join('');
   }
   $('#pub-count').textContent = state.selectedIds.length
     ? `${state.selectedIds.length} selected`
     : '';
+
+  // clear-all button: two-step arm/confirm
+  const clearBtn = $('#btn-clear-all');
+  clearBtn.disabled = loading || (!clearArmed && !state.area && !state.pois.length);
+  clearBtn.textContent = clearArmed ? 'Tap again to clear everything' : 'Clear all';
+  clearBtn.classList.toggle('armed', clearArmed);
 
   // route card
   const route = plannerRoutePubs();
