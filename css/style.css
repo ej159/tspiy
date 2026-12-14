@@ -301,13 +301,24 @@ main {
   flex: 0 0 auto;
 }
 
-/* v0.4.6: numbered route list in the on-crawl route card (crawl order). */
-.crawl-stop.next .route-name { color: var(--amber); font-weight: 700; }
-.crawl-stop.done .route-name,
-.crawl-stop.skipped .route-name { color: var(--muted); }
+/* v0.4.7: previous-stops rows (the v0.4.6 route list, folded): visited
+   stops keep their number, dimmed, with a ✓. */
+.crawl-stop.done .route-name { color: var(--muted); }
 .route-num.muted { background: var(--line); color: var(--muted); }
 .stop-tag { font-size: 12px; color: var(--muted); }
-.stop-tag.next { color: var(--amber); font-weight: 700; }
+.next-name .route-num { display: inline-flex; vertical-align: -4px; margin-right: 6px; }
+
+/* v0.4.7: unified location box — green current + blue selected + one control
+   row (browse ‹ ›, I'm here ✓, move position, exclude, return). */
+.loc-box { padding: 0; overflow: hidden; }
+.loc-sect { padding: 10px 12px; }
+.loc-sect + .loc-sect { border-top: 1px solid var(--line); }
+.loc-sect.current { border-left: 3px solid var(--green); }
+.loc-sect.selected { border-left: 3px solid var(--blue); }
+.loc-controls {
+  display: flex; flex-wrap: wrap; gap: 6px;
+  border-top: 1px solid var(--line); padding: 8px 12px;
+}
 
 /* ---- on-crawl ---- */
 
@@ -444,9 +455,6 @@ main {
 .pub-row .btn.tiny { flex: 0 0 auto; }
 
 /* location card (on-crawl) */
-.loc-card.current { border-color: var(--green); }
-.loc-card.selected { border-color: var(--blue); }
-
 .loc-title { color: var(--green); font-weight: 700; font-size: 15px; margin-bottom: 2px; }
 .loc-title.blue { color: var(--blue); }
 

@@ -493,6 +493,32 @@ ok('skipped stops keep their number; the dinner pseudo-stop is numbered', () => 
   assert.strictEqual(dvm.stops[1].dinner, false);
 });
 
+ok('previous stops = actually visited stops, in crawl order (v0.4.7)', () => {
+  const st = {
+    pois: [
+      { id: 'a', lat: 51.5, lng: -0.1 },
+      { id: 'b', lat: 51.51, lng: -0.1 },
+      { id: 'c', lat: 51.52, lng: -0.1 },
+      { id: 'd', lat: 51.53, lng: -0.1 },
+    ],
+    routeIds: ['a', 'b', 'c', 'd'],
+    // visited OUT of order (c then a), b skipped: the previous-stops list is
+    // stops.filter(done) — actual visits in route order, not the plan order
+    // and not the planned route.
+    visitedIds: ['c', 'a'], skippedIds: ['b'], position: null,
+  };
+  const vm = computeOncrawl(st);
+  const prev = vm.stops.filter((s) => s.done);
+  assert.deepStrictEqual(prev.map((s) => s.pub.id), ['a', 'c'],
+    'visited stops in crawl order, however they were visited');
+  assert.deepStrictEqual(prev.map((s) => s.num), [1, 3],
+    'previous stops keep their route numbers');
+  assert.ok(!prev.some((s) => s.pub.id === 'b'), 'skipped stops are not previous');
+  assert.strictEqual(vm.nextHop.id, 'd', 'a/c visited, b skipped → d is next');
+  const next = vm.stops.find((s) => s.next);
+  assert.strictEqual(next.num, 4, 'the header quotes this number');
+});
+
 // Brute-force optimal CLOSED-cycle length (depot pinned at index 0) under a
 // given matrix: permute the stops, keep the depot put.
 function bruteForceCycle(n, m) {

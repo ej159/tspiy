@@ -732,6 +732,8 @@ function onPanelClick(e) {
     case 'plan': doPlanTour(); break;
     case 'start-crawl': setMode('oncrawl'); break;
     case 'visited': markVisited(state, id); afterCrawlAction(); break;
+    case 'browse-prev': browseStops(-1); break;
+    case 'browse-next': browseStops(1); break;
     case 'skip': skipPub(state, id); afterCrawlAction(); break;
     case 'force-next': moveToFront(id); save(); render(); break; // progression, not an edit
     case 'unskip': unskipPub(state, id); afterCrawlAction(); break;
@@ -752,6 +754,25 @@ function onPanelClick(e) {
 
 function afterCrawlAction() {
   save();
+  render();
+}
+
+// v0.4.7: the ‹ › controls in the unified location box walk the selection
+// through the numbered route (vm.stops order — the same order the header and
+// the previous-stops list quote). With nothing selected they jump to the next
+// stop; browsing is display-only (it moves the selection, never the route).
+function browseStops(dir) {
+  const stops = computeOncrawl(state).stops;
+  if (!stops.length) return;
+  const i = selectedPoiId ? stops.findIndex((s) => s.pub.id === selectedPoiId) : -1;
+  let j;
+  if (i < 0) {
+    j = stops.findIndex((s) => s.next);
+    if (j < 0) j = 0;
+  } else {
+    j = Math.min(stops.length - 1, Math.max(0, i + dir));
+  }
+  selectedPoiId = stops[j].pub.id;
   render();
 }
 
@@ -1585,25 +1606,25 @@ function renderOncrawl() {
   }
   $('#crawl-attr').hidden = !roadUsed;
 
-  // v0.4.6: the route's numbered stops — crawl order, re-derived on every
-  // render, so the numbers update whenever the route changes (Plan tour
-  // edits, Go next, skip/unskip, I'm here). Visited = ✓ + dimmed; the next
-  // stop = amber; skipped keeps its number, dimmed.
-  $('#crawl-route').innerHTML = vm.stops.map((s) => {
-    const cls = s.done ? ' done' : s.skipped ? ' skipped' : s.next ? ' next' : '';
-    const tag = s.done ? '✓' : s.skipped ? 'skipped' : s.next ? 'next' : '';
-    return `<div class="route-row crawl-stop${cls}">
-      <span class="route-num${s.done || s.skipped ? ' muted' : ''}">${s.num}</span>
+  // v0.4.7: previous stops = the stops the crawl has ACTUALLY visited (the
+  // vm.stops done flag), in crawl order — not the planned route. Skipped
+  // stops are not "previous" (they live in the skipped card). The numbers are
+  // the same vm.stops numbering the header and the next-stop box quote.
+  const prev = vm.stops.filter((s) => s.done);
+  $('#prev-list').innerHTML = prev.length
+    ? prev.map((s) => `
+    <div class="route-row crawl-stop done">
+      <span class="route-num muted">${s.num}</span>
       ${s.dinner ? '<span class="d-badge" title="Dinner reservation">D</span>' : ''}
       <span class="route-name">${esc(s.pub.name || 'unnamed')}</span>
-      ${tag ? `<span class="stop-tag${s.next ? ' next' : ''}">${tag}</span>` : ''}
-    </div>`;
-  }).join('');
+      <span class="stop-tag">✓</span>
+    </div>`).join('')
+    : '<div class="hint">No stops visited yet — mark one with “I’m here ✓” in the location box.</div>';
 
   // v0.4.2: live dinner status — late / too early / on track, with the slack.
   renderDinnerStatus(vm);
 
-  renderLocationCards();
+  renderLocationCards(vm);
   renderNearby();
 
   // Next stop box (orange): the next hop on top; alternatives and the
@@ -1629,13 +1650,15 @@ function renderOncrawl() {
     // finite rather than rendering a broken href.
     const stopName = pub.name || 'Unnamed ' + (pub.amenity || 'pub');
     const navHref = geoHref(pub.lat, pub.lng, stopName);
+    // v0.4.7: the stop's number from vm.stops, so the header, the next box
+    // and the previous-stops list all quote ONE numbering.
+    const nextNum = vm.stops.find((s) => s.next)?.num;
     body.innerHTML = `
       <div class="hint">Next stop</div>
-      <div class="next-name">${starBtn(pub)} ${isDinnerStopId(pub.id) ? '<span class="d-badge" title="Dinner reservation">D</span> ' : ''}${esc(stopName)}</div>
+      <div class="next-name">${nextNum ? `<span class="route-num">${nextNum}</span>` : ''}${starBtn(pub)} ${isDinnerStopId(pub.id) ? '<span class="d-badge" title="Dinner reservation">D</span> ' : ''}${esc(stopName)}</div>
       <div class="next-meta">${formatDistance(leg.km, state.units)} · ${formatTime(leg.min)} ${leg.mode} <span class="hint">(${leg.label})</span></div>
       ${navHref ? `<div class="next-nav"><a class="btn small ghost" href="${navHref}" rel="noopener">📍 Navigate to ${esc(stopName)}</a></div>` : ''}
       <div class="row">
-        <button class="btn primary" type="button" data-action="visited" data-id="${esc(pub.id)}">I’m here ✓</button>
         <button class="btn" type="button" data-action="skip" data-id="${esc(pub.id)}">Skip for now</button>
         <button class="btn danger" type="button" data-action="remove-pub" data-id="${esc(pub.id)}" ${isStarred(pub.id) ? 'disabled title="Un-star to remove"' : ''}>Remove</button>
       </div>`;
@@ -1763,13 +1786,15 @@ function renderOncrawl() {
   renderPosition(state.position);
 }
 
-// Location cards (on-crawl), both always visible:
-//  - green "Current location": source (GPS ±m / manual / snapped to ⟨pub⟩)
-//    + the position controls;
-//  - blue "Selected location" directly below: the tapped pub (or a slim hint
-//    when nothing is selected). A selection inside the ~40 m auto-visit
-//    radius IS the current location, so it gets cleared.
-function renderLocationCards() {
+// The unified location box (v0.4.7): green "Current location" (source: GPS
+// ±m / manual / snapped to ⟨pub⟩ + the position controls) over blue
+// "Selected location" (the tapped or browsed pub, or a slim hint), over ONE
+// control row: ‹ › browse the numbered route, "I’m here ✓" marks the stop
+// you're at, "Move position here" snaps the position onto the selection,
+// Exclude, and "Return to current location" (clears the selection). A
+// selection inside the ~40 m auto-visit radius IS the current location, so
+// it gets cleared.
+function renderLocationCards(vm) {
   const cur = $('#current-loc-card');
   const selCard = $('#selected-loc-card');
   const pos = state.position;
@@ -1801,7 +1826,7 @@ function renderLocationCards() {
         : pos
           ? 'No GPS watch running.'
           : 'Waiting for your location…';
-  cur.className = `card loc-card${pos ? ' current' : ''}`;
+  cur.className = `loc-sect${pos ? ' current' : ''}`;
   cur.innerHTML = `
     <div class="loc-title">Current location</div>
     <div class="hint">${source}</div>
@@ -1811,8 +1836,8 @@ function renderLocationCards() {
     </div>
     <div class="hint">${posStatus}</div>`;
 
-  // -- selected location (blue), directly below --
-  selCard.className = 'card loc-card selected';
+  // -- selected location (blue) --
+  selCard.className = 'loc-sect selected';
   if (sel) {
     const snapPub = pos && pos.manual && state.manualPos && state.manualPos.snapId
       ? pubById(state.manualPos.snapId)
@@ -1821,23 +1846,33 @@ function renderLocationCards() {
     const meta = leg
       ? `${formatDistance(leg.km, state.units)} · ${formatTime(leg.min)} ${leg.mode} from you <span class="hint">(${leg.label})</span>`
       : 'Set your location first, then this shows the distance from you.';
-    const inRoute = state.routeIds.includes(sel.id);
     selCard.innerHTML = `
       <div class="loc-title blue">Selected location</div>
       <div class="next-name">${starBtn(sel)} ${esc(sel.name || 'Unnamed ' + (sel.amenity || 'pub'))}</div>
-      <div class="next-meta">${meta}</div>
-      <div class="row">
-        <button class="btn small" type="button" data-action="snap" data-id="${esc(sel.id)}" title="Move my position to this pub">I’m here</button>
-        ${inRoute
-          ? `<button class="btn small danger" type="button" data-action="remove-pub" data-id="${esc(sel.id)}" ${isStarred(sel.id) ? 'disabled title="Un-star to remove"' : 'title="Exclude from candidacy and the tour"'}>Exclude</button>`
-          : ''}
-        <button class="btn small ghost" type="button" data-action="clear-selection">Clear selection</button>
-      </div>`;
+      <div class="next-meta">${meta}</div>`;
   } else {
     selCard.innerHTML = `
       <div class="loc-title blue">Selected location</div>
-      <div class="loc-hint">Tap a pub on the map</div>`;
+      <div class="loc-hint">Tap a pub on the map, or browse the route with ‹ ›</div>`;
   }
+
+  // -- the one control row --
+  // "I’m here ✓" marks the SELECTED stop, or the next hop when nothing is
+  // selected — the old one-tap path. The fallback matters: a selection inside
+  // the auto-visit radius is cleared above, which would otherwise disable the
+  // button exactly when the user is standing at the pub.
+  const hereId = sel ? sel.id : (vm.nextHop ? vm.nextHop.id : null);
+  const idx = sel ? vm.stops.findIndex((s) => s.pub.id === sel.id) : -1;
+  const hereName = hereId ? (pubById(hereId)?.name || 'this stop') : 'no stops left';
+  $('#loc-controls').innerHTML = `
+    <button class="btn small" type="button" data-action="browse-prev" ${idx > 0 ? '' : 'disabled'} aria-label="Previous stop">‹</button>
+    <button class="btn small" type="button" data-action="browse-next" ${vm.stops.length && (idx < 0 || idx < vm.stops.length - 1) ? '' : 'disabled'} aria-label="Next stop">›</button>
+    <button class="btn small primary" type="button" data-action="visited" ${hereId ? `data-id="${esc(hereId)}"` : 'disabled'} title="${esc('Mark ' + hereName + ' as visited')}">I’m here ✓</button>
+    <button class="btn small" type="button" data-action="snap" ${sel ? `data-id="${esc(sel.id)}"` : 'disabled'} title="Move my position to this pub">Move position here</button>
+    ${sel && state.routeIds.includes(sel.id)
+      ? `<button class="btn small danger" type="button" data-action="remove-pub" data-id="${esc(sel.id)}" ${isStarred(sel.id) ? 'disabled title="Un-star to remove"' : 'title="Exclude from candidacy and the tour"'}>Exclude</button>`
+      : ''}
+    <button class="btn small ghost" type="button" data-action="clear-selection" ${sel ? '' : 'disabled'}>Return to current location</button>`;
 }
 
 // GPS-drift fix: with GPS active, offer nearby pubs (within ~1 km) to snap

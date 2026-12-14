@@ -170,9 +170,11 @@
       </div>
 
       <!-- ============ ON THE CRAWL ============ -->
-      <!-- Always-visible boxes: route → current location → selected location
-           → (near you) → next stop (alternatives + route-from-here inside)
-           → drop suggestion → skipped. -->
+      <!-- Always-visible boxes, top to bottom: route header + stats →
+           next stop (alternatives + route-from-here inside) → UNIFIED
+           location box (green current + blue selected + browse controls +
+           I'm here) → (near you) → previous stops → drop suggestion →
+           skipped. -->
       <div id="oncrawl-view" hidden>
         <div class="card">
           <div class="row spread">
@@ -181,17 +183,7 @@
           </div>
           <div id="crawl-stats" class="route-summary"></div>
           <div id="crawl-attr" class="attr" hidden>Road times &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &mdash; routing by <a href="https://wiki.openstreetmap.org/wiki/OSRM">OSRM</a>, <a href="https://www.openstreetmap.org/fixthe-map">fix the map</a></div>
-          <div id="crawl-route" class="route-list"></div>
           <div id="dinner-status" hidden></div>
-        </div>
-
-        <div class="card loc-card" id="current-loc-card"></div>
-
-        <div class="card loc-card selected" id="selected-loc-card"></div>
-
-        <div class="card" id="nearby-card" hidden>
-          <h2>Near you</h2>
-          <div id="nearby-list" class="alt-list"></div>
         </div>
 
         <div class="card next-card" id="next-hop-card">
@@ -205,6 +197,22 @@
             <summary>Route from here ▾</summary>
             <div id="route-from-list"></div>
           </details>
+        </div>
+
+        <div class="card loc-box" id="loc-box">
+          <div id="current-loc-card" class="loc-sect"></div>
+          <div id="selected-loc-card" class="loc-sect"></div>
+          <div id="loc-controls" class="loc-controls"></div>
+        </div>
+
+        <div class="card" id="nearby-card" hidden>
+          <h2>Near you</h2>
+          <div id="nearby-list" class="alt-list"></div>
+        </div>
+
+        <div class="card" id="prev-card">
+          <h2>Previous stops</h2>
+          <div id="prev-list" class="route-list"></div>
         </div>
 
         <div class="card suggestion" id="suggestion-banner" hidden></div>

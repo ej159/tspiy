@@ -13,6 +13,15 @@ re-solves behind your back.
 No build step: vanilla ES modules + [Leaflet 1.9.4](https://leafletjs.com/) from a
 pinned CDN. Installable as a PWA.
 
+## v0.4.7: on-crawl pane redesign
+
+The on-crawl pane is restructured top to bottom: route header → next stop
+(with its route number) → a UNIFIED location box (green current location +
+blue selected location + one control row: ‹ › browse the numbered route,
+"I'm here ✓", move position, exclude, "Return to current location") →
+**previous stops** — the stops the crawl has ACTUALLY visited, with their
+numbers — then the drop suggestion and the skipped pool.
+
 ## v0.4.6: dynamic route numbers in the on-crawl pane
 
 The route card now lists every stop with its **number in crawl order**
