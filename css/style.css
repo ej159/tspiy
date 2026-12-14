@@ -468,3 +468,108 @@ main {
 }
 
 #route-from-details summary:hover { color: var(--text); }
+
+/* ---- v0.4: start/dinner cards, special markers, selection labels ---- */
+
+/* labelled form fields (dinner card) */
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  color: var(--muted);
+  flex: 1;
+  min-width: 140px;
+}
+
+.input {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--card-2);
+  color: var(--text);
+  font-size: 14px;
+  font-family: inherit;
+}
+
+.input:focus { outline: none; border-color: var(--amber); }
+
+.btn-row { margin-top: 8px; }
+.time-row { margin: 10px 0 2px; }
+
+.dwell-num {
+  width: 64px;
+  padding: 5px 6px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--card-2);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.dwell-unit { margin-top: 0; }
+
+/* "tap the map…" prompts */
+.hint.pick { color: var(--amber); }
+
+/* dinner simulation readout */
+#dinner-sim { margin-top: 10px; }
+
+.sim-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  margin-bottom: 6px;
+}
+
+.sim-grid strong { display: block; font-variant-numeric: tabular-nums; }
+
+.sim-ok { color: var(--green); font-size: 13px; margin: 4px 0; }
+
+.sim-bad {
+  color: var(--red);
+  font-size: 13px;
+  font-weight: 600;
+  border: 1px solid var(--red);
+  border-radius: 8px;
+  padding: 6px 9px;
+  margin: 6px 0;
+  background: rgba(233, 79, 100, 0.1);
+}
+
+/* depot "S" + dinner "D" markers */
+.special-marker { background: none; border: none; }
+
+.special-dot {
+  width: 28px; height: 28px;
+  border-radius: 50%;
+  border: 2px solid #14141f;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+  display: flex; align-items: center; justify-content: center;
+  font-size: 14px;
+  font-weight: 800;
+  color: #14141f;
+}
+
+.special-dot.depot { background: var(--green); }
+.special-dot.dinner { background: var(--amber); }
+
+/* selection-line labels: midpoint chips coloured to match the line */
+.sel-label { background: none; border: none; }
+
+.sel-label span {
+  position: absolute;
+  transform: translate(-50%, -140%);
+  display: inline-block;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 7px;
+  background: rgba(14, 14, 24, 0.85);
+  pointer-events: none;
+}
+
+/* route-from rows: selected (re-rooting reference) highlight (bug A) */
+.sel-row.selected { background: rgba(79, 157, 220, 0.14); border-radius: 8px; }
+.sel-from-tag { color: var(--blue); font-size: 12px; }

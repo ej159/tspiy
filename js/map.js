@@ -21,6 +21,7 @@ export function initMap(el, h) {
   layers.area = L.layerGroup().addTo(map);
   layers.pois = L.layerGroup().addTo(map);
   layers.route = L.layerGroup().addTo(map);
+  layers.special = L.layerGroup().addTo(map);
   layers.position = L.layerGroup().addTo(map);
   layers.selection = L.layerGroup().addTo(map);
   map.on('click', (e) => {
@@ -75,8 +76,10 @@ function eastPoint(center, radiusM) {
   return L.latLng(center.lat, center.lng + (mPerDegLng ? radiusM / mPerDegLng : 0));
 }
 
+// Search-radius cap: 25 km (v0.4 user request — was 5 km). The slider and the
+// drag handle agree on this bound.
 function clampRadius(metres) {
-  return Math.min(5000, Math.max(100, Math.round(metres / 10) * 10));
+  return Math.min(25000, Math.max(100, Math.round(metres / 10) * 10));
 }
 
 function renderDraft() {
@@ -193,17 +196,30 @@ function pubIcon(num, cls) {
 
 /**
  * Render pub markers.
- * opts: { routeIds:[], visitedIds:[], starredIds:[], highlightNextId, onClick(pub) }
+ * opts: { routeIds:[], visitedIds:[], starredIds:[], highlightNextId,
+ *         dinnerId, onClick(pub) }
  * Starred pubs get a red marker (number badge kept) and win over every other
- * class; out-of-route pubs stay dim by default.
+ * class; out-of-route pubs stay dim by default. The pub whose id matches
+ * `dinnerId` gets the distinctive "D" reservation marker instead (no click
+ * toggle — the reservation is managed from the dinner card).
  */
 export function renderPois(pois, opts = {}) {
   layers.pois.clearLayers();
-  const { routeIds = [], visitedIds = [], starredIds = [], highlightNextId = null, onClick } = opts;
+  const { routeIds = [], visitedIds = [], starredIds = [], highlightNextId = null, dinnerId = null, onClick } = opts;
   const routeIndex = new Map(routeIds.map((id, i) => [id, i + 1]));
   const visited = new Set(visitedIds);
   const starred = new Set(starredIds);
   for (const pub of pois) {
+    if (dinnerId && pub.id === dinnerId) {
+      const marker = L.marker([pub.lat, pub.lng], {
+        icon: specialIcon('D', 'dinner'),
+        zIndexOffset: 1100,
+      });
+      marker.bindTooltip('Dinner reservation');
+      if (onClick) marker.on('click', () => onClick(pub));
+      marker.addTo(layers.pois);
+      continue;
+    }
     const num = routeIndex.get(pub.id);
     let cls = '';
     if (starred.has(pub.id)) cls = 'starred';
@@ -236,22 +252,66 @@ function escapeHtml(s) {
 // ---- route polyline -----------------------------------------------------
 
 /**
- * Draw the crawl route. `from` (optional) draws a dashed leg from the user's
- * position to the first stop. pubs: [{lat,lng},...].
+ * Draw the crawl route. `pubs`: [{lat,lng},...].
+ * opts.start: the depot {lat,lng} — when given, the line is a CLOSED CIRCUIT:
+ * start → pubs → … → back to start (v0.4). Without a start it stays an open
+ * path. opts.from (optional) draws a dashed leg from the user's position to
+ * the first stop.
  */
 export function renderRoute(pubs, opts = {}) {
   layers.route.clearLayers();
   if (!pubs || pubs.length === 0) return;
-  const { from = null } = opts;
+  const { from = null, start = null } = opts;
   if (from) {
     L.polyline([[from.lat, from.lng], [pubs[0].lat, pubs[0].lng]], {
       color: '#f2a33c', weight: 3, dashArray: '4 8', opacity: 0.7,
     }).addTo(layers.route);
   }
-  if (pubs.length >= 2) {
+  if (start && pubs.length >= 1) {
+    // Circuit: depot → stops → back to the depot.
+    const pts = [[start.lat, start.lng], ...pubs.map((p) => [p.lat, p.lng]), [start.lat, start.lng]];
+    L.polyline(pts, {
+      color: '#f2a33c', weight: 4, opacity: 0.9,
+    }).addTo(layers.route);
+  } else if (pubs.length >= 2) {
     L.polyline(pubs.map((p) => [p.lat, p.lng]), {
       color: '#f2a33c', weight: 4, opacity: 0.9,
     }).addTo(layers.route);
+  }
+}
+
+// ---- depot ("S") + hand-picked dinner ("D") markers (v0.4) ------------------
+
+function specialIcon(letter, cls) {
+  return L.divIcon({
+    className: 'special-marker',
+    html: `<div class="special-dot ${cls}">${letter}</div>`,
+    iconSize: [28, 28],
+    iconAnchor: [14, 14],
+  });
+}
+
+/**
+ * Draw the start ("S") marker and, when the dinner is a hand-picked map point
+ * (not a POI), its "D" marker. A POI dinner is drawn by renderPois via
+ * opts.dinnerId instead. Labels only — the points are managed from the plan
+ * cards, and taps fall through to the map (no popups on these markers).
+ */
+export function renderSpecial(start, dinnerPoint) {
+  layers.special.clearLayers();
+  if (start) {
+    L.marker([start.lat, start.lng], {
+      icon: specialIcon('S', 'depot'),
+      zIndexOffset: 1100,
+      interactive: false,
+    }).addTo(layers.special);
+  }
+  if (dinnerPoint) {
+    L.marker([dinnerPoint.lat, dinnerPoint.lng], {
+      icon: specialIcon('D', 'dinner'),
+      zIndexOffset: 1100,
+      interactive: false,
+    }).addTo(layers.special);
   }
 }
 
@@ -280,24 +340,63 @@ export function renderPosition(pos) {
 
 // ---- selection visuals (on-crawl) ----------------------------------------
 
+// Selection-line labels appear once the map is zoomed in at least this far
+// (folded v0.4 item: readable "when I zoom in up close to the POI"; hidden
+// below to avoid clutter at overview zoom).
+const SEL_LABEL_MIN_ZOOM = 15;
+const SEL_PRIMARY = '#4f9ddc'; // official next-stop line — the vivid blue
+const SEL_ALT = '#2c5c8f';     // alternative lines — a duller shade
+
+let selState = null; // last {sel, lines} — kept so zoomend can re-render labels
+
 /**
  * Blue selection: a ring around the selected pub (on the positionPane, above
- * the marker) plus straight blue lines from it to `targets` (the next stop and
- * all alternatives). `sel` is {lat,lng} or null — null clears everything
- * (deselect / mode switch). Everything is non-interactive: taps must fall
- * through to the pub markers underneath.
+ * the marker) plus one line per target.
+ * `lines`: [{lat,lng, primary, label}] — primary = the official next stop
+ * (bright, heavier); the rest are alternatives (duller). A line's `label`
+ * (destination name + travel stats) is drawn at the line's midpoint in the
+ * line's colour, but only at zoom >= SEL_LABEL_MIN_ZOOM.
+ * `sel` null clears everything (deselect / mode switch). Everything is
+ * non-interactive: taps must fall through to the pub markers underneath.
  */
-export function renderSelection(sel, targets = []) {
+export function renderSelection(sel, lines = []) {
+  selState = sel ? { sel, lines } : null;
+  if (map && !map.__selZoomBound) {
+    map.__selZoomBound = true;
+    map.on('zoomend', () => { if (selState) drawSelection(); });
+  }
+  drawSelection();
+}
+
+function drawSelection() {
   layers.selection.clearLayers();
-  if (!sel) return;
-  for (const t of targets) {
+  if (!selState) return;
+  const { sel, lines } = selState;
+  const showLabels = map.getZoom() >= SEL_LABEL_MIN_ZOOM;
+  for (const t of lines) {
+    const color = t.primary ? SEL_PRIMARY : SEL_ALT;
     L.polyline([[sel.lat, sel.lng], [t.lat, t.lng]], {
-      color: '#4f9ddc', weight: 2, opacity: 0.85, interactive: false,
+      color,
+      weight: t.primary ? 3 : 2,
+      opacity: t.primary ? 0.95 : 0.65,
+      interactive: false,
     }).addTo(layers.selection);
+    if (showLabels && t.label) {
+      L.marker([(sel.lat + t.lat) / 2, (sel.lng + t.lng) / 2], {
+        icon: L.divIcon({
+          className: 'sel-label',
+          html: `<span style="color:${color}">${escapeHtml(t.label)}</span>`,
+          iconSize: [0, 0],
+          iconAnchor: [0, 0],
+        }),
+        interactive: false,
+        zIndexOffset: 1200,
+      }).addTo(layers.selection);
+    }
   }
   L.circleMarker([sel.lat, sel.lng], {
     pane: 'positionPane',
-    radius: 18, color: '#4f9ddc', weight: 3, fill: false,
+    radius: 18, color: SEL_PRIMARY, weight: 3, fill: false,
     interactive: false,
   }).addTo(layers.selection);
 }

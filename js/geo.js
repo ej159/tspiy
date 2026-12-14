@@ -51,6 +51,25 @@ export function formatTime(minutes) {
   return m ? `${h}h ${m}m` : `${h}h`;
 }
 
+// Minutes-from-midnight (any range — wraps past midnight, e.g. a crawl that
+// runs into the next day) -> 'HH:MM' 24h clock string.
+export function formatClock(minutes) {
+  if (minutes == null || !Number.isFinite(minutes)) return '—';
+  const m = ((Math.round(minutes) % 1440) + 1440) % 1440;
+  return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+}
+
+// 'HH:MM' -> minutes from midnight, or null when not a valid time string.
+export function parseClock(s) {
+  if (typeof s !== 'string') return null;
+  const m = s.match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return null;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  if (h > 23 || min > 59) return null;
+  return h * 60 + min;
+}
+
 // Watch the device position. Returns the watchId (or null if unsupported).
 export function watchPosition(onUpdate, onError) {
   if (!('geolocation' in navigator)) {

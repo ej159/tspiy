@@ -1,19 +1,21 @@
-// Solver/geo sanity checks. Run: node test/solver.test.mjs
+// Solver/geo/simulation/migration sanity checks. Run: node test/solver.test.mjs
 import assert from 'node:assert';
 import {
-  haversine, formatDistance, formatTime, circleToPolygon, KM_PER_MI,
+  haversine, formatDistance, formatTime, formatClock, parseClock,
+  circleToPolygon, KM_PER_MI,
 } from '../js/geo.js';
 import {
   distanceMatrix, planRoute, planFromPosition, suggestDrop, tourLength,
-  prepMatrix, UNROUTABLE,
+  prepMatrix, UNROUTABLE, solveCircuit, cycleLength, simulateRoute,
 } from '../js/route.js';
 import {
   validateRoadResponse, pubSetKey, getRoadMatrix, MAX_STOPS,
 } from '../js/matrix.js';
 import {
   state, migratePersisted, clearAll, toggleStar, removeFromRoute, addPubToRoute, moveToFront,
+  setDinner, removeDinner, isDinnerStopId,
 } from '../js/store.js';
-import { computeOncrawl } from '../js/oncrawl.js';
+import { computeOncrawl, routeOrderFrom } from '../js/oncrawl.js';
 
 let passed = 0;
 function ok(name, fn) {
@@ -385,6 +387,281 @@ ok('visitedCount only counts visited pubs still in the route', () => {
   assert.strictEqual(vm.totalCount, 3);
   assert.strictEqual(vm.nextHop.id, 'b', 'visited head of the route is skipped');
   assert.strictEqual(vm.done, false);
+});
+
+// Brute-force optimal CLOSED-cycle length (depot pinned at index 0) under a
+// given matrix: permute the stops, keep the depot put.
+function bruteForceCycle(n, m) {
+  if (n <= 1) return 0;
+  let best = Infinity;
+  const arr = [...Array(n).keys()];
+  const rec = (l) => {
+    if (l === n) {
+      let len = 0;
+      for (let i = 0; i < n; i++) len += m[arr[i]][arr[(i + 1) % n]];
+      if (len < best) best = len;
+      return;
+    }
+    for (let i = l; i < n; i++) {
+      [arr[l], arr[i]] = [arr[i], arr[l]];
+      rec(l + 1);
+      [arr[l], arr[i]] = [arr[i], arr[l]];
+    }
+  };
+  rec(1); // index 0 (the depot) is never swapped
+  return best;
+}
+
+console.log('solveCircuit (closed tours, v0.4):');
+ok('depot pinned first; collinear cycle = optimal (2 × span)', () => {
+  const nodes = [0, 1, 2, 3].map((i) => ({ lat: 0, lng: i }));
+  const order = solveCircuit(nodes);
+  assert.strictEqual(order[0], 0, 'depot stays first');
+  assert.deepStrictEqual([...order].sort((a, b) => a - b), [0, 1, 2, 3], 'valid permutation');
+  const m = distanceMatrix(nodes);
+  // Any cycle through collinear points costs the same: 2 × the span (there
+  // and back) — so it must equal the brute-force optimum exactly.
+  assert.ok(Math.abs(cycleLength(order, m) - bruteForceCycle(4, m)) < 1e-9,
+    `got ${cycleLength(order, m)} want ${bruteForceCycle(4, m)}`);
+});
+ok('8-node circuit (depot + 7 pubs) within 10% of brute-force optimum', () => {
+  const pubs = [
+    { lat: 51.50, lng: -0.10 }, { lat: 51.51, lng: -0.12 }, { lat: 51.49, lng: -0.08 },
+    { lat: 51.52, lng: -0.09 }, { lat: 51.48, lng: -0.11 }, { lat: 51.505, lng: -0.15 },
+    { lat: 51.515, lng: -0.06 },
+  ];
+  const nodes = [{ lat: 51.495, lng: -0.095 }, ...pubs]; // depot first
+  const order = solveCircuit(nodes);
+  assert.strictEqual(order[0], 0);
+  assert.deepStrictEqual([...order].sort((a, b) => a - b), [...Array(nodes.length).keys()]);
+  const m = distanceMatrix(nodes);
+  const len = cycleLength(order, m);
+  const optimal = bruteForceCycle(nodes.length, m);
+  assert.ok(len >= optimal - 1e-9, 'solver beat the optimum?!');
+  assert.ok(len <= optimal * 1.10 + 1e-9, `too far from optimum: ${len} vs ${optimal}`);
+});
+ok('asymmetric matrix: terminates, deterministic, never worsens the seed', () => {
+  // Same one-way-street matrix as the open-path regression above, now as a
+  // circuit. The true cycle reversal gain keeps every accepted move strictly
+  // shortening, so this terminates and improves on the seed.
+  const m = [
+    [0, 93, 34, 23, 9, 24],
+    [51, 0, 8, 98, 63, 70],
+    [77, 37, 0, 74, 88, 53],
+    [75, 43, 50, 0, 74, 94],
+    [98, 48, 35, 79, 0, 27],
+    [76, 53, 35, 46, 2, 0],
+  ];
+  const nodes = m.map((_, i) => ({ lat: 0, lng: i }));
+  const pm = prepMatrix(m);
+  const seed = [0, 1, 2, 3, 4, 5];
+  const o1 = solveCircuit(nodes, { durationMatrix: m, seed });
+  assert.strictEqual(o1[0], 0);
+  assert.deepStrictEqual([...o1].sort((a, b) => a - b), [0, 1, 2, 3, 4, 5]);
+  const o2 = solveCircuit(nodes, { durationMatrix: m, seed });
+  assert.deepStrictEqual(o1, o2, 'must be deterministic');
+  assert.ok(cycleLength(o1, pm) <= cycleLength(seed, pm) + 1e-9, 'must not worsen the seed');
+});
+ok('pinned node (dinner) keeps its position; a pin-violating seed is ignored', () => {
+  const m = [
+    [0, 93, 34, 23, 9, 24],
+    [51, 0, 8, 98, 63, 70],
+    [77, 37, 0, 74, 88, 53],
+    [75, 43, 50, 0, 74, 94],
+    [98, 48, 35, 79, 0, 27],
+    [76, 53, 35, 46, 2, 0],
+  ];
+  const nodes = m.map((_, i) => ({ lat: 0, lng: i }));
+  // Seed violates the pin (node 3 sits at index 4) → ignored, pin still holds.
+  const order = solveCircuit(nodes, { durationMatrix: m, pinnedIndex: 3, seed: [0, 1, 2, 4, 3, 5] });
+  assert.strictEqual(order[0], 0, 'depot first');
+  assert.strictEqual(order[3], 3, 'pinned node keeps its position');
+  // A seed that honours the pin is a candidate too — result still respects it.
+  const order2 = solveCircuit(nodes, { durationMatrix: m, pinnedIndex: 3, seed: [0, 1, 2, 3, 5, 4] });
+  assert.strictEqual(order2[3], 3);
+});
+
+console.log('simulateRoute (dwell-inclusive, v0.4):');
+ok('arrivals, dwells, closing leg home, slack — all exact on a 10-min matrix', () => {
+  const nodes = [
+    { lat: 0, lng: 0 }, { lat: 0, lng: 1 }, { lat: 0, lng: 2 }, { lat: 0, lng: 3 },
+  ]; // 0 = depot, 3 = dinner
+  // legs of 600s (10 min) between neighbours, 1800s (30 min) depot↔dinner
+  const m = [
+    [0, 600, 1200, 1800],
+    [600, 0, 600, 1200],
+    [1200, 600, 0, 600],
+    [1800, 1200, 600, 0],
+  ];
+  const sim = simulateRoute(nodes, [0, 1, 2, 3], {
+    matrix: m, dwellPerStop: 20, dwellDinner: 90, dinnerIndex: 3,
+    startMinutes: 18 * 60, targetMinutes: 21 * 60,
+  });
+  // depart 18:00 → 18:10 (+20 dwell) → 18:40 (+20 dwell) → 19:10 dinner (+90)
+  assert.deepStrictEqual(sim.arrivalsMin, [18 * 60 + 10, 18 * 60 + 40, 19 * 60 + 10]);
+  assert.strictEqual(sim.dinnerArrivalMin, 19 * 60 + 10);
+  assert.strictEqual(sim.slackMin, 21 * 60 - (19 * 60 + 10), '110 min to spare');
+  assert.strictEqual(sim.feasible, true);
+  assert.strictEqual(sim.totalTravelMin, 60, 'travel incl. the 30-min closing leg');
+  assert.strictEqual(sim.totalDwellMin, 130, '20 + 20 + 90');
+  assert.strictEqual(sim.endMin, 21 * 60 + 10, 'back at the depot at 21:10');
+  assert.strictEqual(sim.fallbackLegs, 0);
+});
+ok('hard deadline: late arrival is INFEASIBLE, never silently feasible', () => {
+  const nodes = [{ lat: 0, lng: 0 }, { lat: 0, lng: 1 }, { lat: 0, lng: 2 }, { lat: 0, lng: 3 }];
+  const m = [
+    [0, 600, 1200, 1800], [600, 0, 600, 1200],
+    [1200, 600, 0, 600], [1800, 1200, 600, 0],
+  ];
+  const sim = simulateRoute(nodes, [0, 1, 2, 3], {
+    matrix: m, dwellPerStop: 20, dwellDinner: 90, dinnerIndex: 3,
+    startMinutes: 18 * 60, targetMinutes: 19 * 60, // dinner lands 19:10
+  });
+  assert.strictEqual(sim.feasible, false);
+  assert.strictEqual(sim.slackMin, -10, '10 min late');
+});
+ok('midnight wrap: a target behind the start is read as the next day', () => {
+  const nodes = [{ lat: 0, lng: 0 }, { lat: 0, lng: 1 }, { lat: 0, lng: 2 }, { lat: 0, lng: 3 }];
+  const m = [
+    [0, 600, 1200, 1800], [600, 0, 600, 1200],
+    [1200, 600, 0, 600], [1800, 1200, 600, 0],
+  ];
+  // depart 23:00, dinner lands 00:10 next day; target 00:30 → on time.
+  // Without the wrap (target read as 00:30 SAME day) it would be infeasible.
+  const sim = simulateRoute(nodes, [0, 1, 2, 3], {
+    matrix: m, dwellPerStop: 20, dwellDinner: 90, dinnerIndex: 3,
+    startMinutes: 23 * 60, targetMinutes: 30,
+  });
+  assert.strictEqual(sim.dinnerArrivalMin, 24 * 60 + 10);
+  assert.strictEqual(sim.feasible, true);
+  assert.strictEqual(sim.slackMin, 20);
+});
+ok('unroutable matrix cells fall back to crow and are counted', () => {
+  const nodes = [{ lat: 0, lng: 0 }, { lat: 0, lng: 1 }, { lat: 0, lng: 2 }];
+  const m = [[0, null, 600], [null, 0, 600], [600, 600, 0]];
+  const sim = simulateRoute(nodes, [0, 1, 2], {
+    matrix: m, dwellPerStop: 20, dwellDinner: 90, dinnerIndex: 2,
+    startMinutes: 0, targetMinutes: null,
+  });
+  assert.strictEqual(sim.fallbackLegs, 1, 'the null 0→1 leg fell back');
+  const crowMin = (haversine(nodes[0], nodes[1]) / 5) * 60; // walking 5 km/h
+  assert.ok(Math.abs(sim.arrivalsMin[0] - crowMin) < 1, `got ${sim.arrivalsMin[0]} want ~${crowMin}`);
+  assert.strictEqual(sim.feasible, true, 'no target set → never infeasible');
+});
+
+console.log('store.js: v0.4 start point + dinner migration');
+ok('startPoint: valid kept, garbage → null', () => {
+  assert.deepStrictEqual(migratePersisted({ startPoint: { lat: 51.5, lng: -0.1 } }).startPoint,
+    { lat: 51.5, lng: -0.1 });
+  assert.strictEqual(migratePersisted({ startPoint: { lat: 999, lng: 0 } }).startPoint, null);
+  assert.strictEqual(migratePersisted({ startPoint: 'here' }).startPoint, null);
+  assert.strictEqual(migratePersisted({}).startPoint, null);
+});
+ok('dinner: POI reservation survives, unknown pub dropped, stop re-attached to the route', () => {
+  const out = migratePersisted({
+    pois: [{ id: 'a', lat: 0, lng: 0 }],
+    routeIds: [],
+    dinner: { poiId: 'a', point: null, targetTime: '20:00', dwellPerStop: 25, dwellDinner: 120 },
+  });
+  assert.strictEqual(out.dinner.poiId, 'a');
+  assert.strictEqual(out.dinner.targetTime, '20:00');
+  assert.strictEqual(out.dinner.dwellPerStop, 25);
+  assert.strictEqual(out.dinner.dwellDinner, 120);
+  assert.deepStrictEqual(out.routeIds, ['a'], 'dinner stop re-attached');
+  const gone = migratePersisted({ pois: [], routeIds: [], dinner: { poiId: 'zzz' } });
+  assert.strictEqual(gone.dinner, null, 'dinner for an unknown pub is dropped');
+});
+ok('dinner: garbage fields → defaults; hand-picked point kept; time strings validated', () => {
+  const out = migratePersisted({
+    routeIds: [],
+    dinner: {
+      poiId: null, point: { lat: 51.5, lng: -0.1 },
+      targetTime: 'noon', startTime: '99:99', dwellPerStop: 9999, dwellDinner: -5,
+    },
+  });
+  assert.strictEqual(out.dinner.targetTime, null);
+  assert.strictEqual(out.dinner.startTime, null);
+  assert.strictEqual(out.dinner.dwellPerStop, 20, 'out-of-range dwell → default');
+  assert.strictEqual(out.dinner.dwellDinner, 90);
+  assert.deepStrictEqual(out.dinner.point, { lat: 51.5, lng: -0.1 });
+  assert.deepStrictEqual(out.routeIds, ['@dinner']);
+  assert.strictEqual(migratePersisted({ routeIds: [], dinner: 'garbage' }).dinner, null);
+});
+ok('setDinner adds/moves the stop; removeDinner cancels even on a starred pub', () => {
+  clearAll();
+  state.pois = [{ id: 'a', lat: 0, lng: 0 }, { id: 'b', lat: 1, lng: 1 }];
+  setDinner('a', null);
+  assert.deepStrictEqual(state.routeIds, ['a']);
+  assert.strictEqual(state.dinner.dwellPerStop, 20, 'defaults');
+  assert.strictEqual(state.dinner.dwellDinner, 90);
+  setDinner('b', null); // switching spot: old stop out, new in
+  assert.deepStrictEqual(state.routeIds, ['b']);
+  assert.ok(isDinnerStopId('b') && !isDinnerStopId('a'));
+  setDinner(null, { lat: 2, lng: 2 }); // hand-picked point
+  assert.deepStrictEqual(state.routeIds, ['@dinner']);
+  assert.ok(isDinnerStopId('@dinner'));
+  // A starred pub works as dinner and removeDinner overrides the star (spec:
+  // the dinner point is NOT star-protected).
+  clearAll();
+  state.pois = [{ id: 'a', lat: 0, lng: 0 }];
+  state.starredIds = ['a'];
+  addPubToRoute('a');
+  setDinner('a', null);
+  assert.deepStrictEqual(state.routeIds, ['a']);
+  assert.strictEqual(removeDinner(), true);
+  assert.strictEqual(state.dinner, null);
+  assert.deepStrictEqual(state.routeIds, [], 'dinner stop left the route');
+  addPubToRoute('a');
+  assert.strictEqual(removeFromRoute('a'), false, 'plain starred stops stay protected');
+  // Removing the dinner stop via removeFromRoute cancels the reservation too.
+  clearAll();
+  state.pois = [{ id: 'a', lat: 0, lng: 0 }];
+  setDinner('a', null);
+  removeFromRoute('a');
+  assert.strictEqual(state.dinner, null);
+  assert.deepStrictEqual(state.routeIds, []);
+});
+
+console.log('oncrawl.js: display re-rooting (bug A) + dinner pseudo-stop');
+ok('routeOrderFrom re-roots numbering at the selected pub, display only', () => {
+  const rem = [
+    { id: 'a', lat: 0, lng: 0 }, { id: 'b', lat: 0, lng: 1 }, { id: 'c', lat: 0, lng: 2 },
+  ];
+  assert.deepStrictEqual(routeOrderFrom(rem, 'c').map((p) => p.id), ['c', 'a', 'b'],
+    'selected becomes stop 1, earlier stops wrap to the end');
+  assert.deepStrictEqual(routeOrderFrom(rem, 'a').map((p) => p.id), ['a', 'b', 'c'],
+    'head selection is a no-op');
+  assert.deepStrictEqual(routeOrderFrom(rem, null).map((p) => p.id), ['a', 'b', 'c'],
+    'no selection: unchanged');
+  assert.deepStrictEqual(routeOrderFrom(rem, 'zzz').map((p) => p.id), ['a', 'b', 'c'],
+    'not in the remaining route: unchanged');
+  assert.strictEqual(rem.length, 3, 'input must not be mutated');
+});
+ok('hand-picked dinner point rides the route as a pseudo-stop', () => {
+  const st = {
+    pois: [{ id: 'a', lat: 51.5, lng: -0.1 }],
+    routeIds: ['@dinner', 'a'],
+    dinner: { poiId: null, point: { lat: 51.51, lng: -0.11 } },
+    visitedIds: [], skippedIds: [], position: null,
+  };
+  const vm = computeOncrawl(st);
+  assert.strictEqual(vm.totalCount, 2);
+  assert.strictEqual(vm.nextHop.id, '@dinner');
+  assert.strictEqual(vm.nextHop.name, 'Dinner (map point)');
+});
+
+console.log('geo.js: clock helpers');
+ok('formatClock / parseClock round-trip, incl. past-midnight wrap', () => {
+  assert.strictEqual(formatClock(0), '00:00');
+  assert.strictEqual(formatClock(19 * 60 + 5), '19:05');
+  assert.strictEqual(formatClock(1450), '00:10', 'wraps past midnight');
+  assert.strictEqual(formatClock(-10), '23:50');
+  assert.strictEqual(formatClock(null), '—');
+  assert.strictEqual(parseClock('19:05'), 19 * 60 + 5);
+  assert.strictEqual(parseClock('7:05'), 7 * 60 + 5);
+  assert.strictEqual(parseClock('24:00'), null);
+  assert.strictEqual(parseClock('noon'), null);
+  assert.strictEqual(parseClock(null), null);
 });
 
 console.log('\n' + passed + ' checks passed' + (process.exitCode ? ' (with failures)' : ''));

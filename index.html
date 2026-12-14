@@ -43,7 +43,7 @@
           </div>
           <div id="radius-controls" hidden>
             <label class="slider-row">
-              <input type="range" id="radius-slider" min="100" max="5000" step="50" value="500">
+              <input type="range" id="radius-slider" min="100" max="25000" step="50" value="500">
               <span id="radius-label">500 m</span>
             </label>
             <button class="btn primary" type="button" data-action="use-radius" id="btn-use-radius" disabled>Use this area</button>
@@ -61,8 +61,53 @@
           </details>
         </div>
 
+        <div class="card" id="start-card"></div>
+
+        <div class="card" id="dinner-card">
+          <h2>4 · Dinner reservation</h2>
+          <div id="dinner-none">
+            <div class="hint">No dinner booked. Set a reservation — choose a found pub or place your own dinner point on the map. The route weaves around it and the times check against your booking.</div>
+            <div class="row" style="margin-top:8px">
+              <button class="btn small" type="button" data-action="open-dinner">Set dinner reservation…</button>
+            </div>
+          </div>
+          <div id="dinner-form" hidden>
+            <div class="row">
+              <label class="field">Dinner spot
+                <select id="dinner-poi" class="input"></select>
+              </label>
+              <button class="btn tiny" type="button" data-action="pick-dinner" id="btn-pick-dinner" style="align-self:flex-end;margin-bottom:2px">Place on map</button>
+            </div>
+            <div id="dinner-point-hint" class="hint"></div>
+            <div id="dinner-details" hidden>
+            <div class="row btn-row">
+              <button class="btn tiny danger" type="button" data-action="remove-dinner">Remove dinner</button>
+            </div>
+            <div class="row time-row">
+              <label class="field">Start crawling
+                <input type="time" id="dinner-start-time" class="input">
+              </label>
+              <label class="field">Dinner reserved
+                <input type="time" id="dinner-target-time" class="input">
+              </label>
+            </div>
+            <label class="slider-row">Per stop
+              <input type="range" id="dwell-stop-slider" min="0" max="120" step="5" value="20">
+              <input type="number" id="dwell-stop-num" class="dwell-num" min="0" max="600" step="5" value="20" aria-label="Minutes per stop">
+              <span class="hint dwell-unit">min</span>
+            </label>
+            <label class="slider-row">Dinner
+              <input type="range" id="dwell-dinner-slider" min="0" max="300" step="10" value="90">
+              <input type="number" id="dwell-dinner-num" class="dwell-num" min="0" max="600" step="10" value="90" aria-label="Minutes at dinner">
+              <span class="hint dwell-unit">min</span>
+            </label>
+            <div id="dinner-sim"></div>
+            </div><!-- /dinner-details -->
+          </div>
+        </div>
+
         <div class="card">
-          <h2>3 · Route</h2>
+          <h2>5 · Route</h2>
           <div id="route-summary" class="route-summary"></div>
           <div id="route-list" class="route-list"></div>
           <div class="row spread solve-row">
@@ -112,7 +157,7 @@
           <div id="alt-wrap" hidden>
             <div class="sub-title">Alternatives</div>
             <div id="alt-list" class="alt-list"></div>
-            <div class="hint">straight-line crow estimates</div>
+            <div class="hint" id="alt-basis-hint">straight-line crow estimates</div>
           </div>
           <details id="route-from-details">
             <summary>Route from here ▾</summary>

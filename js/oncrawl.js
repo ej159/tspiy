@@ -5,7 +5,8 @@
 // (store.removeFromRoute — re-addable from the dropdown).
 
 import { suggestDrop } from './route.js';
-import { haversine, travelMinutes } from './geo.js';
+import { DINNER_ID } from './store.js';
+import { haversine } from './geo.js';
 
 const BUCKETS = ['visitedIds', 'skippedIds'];
 
@@ -19,11 +20,32 @@ export function skipPub(state, id) { placeIn(state, id, 'skippedIds'); }
 export function unskipPub(state, id) { placeIn(state, id, null); }
 export function markVisited(state, id) { placeIn(state, id, 'visitedIds'); }
 
+// Display-only re-rooting (v0.4 bug A): when a remaining pub is selected via
+// "Route from here", the route NUMBERING counts from it — the selected pub is
+// stop 1 ("you are here"), later stops count up 2, 3, …, and any remaining
+// stops that came before it follow at the end (the route is a circuit). The
+// journey itself is NOT reordered (that's "Go next"); only the display order.
+// Returns `remaining` unchanged when nothing valid is selected.
+export function routeOrderFrom(remaining, selectedId) {
+  if (!selectedId) return remaining;
+  const i = remaining.findIndex((p) => p.id === selectedId);
+  if (i <= 0) return remaining; // already the head, or not in the remaining route
+  return [...remaining.slice(i), ...remaining.slice(0, i)];
+}
+
 // Build the view model for the on-crawl screen.
 export function computeOncrawl(state) {
   const byId = new Map(state.pois.map((p) => [p.id, p]));
   const get = (id) => byId.get(id);
-  const routePubsAll = state.routeIds.map(get).filter(Boolean);
+  // A hand-picked (non-POI) dinner point is a route member too: it rides
+  // routeIds under DINNER_ID and shows up as a pseudo-stop here.
+  const dp = state.dinner && state.dinner.point;
+  const dinnerStop = dp && Number.isFinite(dp.lat) && Number.isFinite(dp.lng)
+    ? { id: DINNER_ID, name: 'Dinner (map point)', lat: dp.lat, lng: dp.lng, amenity: 'restaurant' }
+    : null;
+  const routePubsAll = state.routeIds
+    .map((id) => (id === DINNER_ID ? dinnerStop : get(id)))
+    .filter(Boolean);
   const visited = new Set(state.visitedIds);
   const skipped = new Set(state.skippedIds);
   const remaining = routePubsAll.filter(
@@ -49,13 +71,12 @@ export function computeOncrawl(state) {
   const pos = state.position;
   const nextHop = base.nextHop;
 
-  // Everything within reach that isn't the next hop, nearest first.
+  // Everything within reach that isn't the next hop, nearest first. Times are
+  // NOT computed here: the basis (crow walk vs OSRM driving) belongs to the
+  // caller — app.js fills each alternative's leg in via legStats().
   const alternatives = remaining
     .filter((p) => p.id !== nextHop.id)
-    .map((p) => {
-      const km = haversine(pos, p);
-      return { pub: p, km, min: travelMinutes(km, 'walking') };
-    })
+    .map((p) => ({ pub: p, km: haversine(pos, p) }))
     .sort((a, b) => a.km - b.km)
     .slice(0, 6);
 

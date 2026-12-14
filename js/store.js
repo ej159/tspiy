@@ -2,7 +2,15 @@
 // `routeIds` is the single source of truth: the ordered route stops. The
 // planner and the crawl both read it; nothing re-solves behind the user's back.
 
+import { DEFAULT_DWELL_PER_STOP, DEFAULT_DWELL_DINNER } from './route.js';
+export { DEFAULT_DWELL_PER_STOP, DEFAULT_DWELL_DINNER };
+
 const STORAGE_KEY = 'tspiy.state.v1';
+
+// Reserved route id for a hand-picked (non-POI) dinner point. A POI dinner is
+// routed under its real pub id; state.dinner.poiId says which.
+export const DINNER_ID = '@dinner';
+export const START_ID = '@start'; // reserved matrix id for the depot node
 
 export const state = {
   mode: 'planner',          // 'planner' | 'oncrawl'
@@ -19,6 +27,10 @@ export const state = {
   manualPos: null,          // on-crawl: position set by tapping the map or snapping to a pub
                             // ({lat,lng,snapId?}); persisted, overrides GPS until "Use GPS"
   units: 'km',              // distance display units: 'km' | 'mi' (minutes are always minutes)
+  startPoint: null,         // {lat,lng} explicit start (depot). null → default: current location.
+  dinner: null,             // dinner reservation: {poiId:id|null, point:{lat,lng}|null,
+                            //   targetTime:'HH:MM'|null, startTime:'HH:MM'|null,
+                            //   dwellPerStop, dwellDinner}
 };
 
 export function pubById(id) {
@@ -56,11 +68,15 @@ export function addPubToRoute(id) {
 
 // Remove a pub from the route. It stays in the found-pub dropdown (re-addable).
 // Starred pubs are protected: they cannot be removed until un-starred.
+// Removing the DINNER stop removes the reservation too (v0.4: the dinner point
+// is editable/removable, not star-protected — but a starred pub keeps its
+// protection like any other until un-starred).
 export function removeFromRoute(id) {
   if (isStarred(id)) return false;
   const i = state.routeIds.indexOf(id);
   if (i < 0) return false;
   state.routeIds.splice(i, 1);
+  if (isDinnerStopId(id)) state.dinner = null;
   markRouteStale();
   return true;
 }
@@ -72,6 +88,65 @@ export function moveToFront(id) {
   if (i <= 0) return false;
   state.routeIds.splice(i, 1);
   state.routeIds.unshift(id);
+  return true;
+}
+
+// ---- start point & dinner reservation (v0.4) --------------------------------
+
+// Is `id` the dinner stop? (hand-picked points route under DINNER_ID; a POI
+// dinner routes under its real pub id, recorded in state.dinner.poiId)
+export function isDinnerStopId(id) {
+  if (!state.dinner) return false;
+  return id === DINNER_ID || (!!state.dinner.poiId && id === state.dinner.poiId);
+}
+
+// Set the explicit start point (depot). null → the default follows current
+// location; an explicit point never moves with the user.
+export function setStartPoint(lat, lng) {
+  state.startPoint = { lat, lng };
+  markRouteStale();
+}
+
+export function clearStartPoint() {
+  if (!state.startPoint) return false;
+  state.startPoint = null;
+  markRouteStale();
+  return true;
+}
+
+// Place the dinner reservation. poiId: a found pub, or null for a hand-picked
+// map point (kept in `point`, routed under DINNER_ID). Time/dwell settings
+// survive re-placing; a hand-picked dinner keeps its route slot when re-tapped
+// elsewhere, a POI dinner keeps its slot when already in the route.
+export function setDinner(poiId, point) {
+  const prev = state.dinner;
+  const newId = poiId || DINNER_ID;
+  const oldId = prev ? (prev.poiId || DINNER_ID) : null;
+  if (oldId && oldId !== newId) {
+    const i = state.routeIds.indexOf(oldId);
+    if (i >= 0) state.routeIds.splice(i, 1);
+  }
+  state.dinner = {
+    poiId: poiId || null,
+    point: poiId ? null : (point || (prev && prev.point) || null),
+    targetTime: prev ? prev.targetTime : null,
+    startTime: prev ? (prev.startTime || null) : null, // null → default: now
+    dwellPerStop: prev && Number.isFinite(prev.dwellPerStop) ? prev.dwellPerStop : DEFAULT_DWELL_PER_STOP,
+    dwellDinner: prev && Number.isFinite(prev.dwellDinner) ? prev.dwellDinner : DEFAULT_DWELL_DINNER,
+  };
+  if (!state.routeIds.includes(newId)) state.routeIds.push(newId);
+  markRouteStale();
+}
+
+// Cancel the reservation and take the dinner stop out of the route. The dinner
+// point is NOT star-protected (spec v0.4), so this works even on a starred pub.
+export function removeDinner() {
+  if (!state.dinner) return false;
+  const id = state.dinner.poiId || DINNER_ID;
+  state.dinner = null;
+  const i = state.routeIds.indexOf(id);
+  if (i >= 0) state.routeIds.splice(i, 1);
+  markRouteStale();
   return true;
 }
 
@@ -101,7 +176,57 @@ export function migratePersisted(data) {
   for (const dead of ['selectedIds', 'hiddenIds', 'dismissedIds', 'forcedNextId', 'travelMode', 'routeManual']) {
     delete data[dead];
   }
+  migrateV04(data);
   return data;
+}
+
+// v0.4: start point + dinner reservation. Garbage or missing → null/defaults,
+// never a crash. A POI dinner whose pub is no longer known is dropped; a
+// surviving reservation is re-attached to the route if the stop went missing.
+function migrateV04(data) {
+  data.startPoint = validPoint(data.startPoint) ? point(data.startPoint) : null;
+  const d = data.dinner;
+  if (d && typeof d === 'object' && !Array.isArray(d)) {
+    const poiId = typeof d.poiId === 'string' && d.poiId ? d.poiId : null;
+    // NOTE: don't name this `point` — it would shadow the point() helper below.
+    const pt = validPoint(d.point) ? point(d.point) : null;
+    const known = !poiId || (Array.isArray(data.pois) && data.pois.some((p) => p && p.id === poiId));
+    if ((poiId || pt) && known) {
+      data.dinner = {
+        poiId,
+        point: pt,
+        targetTime: typeof d.targetTime === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(d.targetTime)
+          ? d.targetTime
+          : null,
+        startTime: typeof d.startTime === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(d.startTime)
+          ? d.startTime
+          : null,
+        dwellPerStop: dwell(d.dwellPerStop, DEFAULT_DWELL_PER_STOP),
+        dwellDinner: dwell(d.dwellDinner, DEFAULT_DWELL_DINNER),
+      };
+      const id = poiId || DINNER_ID;
+      if (!Array.isArray(data.routeIds)) data.routeIds = [];
+      if (!data.routeIds.includes(id)) data.routeIds.push(id);
+    } else {
+      data.dinner = null;
+    }
+  } else {
+    data.dinner = null;
+  }
+}
+
+function validPoint(p) {
+  return !!p && typeof p === 'object' && Number.isFinite(p.lat) && Number.isFinite(p.lng)
+    && Math.abs(p.lat) <= 90 && Math.abs(p.lng) <= 180;
+}
+
+function point(p) {
+  return { lat: p.lat, lng: p.lng };
+}
+
+function dwell(v, def) {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 && n <= 600 ? Math.round(n) : def;
 }
 
 export function load() {
@@ -131,6 +256,8 @@ export function clearAll() {
     skippedIds: [],
     manualPos: null,
     units: 'km',
+    startPoint: null,
+    dinner: null,
   });
   try { localStorage.removeItem(STORAGE_KEY); } catch (e) { /* ignore */ }
 }

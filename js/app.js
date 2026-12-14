@@ -6,17 +6,18 @@
 import {
   state, save, load, clearAll, pubById,
   isStarred, toggleStar, addPubToRoute, removeFromRoute, moveToFront, markRouteStale,
+  DINNER_ID, START_ID, setStartPoint, clearStartPoint, setDinner, removeDinner, isDinnerStopId,
 } from './store.js';
 import { findPubs } from './overpass.js';
-import { planRoute } from './route.js';
+import { planRoute, solveCircuit, simulateRoute } from './route.js';
 import { getRoadMatrix, cachedMatrixFor, projectedMatrixFor } from './matrix.js';
 import {
-  haversine, travelMinutes, formatDistance, formatTime,
+  haversine, travelMinutes, formatDistance, formatTime, formatClock, parseClock,
   circleToPolygon, watchPosition, stopPosition, pointInPolygon,
 } from './geo.js';
-import { computeOncrawl, skipPub, unskipPub, markVisited } from './oncrawl.js';
+import { computeOncrawl, routeOrderFrom, skipPub, unskipPub, markVisited } from './oncrawl.js';
 import {
-  initMap, setDraft, clearDraft, showArea, renderPois, renderRoute,
+  initMap, setDraft, clearDraft, showArea, renderPois, renderRoute, renderSpecial,
   renderPosition, renderSelection, addLocateControl, removeLocateControl,
   fitArea, fitPubs, flyToPosition,
 } from './map.js';
@@ -38,17 +39,41 @@ let clearArmed = false;     // "clear all": first click arms, second click confi
 let clearArmTimer = null;
 let flashTimer = null;
 let placeMode = false;      // on-crawl: next map tap sets "my position" manually
+let pickStart = false;      // planner: next map tap sets the start point
+let pickDinner = false;     // planner: next map tap sets a hand-picked dinner point
+let dinnerFormOpen = false; // planner: dinner card shows the picker even with no reservation yet
 let solving = false;        // a Drive solve is in flight
 let matrixHint = null;      // visible "road times unavailable — using crow" hint
 let selectedPoiId = null;   // on-crawl: pub picked for the Location card
+let crawlStartMinutes = nowMinutes(); // crawl start time (default: now, editable)
+
+function nowMinutes() {
+  const d = new Date();
+  return d.getHours() * 60 + d.getMinutes();
+}
 
 // ---- boot ---------------------------------------------------------------
 
 load();
+// A persisted crawl start time (dinner.startTime) wins over "now" on reload.
+if (state.dinner && state.dinner.startTime) {
+  const m = parseClock(state.dinner.startTime);
+  if (m != null) crawlStartMinutes = m;
+}
 
 initMap($('#map'), {
   onMapClick: (latlng) => {
-    if (placeMode) {
+    if (pickStart) {
+      pickStart = false;
+      setStartPoint(latlng.lat, latlng.lng);
+      save();
+      render();
+    } else if (pickDinner) {
+      pickDinner = false;
+      setDinner(null, { lat: latlng.lat, lng: latlng.lng });
+      save();
+      render();
+    } else if (placeMode) {
       setPositionManual(latlng.lat, latlng.lng); // free point, not snapped
     } else if (drawMode === 'polygon') {
       draftPoints.push({ lat: latlng.lat, lng: latlng.lng });
@@ -99,13 +124,64 @@ $('#pub-search').addEventListener('input', (e) => {
   render();
 });
 
-if (state.mode === 'oncrawl') {
-  if (state.manualPos) {
-    state.position = { ...state.manualPos, accuracy: 0, manual: true };
-    ensureLocate();
-  } else {
-    startWatch();
+// ---- dinner reservation card inputs (static shells live in index.html) ----
+
+const clampDwell = (n) => (Number.isFinite(n) ? Math.min(600, Math.max(0, Math.round(n))) : 0);
+
+$('#dinner-poi').addEventListener('change', (e) => {
+  const v = e.target.value;
+  if (!v) return;
+  setDinner(v, null); // a found pub as the dinner spot
+  save();
+  render();
+});
+$('#dinner-start-time').addEventListener('change', (e) => {
+  const m = parseClock(e.target.value);
+  if (m != null) {
+    crawlStartMinutes = m;
+    if (state.dinner) state.dinner.startTime = e.target.value; // persists across reloads
+    save();
   }
+  renderDinnerCard();
+});
+$('#dinner-target-time').addEventListener('change', (e) => {
+  if (!state.dinner) return;
+  state.dinner.targetTime = e.target.value || null;
+  save();
+  renderDinnerCard();
+});
+$('#dwell-stop-slider').addEventListener('input', (e) => {
+  if (!state.dinner) return;
+  state.dinner.dwellPerStop = Number(e.target.value);
+  save();
+  renderDinnerCard();
+});
+$('#dwell-stop-num').addEventListener('change', (e) => {
+  if (!state.dinner) return;
+  state.dinner.dwellPerStop = clampDwell(Number(e.target.value));
+  save();
+  render();
+});
+$('#dwell-dinner-slider').addEventListener('input', (e) => {
+  if (!state.dinner) return;
+  state.dinner.dwellDinner = Number(e.target.value);
+  save();
+  renderDinnerCard();
+});
+$('#dwell-dinner-num').addEventListener('change', (e) => {
+  if (!state.dinner) return;
+  state.dinner.dwellDinner = clampDwell(Number(e.target.value));
+  save();
+  render();
+});
+
+// The GPS watch runs in BOTH modes: the default start point follows the
+// current location (an explicitly-set start point never moves with the user).
+if (state.manualPos) {
+  state.position = { ...state.manualPos, accuracy: 0, manual: true };
+  ensureLocate();
+} else {
+  startWatch();
 }
 render();
 
@@ -121,6 +197,8 @@ function setMode(mode) {
   if (mode === state.mode) return;
   disarmClear();
   placeMode = false;
+  pickStart = false;
+  pickDinner = false;
   if (mode === 'oncrawl' && state.routeIds.length === 0) {
     findMessage = '';
     render();
@@ -137,8 +215,9 @@ function setMode(mode) {
       startWatch();
     }
   } else {
-    stopWatch();
-    state.position = null;
+    // Planner: the GPS watch keeps running (the default start point follows
+    // your location); only the on-crawl UI state goes away.
+    if (!state.manualPos) startWatch();
     selectedPoiId = null;
     removeLocateControl(locateControl);
     locateControl = null;
@@ -161,6 +240,9 @@ function startWatch() {
 }
 
 function ensureLocate() {
+  // The locate control is an on-crawl affordance; the planner watches GPS for
+  // the default start point but doesn't show the control.
+  if (state.mode !== 'oncrawl') return;
   if (!locateControl) {
     locateControl = addLocateControl(() => flyToPosition(state.position));
   }
@@ -186,9 +268,74 @@ function stopWatch() {
 
 // ---- planner route -------------------------------------------------------
 
-// The route as pub objects, in routeIds order.
-function routePubsArr() {
-  return state.routeIds.map(pubById).filter(Boolean);
+// The route as stop objects, in routeIds order. A hand-picked dinner resolves
+// from state.dinner.point under DINNER_ID; dangling ids filter out.
+function routeStops() {
+  return state.routeIds.map((id) => {
+    if (id === DINNER_ID) {
+      const pt = state.dinner && state.dinner.point;
+      return pt ? { id: DINNER_ID, name: 'Dinner', lat: pt.lat, lng: pt.lng, synthetic: true } : null;
+    }
+    return pubById(id);
+  }).filter(Boolean);
+}
+
+// The resolved start (depot) as a matrix node, or null when nothing is known:
+// an explicitly-set start point wins; otherwise the default follows the
+// current location (GPS or manual). An explicit start never moves with the user.
+function startNode() {
+  const pt = state.startPoint || state.position;
+  return pt ? { id: START_ID, name: 'Start', lat: pt.lat, lng: pt.lng } : null;
+}
+
+// Nodes for solving / matrix / stats: [depot?, ...stops]. The depot leads so
+// the circuit closes start → stops → … → start. With no resolvable start the
+// nodes are just the stops (the route stays an open path — degraded mode).
+function circuitNodes() {
+  const stops = routeStops();
+  const s = startNode();
+  return s ? [s, ...stops] : stops;
+}
+
+// Index of the dinner node in `nodes`, or -1 when there is no dinner reservation.
+function dinnerNodeIndex(nodes) {
+  if (!state.dinner) return -1;
+  const poiId = state.dinner.poiId;
+  return nodes.findIndex((p) => p.id === DINNER_ID || (!!poiId && p.id === poiId));
+}
+
+// Forward simulation of the CURRENT route order on the ACTIVE basis (v0.4):
+// depart at the crawl start time, add travel per leg (OSRM road times when the
+// Drive basis has a matrix for this exact node set, else crow), dwell per stop
+// (+ the dinner dwell at dinner), and compare the projected dinner arrival
+// with the target. Returns { sim, road } or null when there is nothing to
+// simulate (no reservation, no route, dinner stop missing).
+function simulateCurrent() {
+  if (!state.dinner) return null;
+  const nodes = circuitNodes();
+  if (nodes.length < 2) return null;
+  const pinned = dinnerNodeIndex(nodes);
+  if (pinned < 0) return null; // dinner stop missing from the route
+  const d = state.dinner;
+  let matrix = null;
+  if (state.solveBasis === 'drive') {
+    const hit = cachedMatrixFor(nodes);
+    if (hit && hit.durations) matrix = hit.durations;
+  }
+  const startMin = crawlStartMinutes;
+  const targetMin = parseClock(d.targetTime);
+  // A target at or behind the start time means the next day — bar crawls run
+  // late; the deadline is never relaxed, only read across midnight.
+  const targetEff = targetMin != null && targetMin <= startMin ? targetMin + 1440 : targetMin;
+  const sim = simulateRoute(nodes, nodes.map((_, i) => i), {
+    matrix,
+    dwellPerStop: d.dwellPerStop,
+    dwellDinner: d.dwellDinner,
+    dinnerIndex: pinned,
+    startMinutes: startMin,
+    targetMinutes: targetEff,
+  });
+  return { sim, road: !!matrix };
 }
 
 // Pubs matching the current search filter (what the dropdown shows).
@@ -199,22 +346,36 @@ function filteredPubs() {
     : state.pois;
 }
 
-// Length + time of a pub path on the solved basis: road times from the cached
-// OSRM matrix when solved with Drive, else straight-line (crow). Returns
+// Length + time of the circuit over `stops` on the solved basis. With a start
+// the legs are start → s0 → … → sn → start (opts.fromDepot === false drops the
+// outbound depot→s0 leg: the on-crawl "to go" view, which ends back at the
+// start). Without a start it stays an open path over the stops. Returns
 // { km, min, label, road }.
-function routeStats(pubs) {
-  if (state.solveBasis === 'drive' && state.routeSolved && pubs.length > 1) {
-    // Prefer the solved route's cached matrix (it still covers the remaining
-    // route after visits/skips shrink it); fall back to an exact-set cache.
-    const full = routePubsArr();
-    const m = projectedMatrixFor(full, pubs) || cachedMatrixFor(pubs);
+function routeStats(stops, opts = {}) {
+  const fromDepot = opts.fromDepot !== false;
+  const start = startNode();
+  const legs = [];
+  if (start && fromDepot && stops.length) legs.push([start, stops[0]]);
+  for (let i = 0; i < stops.length - 1; i++) legs.push([stops[i], stops[i + 1]]);
+  if (start && stops.length) legs.push([stops[stops.length - 1], start]);
+  if (!legs.length) return { km: 0, min: 0, label: '', road: false };
+  const drive = state.solveBasis === 'drive';
+  if (drive && state.routeSolved) {
+    // Road times from the cached OSRM matrix (it still covers the remaining
+    // route after visits/skips shrink it); the solved set includes the depot.
+    const full = circuitNodes();
+    const sub = start ? [start, ...stops] : stops;
+    const m = projectedMatrixFor(full, sub) || cachedMatrixFor(sub);
     if (m && m.durations && m.distances) {
+      const at = new Map(sub.map((p, i) => [p.id, i]));
       let sec = 0;
       let meters = 0;
       let ok = true;
-      for (let i = 0; i < pubs.length - 1 && ok; i++) {
-        const d = m.durations[i][i + 1];
-        const dist = m.distances[i][i + 1];
+      for (const [a, b] of legs) {
+        const i = at.get(a.id);
+        const j = at.get(b.id);
+        const d = i != null && j != null ? m.durations[i][j] : null;
+        const dist = i != null && j != null ? m.distances[i][j] : null;
         if (typeof d !== 'number' || !Number.isFinite(d) ||
             typeof dist !== 'number' || !Number.isFinite(dist)) ok = false;
         else { sec += d; meters += dist; }
@@ -223,20 +384,26 @@ function routeStats(pubs) {
     }
   }
   let km = 0;
-  for (let i = 0; i < pubs.length - 1; i++) km += haversine(pubs[i], pubs[i + 1]);
+  for (const [a, b] of legs) km += haversine(a, b);
+  // The basis reflects the ACTIVE solve mode even before a solve: Drive shows
+  // driving-speed estimates, Crow the straight-line walking estimates (bug B).
+  if (drive) return { km, min: travelMinutes(km, 'driving'), label: 'straight-line · driving estimates', road: false };
   return { km, min: travelMinutes(km, 'walking'), label: 'straight-line crow estimates', road: false };
 }
 
 // Distance/time for ONE leg (your position → a pub, or pub → pub).
-// Drive basis: road times from the cached solved matrix when BOTH ends are
-// POIs (position snapped to a pub, or any two route pubs). From a free
-// GPS/manual point that one leg stays straight-line, computed at driving
-// speed, and labelled as such. Crow basis: straight-line walking, as before.
+// Drive basis: road times from the cached matrix when BOTH ends are POIs
+// (position snapped to a pub, or any two route stops — the matrix covers the
+// depot too). From a free GPS/manual point that one leg stays straight-line,
+// computed at driving speed, and labelled as such. Crow basis: straight-line
+// walking. The mode follows the ACTIVE basis whether or not the route is
+// solved yet (bug B: it used to fall through to "walking" when unsolved).
 // Returns { km, min, label, mode }.
 function legStats(from, to, fromPub = null) {
-  if (state.solveBasis === 'drive' && state.routeSolved) {
+  const km = haversine(from, to);
+  if (state.solveBasis === 'drive') {
     if (fromPub && to && to.id) {
-      const m = projectedMatrixFor(routePubsArr(), [fromPub, to]) ||
+      const m = projectedMatrixFor(circuitNodes(), [fromPub, to]) ||
         cachedMatrixFor([fromPub, to]);
       const sec = m && m.durations && m.durations[0] ? m.durations[0][1] : null;
       const meters = m && m.distances && m.distances[0] ? m.distances[0][1] : null;
@@ -245,27 +412,31 @@ function legStats(from, to, fromPub = null) {
         return { km: meters / 1000, min: sec / 60, label: 'OSRM driving times', mode: 'drive' };
       }
     }
-    const km = haversine(from, to);
     return { km, min: travelMinutes(km, 'driving'), label: 'straight-line · driving speed', mode: 'drive' };
   }
-  const km = haversine(from, to);
   return { km, min: travelMinutes(km, 'walking'), label: 'straight-line crow estimates', mode: 'walk' };
 }
 
 // Drop route stops that fall outside the current area (after a redraw or a
 // handle drag — "we can't go that far"). Returns how many were dropped.
+// A hand-picked dinner point is exempt (the reservation stands anywhere);
+// a dinner POI that gets pruned cancels its reservation with the stop.
 function pruneRouteToArea() {
   if (!state.area || state.routeIds.length === 0) return 0;
   const ring = state.area.type === 'polygon'
     ? state.area.points
     : circleToPolygon(state.area.center, state.area.radius);
   const outside = state.routeIds.filter((id) => {
+    if (id === DINNER_ID) return false;
     const p = pubById(id);
     return p && !pointInPolygon(p.lat, p.lng, ring);
   });
   if (!outside.length) return 0;
   const drop = new Set(outside);
   state.routeIds = state.routeIds.filter((id) => !drop.has(id));
+  if (state.dinner && state.dinner.poiId && drop.has(state.dinner.poiId)) {
+    state.dinner = null;
+  }
   return outside.length;
 }
 
@@ -286,13 +457,43 @@ function onPanelClick(e) {
     case 'find': doFindPubs(); break;
     case 'add-pub': addPubToRoute(id); save(); render(); break;
     case 'remove-pub':
-      // Star protection lives in store.removeFromRoute: it refuses starred ids.
-      if (isStarred(id)) flashHint('Un-star to remove this stop first.');
+      // The dinner point is removable regardless of stars (spec v0.4): removing
+      // it cancels the reservation. Other stops keep star protection (which
+      // lives in store.removeFromRoute: it refuses starred ids).
+      if (isDinnerStopId(id)) removeDinner();
+      else if (isStarred(id)) flashHint('Un-star to remove this stop first.');
       else removeFromRoute(id);
       save();
       render();
       break;
     case 'toggle-star': toggleStar(id); save(); render(); break;
+    case 'pick-start':
+      pickStart = !pickStart;
+      pickDinner = false;
+      render();
+      break;
+    case 'clear-start':
+      pickStart = false;
+      clearStartPoint();
+      save();
+      render();
+      break;
+    case 'open-dinner':
+      dinnerFormOpen = true; // no reservation yet: reveal the spot picker
+      render();
+      break;
+    case 'pick-dinner':
+      pickDinner = !pickDinner;
+      pickStart = false;
+      render();
+      break;
+    case 'remove-dinner':
+      pickDinner = false;
+      dinnerFormOpen = false;
+      removeDinner();
+      save();
+      render();
+      break;
     case 'place-position': placeMode = !placeMode; render(); break;
     case 'use-gps':
       placeMode = false;
@@ -354,29 +555,45 @@ function afterCrawlAction() {
 
 // ---- solving ---------------------------------------------------------------
 
-// The only user-triggered solve. Crow: straight-line NN+2-opt, synchronous.
-// Drive: OSRM road times (cached per pub-set); ANY failure falls back to crow
-// with a visible hint — planning never blocks on the network.
+// The only user-triggered solve. Crow: straight-line NN+2-opt circuit,
+// synchronous. Drive: OSRM road times (cached per node-set); ANY failure falls
+// back to crow with a visible hint — planning never blocks on the network.
+// The depot (and a hand-picked dinner point) join the matrix as extra
+// coordinates; over the 100-node cap getRoadMatrix refuses → crow fallback.
+// The dinner stop keeps its user-given position (pinned); the other stops are
+// woven around it. With no resolvable start the route stays an open path
+// (degraded mode — the start card says so).
 async function solveRoute() {
-  const pubs = routePubsArr();
-  if (pubs.length < 2 || solving) return;
+  const nodes = circuitNodes();
+  if (nodes.length < 2 || solving) return;
   solving = true;
   matrixHint = null;
   render();
   let basis = state.solveBasis;
   let order = null;
-  if (basis === 'drive') {
-    const res = await getRoadMatrix(pubs);
+  const hasStart = !!startNode();
+  const pinned = dinnerNodeIndex(nodes);
+  const seed = nodes.map((_, i) => i); // the user's current order honours the pin
+  if (basis === 'drive' && hasStart) {
+    const res = await getRoadMatrix(nodes);
     if (res.ok) {
-      order = planRoute(pubs, { durationMatrix: res.durations });
+      order = solveCircuit(nodes, {
+        durationMatrix: res.durations,
+        pinnedIndex: pinned >= 0 ? pinned : undefined,
+        seed,
+      });
     } else {
       console.info('OSRM fallback:', res.reason);
       basis = 'crow';
       matrixHint = 'road times unavailable — using crow';
     }
   }
-  if (!order) order = planRoute(pubs);
-  state.routeIds = order.map((i) => pubs[i].id);
+  if (!order) {
+    order = hasStart
+      ? solveCircuit(nodes, { pinnedIndex: pinned >= 0 ? pinned : undefined, seed })
+      : planRoute(nodes); // no start: open path (v0.3 behaviour)
+  }
+  state.routeIds = order.slice(hasStart ? 1 : 0).map((i) => nodes[i].id);
   state.solveBasis = basis;
   state.routeSolved = true;
   solving = false;
@@ -456,7 +673,6 @@ async function doFindPubs() {
     const pois = await findPubs(polygon);
     state.pois = pois;
     // EVERYTHING found goes into the route, then the one automatic solve runs.
-    state.routeIds = pois.map((p) => p.id);
     state.starredIds = [];
     state.visitedIds = [];
     state.skippedIds = [];
@@ -464,8 +680,32 @@ async function doFindPubs() {
     state.routeSolved = false;
     matrixHint = null;
     selectedPoiId = null;
-    const order = planRoute(state.pois);
-    state.routeIds = order.map((i) => state.pois[i].id);
+    // The dinner reservation survives Find when its stop survives: a POI dinner
+    // must still be a known pub, else the reservation is dropped. A hand-picked
+    // dinner point is independent of the pub set and joins as an extra node.
+    if (state.dinner && state.dinner.poiId && !pois.some((p) => p.id === state.dinner.poiId)) {
+      state.dinner = null;
+    }
+    const nodes = [];
+    const s = startNode();
+    if (s) nodes.push(s);
+    const pubNodes = [...pois];
+    if (state.dinner && !state.dinner.poiId && state.dinner.point) {
+      pubNodes.push({ id: DINNER_ID, name: 'Dinner', lat: state.dinner.point.lat, lng: state.dinner.point.lng, synthetic: true });
+    }
+    nodes.push(...pubNodes);
+    const hasStart = !!s;
+    let order;
+    if (nodes.length >= 2 && hasStart) {
+      const pinned = dinnerNodeIndex(nodes);
+      order = solveCircuit(nodes, {
+        pinnedIndex: pinned >= 0 ? pinned : undefined,
+        seed: nodes.map((_, i) => i),
+      });
+    } else {
+      order = planRoute(nodes); // no start: open path (v0.3 behaviour)
+    }
+    state.routeIds = order.slice(hasStart ? 1 : 0).map((i) => nodes[i].id);
     state.routeSolved = true;
     loading = false;
     findMessage = pois.length
@@ -526,6 +766,10 @@ function doClearAll() {
   solving = false;
   matrixHint = null;
   selectedPoiId = null;
+  pickStart = false;
+  pickDinner = false;
+  dinnerFormOpen = false;
+  crawlStartMinutes = nowMinutes();
   markerKey = '';
   stopWatch();
   removeLocateControl(locateControl);
@@ -613,8 +857,12 @@ function renderPlanner() {
   clearBtn.textContent = clearArmed ? 'Tap again to clear everything' : 'Clear all';
   clearBtn.classList.toggle('armed', clearArmed);
 
+  // start + dinner reservation cards
+  renderStartCard();
+  renderDinnerCard();
+
   // route card
-  const route = routePubsArr();
+  const route = routeStops();
   $('#btn-start-crawl').disabled = route.length === 0;
   renderRouteSummary(route);
   renderRouteList(route);
@@ -622,13 +870,17 @@ function renderPlanner() {
 
   // map markers — ALL found POIs; out-of-route stay dimmed
   const routeIds = route.map((p) => p.id);
-  const key = `planner|${routeIds.join(',')}|${state.starredIds.join(',')}|${state.pois.length}`;
+  const dinnerId = state.dinner ? (state.dinner.poiId || DINNER_ID) : null;
+  const key = `planner|${routeIds.join(',')}|${state.starredIds.join(',')}|${state.pois.length}|${dinnerId || ''}`;
   if (key !== markerKey) {
     renderPois(state.pois, {
       routeIds,
       starredIds: state.starredIds,
+      dinnerId,
       onClick: (pub) => {
         // Marker click toggles route membership; starred stops are protected.
+        // The dinner stop is managed from its card — no toggle here.
+        if (isDinnerStopId(pub.id)) return;
         if (state.routeIds.includes(pub.id)) {
           if (isStarred(pub.id)) flashHint('Un-star to remove this stop first.');
           else removeFromRoute(pub.id);
@@ -641,7 +893,9 @@ function renderPlanner() {
     });
     markerKey = key;
   }
-  renderRoute(route); // the line follows routeIds live, solved or not
+  const start = startNode();
+  renderRoute(route, { start }); // the circuit line closes back to the depot
+  renderSpecial(start, state.dinner && !state.dinner.poiId ? state.dinner.point : null);
   renderSelection(null); // no selection in the planner — clear any leftover ring/lines
 }
 
@@ -726,6 +980,108 @@ function renderRouteList(route) {
   }).join('');
 }
 
+// ---- start point + dinner reservation cards (v0.4) -------------------------
+
+function renderStartCard() {
+  const el = $('#start-card');
+  const explicit = !!state.startPoint;
+  const resolved = startNode();
+  const where = explicit
+    ? 'Pinned on the map — the route starts and ends here.'
+    : resolved
+      ? 'Following your current location.'
+      : 'No location yet — share your location or set the start on the map. Until then the route stays an open path (no return leg).';
+  el.innerHTML = `
+    <h2>3 · Start point</h2>
+    <div class="hint" style="margin-top:0">${where}</div>
+    <div class="hint">The start point follows your current location until you set it on the map — after that it stays put until you reset it.</div>
+    ${pickStart ? '<div class="hint pick">Tap the map to drop the start point…</div>' : ''}
+    <div class="row">
+      <button class="btn small${pickStart ? ' primary' : ''}" type="button" data-action="pick-start">${pickStart ? 'Cancel' : (explicit ? 'Move start point' : 'Set start on map')}</button>
+      ${explicit ? '<button class="btn small ghost" type="button" data-action="clear-start" title="Reset: stop using the pinned start and follow your current location again">Use my current location</button>' : ''}
+    </div>`;
+}
+
+// Only touch an input when it isn't focused — re-renders fire on every GPS
+// tick and must not clobber a time the user is mid-way through typing.
+function setInput(el, value) {
+  if (document.activeElement !== el && el.value !== value) el.value = value;
+}
+
+function renderDinnerCard() {
+  const d = state.dinner;
+  // Three states: no reservation (collapsed note), picker revealed but no
+  // reservation yet ("Set dinner reservation…" pressed), and a live reservation.
+  const open = !!d || dinnerFormOpen;
+  $('#dinner-none').hidden = open;
+  $('#dinner-form').hidden = !open;
+  $('#dinner-details').hidden = !d;
+  if (!open) return;
+
+  // Spot picker: the found pubs (plus a note when it's a hand-picked point).
+  // Rebuilt only when the option set actually changes, so an open dropdown
+  // survives unrelated re-renders.
+  const sel = $('#dinner-poi');
+  const key = state.pois.map((p) => p.id).join(',') + '|' + (d ? (d.poiId || '@point') : '@none');
+  if (sel.dataset.key !== key) {
+    sel.innerHTML =
+      (!d ? '<option value="" selected>— choose a pub —</option>'
+        : d.poiId ? ''
+        : '<option value="" selected>— hand-picked map point —</option>') +
+      state.pois
+        .map((p) => `<option value="${esc(p.id)}"${d && p.id === d.poiId ? ' selected' : ''}>${esc(p.name || 'Unnamed pub')}</option>`)
+        .join('');
+    sel.dataset.key = key;
+  }
+  const pickBtn = $('#btn-pick-dinner');
+  pickBtn.classList.toggle('primary', pickDinner);
+  pickBtn.textContent = pickDinner ? 'Cancel'
+    : !d ? 'Place on map'
+    : !d.poiId ? 'Move point on map'
+    : 'Use a map point instead';
+  $('#dinner-point-hint').textContent = pickDinner
+    ? 'Tap the map to place (or move) the dinner point…'
+    : !d
+      ? 'Choose your dinner spot first — pick a found pub above, or place a point on the map. Once you do, the reservation time and dwell controls appear here.'
+      : d.poiId
+        ? ''
+        : `Dinner point at ${d.point.lat.toFixed(4)}, ${d.point.lng.toFixed(4)} — not a pub; it joins the route as the dinner stop.`;
+  if (!d) return; // picker-only state: nothing else to fill in yet
+  const isPoint = !d.poiId;
+
+  setInput($('#dinner-start-time'), d.startTime || formatClock(crawlStartMinutes));
+  setInput($('#dinner-target-time'), d.targetTime || '');
+  setInput($('#dwell-stop-slider'), String(d.dwellPerStop));
+  setInput($('#dwell-stop-num'), String(d.dwellPerStop));
+  setInput($('#dwell-dinner-slider'), String(d.dwellDinner));
+  setInput($('#dwell-dinner-num'), String(d.dwellDinner));
+
+  // The forward simulation: projected dinner arrival vs the reservation.
+  const out = $('#dinner-sim');
+  const res = simulateCurrent();
+  if (!res) {
+    out.innerHTML = '<div class="hint">Add more stops (or a start point) to simulate the night.</div>';
+    return;
+  }
+  const { sim, road } = res;
+  const total = sim.totalTravelMin + sim.totalDwellMin;
+  let html = `<div class="sim-grid">
+    <div><span class="hint">Depart start</span><strong>${formatClock(crawlStartMinutes)}</strong></div>
+    <div><span class="hint">Dinner arrival</span><strong>${sim.dinnerArrivalMin != null ? formatClock(sim.dinnerArrivalMin) : '—'}</strong></div>
+    ${d.targetTime ? `<div><span class="hint">Reservation</span><strong>${esc(d.targetTime)}</strong></div>` : ''}
+    <div><span class="hint">Back at start</span><strong>${formatClock(sim.endMin)}</strong></div>
+  </div>`;
+  if (d.targetTime && sim.slackMin != null) {
+    html += sim.feasible
+      ? `<div class="sim-ok">On time — about ${formatTime(sim.slackMin)} to spare before the reservation.</div>`
+      : `<div class="sim-bad">INFEASIBLE — projected ${formatTime(-sim.slackMin)} LATE for the reservation. Move dinner earlier in the route, drop or shorten a stop, or re-book later. Starred stops are never dropped automatically, and the deadline is never relaxed.</div>`;
+  } else if (!d.targetTime) {
+    html += '<div class="hint">No reservation time set — set one to check the deadline.</div>';
+  }
+  html += `<div class="hint">Travel ${formatTime(sim.totalTravelMin)} + dwell ${formatTime(sim.totalDwellMin)} = <strong>${formatTime(total)}</strong> total · ${road ? 'OSRM road times' : 'straight-line crow estimates'}${sim.fallbackLegs ? ` · ${sim.fallbackLegs} leg${sim.fallbackLegs === 1 ? '' : 's'} fell back to straight-line` : ''}</div>`;
+  out.innerHTML = html;
+}
+
 function renderOncrawl() {
   const vm = computeOncrawl(state);
 
@@ -738,6 +1094,12 @@ function renderOncrawl() {
       return render(); // recompute with it marked visited
     }
   }
+
+  // Display numbering re-roots at the selected pub (bug A): the selected pub
+  // becomes stop 1 ("from here"), later stops count up, and earlier ones wrap
+  // to the end (the route is a circuit). DISPLAY ONLY — the journey itself is
+  // never reordered by selecting; that's what "Go next" is for.
+  const displayRoute = routeOrderFrom(vm.routePubs, selectedPoiId);
 
   // Route box: progress + remaining distance/time + basis note. Always visible
   // and position-independent (the crawl reads routeIds, not your fix).
@@ -753,8 +1115,10 @@ function renderOncrawl() {
       ? '<span class="hint">That’s the last one — crawl complete! 🍻</span>'
       : '<span class="hint">No stops in this route yet — add pubs in Plan mode.</span>';
   } else {
-    // Follows the solved basis: road times from cache when solved with Drive.
-    const s = routeStats(vm.routePubs);
+    // "To go" = the rest of the circuit: first remaining stop → … → depot.
+    // The leg from your position to the first stop is the next-stop box's job.
+    // Follows the ACTIVE basis: road times from cache when solved with Drive.
+    const s = routeStats(vm.routePubs, { fromDepot: false });
     roadUsed = s.road;
     stats.innerHTML = `<strong>${formatDistance(s.km, state.units)}</strong> to go · ${formatTime(s.min)} <span class="hint">${s.label}</span>`;
   }
@@ -791,29 +1155,40 @@ function renderOncrawl() {
       </div>`;
   }
 
-  // alternatives — inside the next-stop box
+  // alternatives — inside the next-stop box. Times on the ACTIVE basis (bug
+  // B): road times from the cached matrix when both ends are route POIs under
+  // Drive, else the basis's straight-line estimate — same legStats the boxes use.
   const altWrap = $('#alt-wrap');
+  $('#alt-basis-hint').textContent = state.solveBasis === 'drive'
+    ? 'Drive basis — OSRM road times where cached, else driving-speed estimates'
+    : 'straight-line crow estimates';
   if (vm.alternatives.length === 0) {
     altWrap.hidden = true;
   } else {
     altWrap.hidden = false;
-    $('#alt-list').innerHTML = vm.alternatives.map((a) => `
+    $('#alt-list').innerHTML = vm.alternatives.map((a) => {
+      const leg = legStats(state.position, a.pub, snapPub);
+      return `
       <div class="alt-row">
         ${starBtn(a.pub)}
         <span class="alt-name">${esc(a.pub.name || 'Unnamed pub')}</span>
-        <span class="alt-meta">${formatDistance(a.km, state.units)} · ${formatTime(a.min)} walk</span>
+        <span class="alt-meta">${formatDistance(leg.km, state.units)} · ${formatTime(leg.min)} ${leg.mode === 'drive' ? 'drive' : 'walk'}</span>
         <button class="btn tiny" type="button" data-action="force-next" data-id="${esc(a.pub.id)}">Go next</button>
-      </div>`).join('');
+      </div>`;
+    }).join('');
   }
 
   // "Route from here" dropdown: tap a name to make that pub the selected
   // point (blue card + blue ring on the map); each row's red ✕ removes the
-  // pub from the route (starred protected).
-  $('#route-from-list').innerHTML = vm.routePubs.length
-    ? vm.routePubs.map((p) => {
+  // pub from the route (starred protected). Numbering counts from the selected
+  // pub when one is set (bug A, display only).
+  $('#route-from-list').innerHTML = displayRoute.length
+    ? displayRoute.map((p, i) => {
         const starred = isStarred(p.id);
-        return `<div class="sel-row">
-          <button class="sel-name" type="button" data-action="select-pub" data-id="${esc(p.id)}">${esc(p.name || 'unnamed')}</button>
+        const fromHere = selectedPoiId === p.id;
+        return `<div class="sel-row${fromHere ? ' selected' : ''}">
+          <span class="route-num">${i + 1}</span>
+          <button class="sel-name" type="button" data-action="select-pub" data-id="${esc(p.id)}">${esc(p.name || 'unnamed')}${fromHere ? ' <span class="sel-from-tag">· from here</span>' : ''}</button>
           <button class="btn tiny danger" type="button" data-action="remove-pub" data-id="${esc(p.id)}" ${starred ? 'disabled title="Un-star to remove"' : 'title="Remove from route"'} aria-label="Remove from route">✕</button>
         </div>`;
       }).join('')
@@ -825,7 +1200,7 @@ function renderOncrawl() {
     const s = vm.suggestion;
     const saveMin = travelMinutes(s.costKm, 'walking');
     banner.innerHTML = `
-      <div>💡 Dropping <strong>${esc(s.pub.name || 'this pub')}</strong> could save about ${formatTime(saveMin)}.</div>
+      <div>💡 Dropping <strong>${esc(s.pub.name || 'this pub')}</strong> could save about ${formatTime(saveMin)} <span class="hint">(straight-line estimate)</span>.</div>
       <div class="row">
         <button class="btn small" type="button" data-action="remove-pub" data-id="${esc(s.pub.id)}">Drop it</button>
       </div>`;
@@ -842,8 +1217,9 @@ function renderOncrawl() {
     `<button class="chip" type="button" data-action="unskip" data-id="${esc(p.id)}">↩ ${esc(p.name || 'unnamed')}</button>`
   ).join('');
 
-  // map — ALL found POIs in both modes; out-of-route dimmed, nothing hidden
-  const routeIds = vm.routePubs.map((p) => p.id);
+  // map — ALL found POIs in both modes; out-of-route dimmed, nothing hidden.
+  // Marker numbers follow the re-rooted display order (bug A).
+  const routeIds = displayRoute.map((p) => p.id);
   const key = `oncrawl|${routeIds.join(',')}|${state.visitedIds.join(',')}|${state.starredIds.join(',')}|${vm.nextHop?.id || ''}`;
   if (key !== markerKey) {
     renderPois(state.pois, {
@@ -851,6 +1227,7 @@ function renderOncrawl() {
       visitedIds: state.visitedIds,
       starredIds: state.starredIds,
       highlightNextId: vm.nextHop?.id || null,
+      dinnerId: state.dinner ? (state.dinner.poiId || DINNER_ID) : null,
       onClick: (pub) => {
         if (placeMode) {
           setPositionManual(pub.lat, pub.lng, pub.id); // snap position to the pub
@@ -862,15 +1239,33 @@ function renderOncrawl() {
     });
     markerKey = key;
   }
-  // Blue selection ring + straight blue lines: selected point → next stop and
-  // all alternatives. Cleared on deselect (sel null) or mode switch.
+  // Blue selection ring + lines: selected point → next stop and all
+  // alternatives. The official next-stop line is BRIGHT; alternatives are
+  // duller. Each line carries its stats (name · distance · time) at its
+  // midpoint, in the line's colour — computed from the SELECTED pub on the
+  // active basis, shown when zoomed in (map.js gates the labels).
   const sel = selectedPoiId ? pubById(selectedPoiId) : null;
-  const selTargets = sel
-    ? [vm.nextHop, ...vm.alternatives.map((a) => a.pub)].filter((p) => p && p.id !== sel.id)
-    : [];
-  renderSelection(sel, selTargets);
-  // The dashed "to next stop" leg is an on-crawl-only extra, always straight-line.
-  renderRoute(vm.routePubs, { from: state.position });
+  const selLines = [];
+  if (sel) {
+    const targets = [vm.nextHop, ...vm.alternatives.map((a) => a.pub)]
+      .filter((p) => p && p.id !== sel.id);
+    for (const p of targets) {
+      const leg = legStats(sel, p, sel);
+      selLines.push({
+        lat: p.lat,
+        lng: p.lng,
+        primary: !!vm.nextHop && p.id === vm.nextHop.id,
+        label: `${p.name || 'Unnamed pub'} · ${formatDistance(leg.km, state.units)} · ${formatTime(leg.min)} ${leg.mode === 'drive' ? 'drive' : 'walk'}`,
+      });
+    }
+  }
+  renderSelection(sel, selLines);
+  // The route line closes back to the depot in BOTH modes (v0.4); the dashed
+  // leg from your position to the first stop is an on-crawl-only extra.
+  renderRoute(vm.routePubs, { from: state.position, start: startNode() });
+  // Explicit S/D markers stay visible on-crawl (a GPS-following default start
+  // would just sit under the position dot — the position dot IS that marker).
+  renderSpecial(state.startPoint, state.dinner && !state.dinner.poiId ? state.dinner.point : null);
   renderPosition(state.position);
 }
 
