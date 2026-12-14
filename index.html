@@ -25,6 +25,8 @@
     <div id="map" aria-label="Map"></div>
 
     <section id="panel">
+      <div id="flash" class="hint" hidden></div>
+
       <!-- ============ PLANNER ============ -->
       <div id="planner-view">
         <div class="card" id="area-card">
@@ -51,24 +53,27 @@
         <div class="card">
           <h2>2 · Find pubs <span id="pub-count" class="count"></span></h2>
           <button class="btn primary wide" type="button" data-action="find" id="btn-find" disabled>Find pubs in area</button>
-          <input type="search" id="pub-search" class="pub-search" placeholder="Filter by name…" aria-label="Filter pubs by name" autocomplete="off" hidden>
-          <div class="row" id="select-row" hidden>
-            <button class="btn ghost small" type="button" data-action="select-all" id="btn-select-all">Select all</button>
-          </div>
-          <div id="pub-list" class="pub-list"></div>
+          <div id="find-message" class="hint"></div>
+          <details id="pub-dropdown" hidden>
+            <summary id="pub-dropdown-summary">All found pubs</summary>
+            <input type="search" id="pub-search" class="pub-search" placeholder="Filter by name…" aria-label="Filter pubs by name" autocomplete="off">
+            <div id="pub-list" class="pub-list"></div>
+          </details>
         </div>
 
         <div class="card">
           <h2>3 · Route</h2>
-          <div class="row spread">
-            <div class="segmented" role="group" aria-label="Travel mode">
-              <button class="seg-btn active" type="button" data-action="travel" data-mode="walking">🚶 Walk</button>
-              <button class="seg-btn" type="button" data-action="travel" data-mode="driving">🚗 Drive</button>
-            </div>
-            <button class="btn ghost tiny" type="button" data-action="reoptimize">Re-optimise</button>
-          </div>
           <div id="route-summary" class="route-summary"></div>
           <div id="route-list" class="route-list"></div>
+          <div class="row spread solve-row">
+            <div class="segmented" role="group" aria-label="Solve basis">
+              <button class="seg-btn active" type="button" data-action="basis" data-mode="crow">Crow</button>
+              <button class="seg-btn" type="button" data-action="basis" data-mode="drive">Drive</button>
+            </div>
+            <button class="btn solve" type="button" data-action="solve" id="btn-solve">Solve route</button>
+          </div>
+          <div id="solve-hint" class="hint" hidden></div>
+          <div id="matrix-attr" class="attr" hidden>Road times &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &mdash; routing by <a href="https://wiki.openstreetmap.org/wiki/OSRM">OSRM</a>, <a href="https://www.openstreetmap.org/fixthe-map">fix the map</a></div>
           <button class="btn primary wide" type="button" data-action="start-crawl" id="btn-start-crawl" disabled>Start crawl →</button>
         </div>
 
@@ -83,11 +88,19 @@
             <button class="btn ghost tiny" type="button" data-action="end-crawl">End crawl</button>
           </div>
           <div id="crawl-stats" class="route-summary"></div>
+          <div id="crawl-attr" class="attr" hidden>Road times &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &mdash; routing by <a href="https://wiki.openstreetmap.org/wiki/OSRM">OSRM</a>, <a href="https://www.openstreetmap.org/fixthe-map">fix the map</a></div>
           <div class="row" id="pos-row">
             <button class="btn small" type="button" data-action="place-position" id="btn-place-pos">Set on map</button>
             <button class="btn small" type="button" data-action="use-gps" id="btn-use-gps">Use GPS</button>
           </div>
           <div id="pos-status" class="hint"></div>
+        </div>
+
+        <div class="card loc-card" id="location-card"></div>
+
+        <div class="card" id="nearby-card" hidden>
+          <h2>Near you</h2>
+          <div id="nearby-list" class="alt-list"></div>
         </div>
 
         <div class="card next-card" id="next-hop-card"></div>
@@ -113,6 +126,6 @@
   </main>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <script type="module" src="js/app.js"></script>
+    <script type="module" src="js/app.js"></script>
 </body>
 </html>

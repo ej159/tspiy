@@ -347,9 +347,10 @@ main {
   color: transparent;
 }
 
-.pub-marker.selected .pub-dot { background: var(--blue); }
 .pub-marker.on-route .pub-dot { background: var(--amber); }
 .pub-marker.visited .pub-dot { background: var(--green); }
+/* Starred wins over every other marker state (number badge kept). */
+.pub-marker.starred .pub-dot { background: var(--red); }
 .pub-dot.numbered { color: #1a1206; }
 
 .locate-control a {
@@ -376,3 +377,52 @@ main {
 .leaflet-popup-content { margin: 10px 12px; }
 .popup-badge { font-size: 11px; color: var(--muted); }
 .popup-hours { font-size: 12px; color: var(--amber); }
+
+/* ---- v0.2: solve controls, stars, dropdown, location card ---- */
+
+/* green "Solve route" button; .cta = stale route, the primary call to action */
+.btn.solve {
+  background: var(--green);
+  border-color: var(--green);
+  color: #0d2417;
+  font-weight: 600;
+}
+
+.btn.solve.cta { box-shadow: 0 0 0 3px rgba(88, 201, 138, 0.35); }
+
+.solve-row { margin: 10px 0 4px; }
+
+.stale-tag { color: var(--amber); font-weight: 600; }
+
+/* OSRM attribution (required by their usage policy) */
+.attr { font-size: 11px; color: var(--muted); margin-top: 6px; }
+.attr a { color: var(--muted); text-decoration: underline; }
+
+/* star toggles + indicators */
+.star-btn { padding: 2px 7px; font-size: 14px; line-height: 1.2; color: var(--muted); }
+.star-btn.on { color: var(--red); border-color: var(--red); }
+.star-ic { color: var(--red); }
+
+/* pub dropdown (section 2) */
+#pub-dropdown { margin-top: 10px; }
+
+#pub-dropdown summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 13px;
+  padding: 6px 2px;
+  user-select: none;
+}
+
+#pub-dropdown summary:hover { color: var(--text); }
+
+.in-route { color: var(--green); font-size: 12px; flex: 0 0 auto; }
+
+.pub-row .btn.tiny { flex: 0 0 auto; }
+
+/* location card (on-crawl) */
+.loc-card.current { border-color: var(--green); }
+.loc-card.selected { border-color: var(--blue); }
+
+.loc-title { color: var(--green); font-weight: 700; font-size: 15px; margin-bottom: 2px; }
+.loc-title.blue { color: var(--blue); }

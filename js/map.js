@@ -14,6 +14,9 @@ export function initMap(el, h) {
   handlers = h;
   map = L.map(el).setView([51.505, -0.09], 13);
   L.tileLayer(TILE_URL, { attribution: TILE_ATTR, maxZoom: 19 }).addTo(map);
+  // Position lives in its own pane above every marker (markerPane is 600).
+  map.createPane('positionPane');
+  map.getPane('positionPane').style.zIndex = 650;
   layers.draft = L.layerGroup().addTo(map);
   layers.area = L.layerGroup().addTo(map);
   layers.pois = L.layerGroup().addTo(map);
@@ -189,19 +192,22 @@ function pubIcon(num, cls) {
 
 /**
  * Render pub markers.
- * opts: { selectedIds:[], routeIds:[], visitedIds:[], highlightNextId, onClick(pub) }
+ * opts: { routeIds:[], visitedIds:[], starredIds:[], highlightNextId, onClick(pub) }
+ * Starred pubs get a red marker (number badge kept) and win over every other
+ * class; out-of-route pubs stay dim by default.
  */
 export function renderPois(pois, opts = {}) {
   layers.pois.clearLayers();
-  const { selectedIds = [], routeIds = [], visitedIds = [], highlightNextId = null, onClick } = opts;
+  const { routeIds = [], visitedIds = [], starredIds = [], highlightNextId = null, onClick } = opts;
   const routeIndex = new Map(routeIds.map((id, i) => [id, i + 1]));
   const visited = new Set(visitedIds);
+  const starred = new Set(starredIds);
   for (const pub of pois) {
     const num = routeIndex.get(pub.id);
     let cls = '';
-    if (num != null) cls = 'on-route';
+    if (starred.has(pub.id)) cls = 'starred';
+    else if (num != null) cls = 'on-route';
     else if (visited.has(pub.id)) cls = 'visited';
-    else if (selectedIds.includes(pub.id)) cls = 'selected';
     markerFor(pub, num, cls, onClick);
   }
 }
@@ -209,7 +215,7 @@ export function renderPois(pois, opts = {}) {
 function markerFor(pub, num, cls, onClick) {
   const marker = L.marker([pub.lat, pub.lng], {
     icon: pubIcon(num, cls),
-    zIndexOffset: num != null ? 1000 : (cls === 'selected' ? 500 : 0),
+    zIndexOffset: num != null ? 1000 : 0,
   });
   const label = pub.name || 'Unnamed ' + (pub.amenity || 'pub');
   let popup = `<strong>${escapeHtml(label)}</strong>`;
@@ -250,17 +256,20 @@ export function renderRoute(pubs, opts = {}) {
 
 // ---- user position ------------------------------------------------------
 
+// Green, larger, and on the positionPane (above every marker).
 export function renderPosition(pos) {
   layers.position.clearLayers();
- if (!pos) return;
+  if (!pos) return;
   if (pos.accuracy && pos.accuracy < 300) {
     L.circle([pos.lat, pos.lng], {
-      radius: pos.accuracy, color: '#4285f4', weight: 1,
-      fillColor: '#4285f4', fillOpacity: 0.12,
+      pane: 'positionPane',
+      radius: pos.accuracy, color: '#58c98a', weight: 1,
+      fillColor: '#58c98a', fillOpacity: 0.12,
     }).addTo(layers.position);
   }
   L.circleMarker([pos.lat, pos.lng], {
-    radius: 7, color: '#fff', weight: 3, fillColor: '#4285f4', fill: true,
+    pane: 'positionPane',
+    radius: 9, color: '#fff', weight: 3, fillColor: '#58c98a', fill: true,
   }).addTo(layers.position);
 }
 

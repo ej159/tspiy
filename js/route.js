@@ -1,8 +1,32 @@
-// route.js — the open-path TSP solver (nearest-neighbour + 2-opt) over
-// straight-line distances. No fixed return-to-start: a bar crawl ends at the
-// last pub, so this optimises a Hamiltonian *path*, not a cycle.
+// route.js — the open-path TSP solver (nearest-neighbour + 2-opt). Works on
+// straight-line distances (the Crow basis) or, when given a duration matrix
+// (the Drive basis, from js/matrix.js), on OSRM road times. No fixed
+// return-to-start: a bar crawl ends at the last pub, so this optimises a
+// Hamiltonian *path*, not a cycle.
 
 import { haversine } from './geo.js';
+
+// Unroutable matrix cells become this large finite penalty: the solver avoids
+// them when a routable alternative exists, and stays deterministic when it
+// can't (no Infinity/NaN comparisons, no crashes).
+export const UNROUTABLE = 1e9;
+
+// Coerce a road-time matrix (seconds) for solving: diagonal forced to 0,
+// null/undefined/non-finite cells -> UNROUTABLE. Asymmetric cells (one-way
+// streets) are kept as-is; twoOpt's true reversal gain handles them exactly.
+export function prepMatrix(m) {
+  const n = m.length;
+  const out = Array.from({ length: n }, () => new Array(n).fill(UNROUTABLE));
+  for (let i = 0; i < n; i++) {
+    out[i][i] = 0;
+    for (let j = 0; j < n; j++) {
+      if (i === j) continue;
+      const v = m[i] ? m[i][j] : null;
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 0) out[i][j] = v;
+    }
+  }
+  return out;
+}
 
 // Symmetric distance matrix (km) for an array of {lat,lng} points.
 export function distanceMatrix(points) {
@@ -46,6 +70,14 @@ function nearestNeighbor(m, start) {
 
 // 2-opt improvement for an open path. If `fixedStart` >= 0 the node at index
 // 0 of `order` is pinned (we never reverse a segment containing it).
+//
+// The reversal gain is the TRUE change in path length (reversalGain below),
+// not the classic boundary-only delta. The boundary delta assumes a symmetric
+// matrix; OSRM road times are asymmetric (one-way streets), where it can label
+// a lengthening move "improving" and 2-opt then oscillates forever. With the
+// true gain every accepted move strictly shortens the path, so this terminates.
+// For symmetric matrices the internal terms cancel and it equals the classic
+// delta, so the crow basis is unaffected.
 function twoOpt(order, m, fixedStart) {
   const best = order.slice();
   const n = best.length;
@@ -55,14 +87,7 @@ function twoOpt(order, m, fixedStart) {
     improved = false;
     for (let i = lo; i < n - 1; i++) {
       for (let k = i + 1; k < n; k++) {
-        const a = i > 0 ? best[i - 1] : -1;
-        const b = best[i];
-        const c = best[k];
-        const d = k < n - 1 ? best[k + 1] : -1;
-        let delta = 0;
-        if (a >= 0) delta += m[a][c] - m[a][b];
-        if (d >= 0) delta += m[b][d] - m[c][d];
-        if (delta < -1e-9) {
+        if (reversalGain(best, m, i, k) < -1e-9) {
           const seg = best.slice(i, k + 1).reverse();
           best.splice(i, seg.length, ...seg);
           improved = true;
@@ -73,13 +98,30 @@ function twoOpt(order, m, fixedStart) {
   return best;
 }
 
+// True change in open-path length from reversing best[i..k] (inclusive):
+// the two boundary edges plus every internal edge, which flips direction.
+// a = node before the segment (-1 at the start), d = node after (-1 at the end).
+function reversalGain(best, m, i, k) {
+  const a = i > 0 ? best[i - 1] : -1;
+  const d = k < best.length - 1 ? best[k + 1] : -1;
+  let gain = 0;
+  if (a >= 0) gain += m[a][best[k]] - m[a][best[i]];
+  if (d >= 0) gain += m[best[i]][d] - m[best[k]][d];
+  for (let t = i; t < k; t++) {
+    gain += m[best[t + 1]][best[t]] - m[best[t]][best[t + 1]];
+  }
+  return gain;
+}
+
 // Solve the open TSP over `nodes` ({lat,lng}).
+// opts.durationMatrix: an N×N road-time matrix (seconds) — when present the
+// solver works on road times instead of straight-line distance.
 // opts.fixedStart: an index in `nodes` that must come first (or omit for a free start).
 // Returns an array of indices (a visiting order).
 export function solveTSP(nodes, opts = {}) {
   const n = nodes.length;
   if (n <= 1) return nodes.map((_, i) => i);
-  const m = distanceMatrix(nodes);
+  const m = opts.durationMatrix ? prepMatrix(opts.durationMatrix) : distanceMatrix(nodes);
   const fixedStart = opts.fixedStart ?? -1;
   const starts = fixedStart >= 0 ? [fixedStart] : nodes.map((_, i) => i);
   let best = null;
@@ -94,8 +136,8 @@ export function solveTSP(nodes, opts = {}) {
 
 // Planner: best open-path order through `pubs` (free start & end).
 // Returns indices into `pubs`.
-export function planRoute(pubs) {
-  return solveTSP(pubs, {});
+export function planRoute(pubs, opts = {}) {
+  return solveTSP(pubs, opts);
 }
 
 // On-crawl: best order through `pubs` starting from `pos` (a {lat,lng} that is

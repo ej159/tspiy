@@ -1,8 +1,9 @@
-// sw.js — app-shell cache only. Map tiles and Overpass responses are
-// deliberately NOT cached (they're cross-origin and always fresh).
+// sw.js — app-shell cache only. Map tiles, Overpass responses and OSRM
+// road-time matrices are deliberately NOT cached here (cross-origin and/or
+// already cached by js/matrix.js under its own localStorage keys).
 // Bump CACHE when the shell changes so clients pick up updates.
 
-const CACHE = 'tspiy-v13';
+const CACHE = 'tspiy-v15';
 
 const SHELL = [
   './',
@@ -12,6 +13,7 @@ const SHELL = [
   './js/map.js',
   './js/geo.js',
   './js/route.js',
+  './js/matrix.js',
   './js/overpass.js',
   './js/oncrawl.js',
   './js/store.js',
