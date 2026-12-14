@@ -1,8 +1,21 @@
 // overpass.js — find pubs/bars inside a polygon via the Overpass API.
-// Tries each public instance in order; a 200 response carrying an "error"
+// Tries each instance in order; a 200 response carrying an "error"
 // field (e.g. an IP ban) or a non-JSON body counts as a failure and moves on.
+// Region-limited mirrors answer 0 elements outside their coverage, so we
+// keep trying until one returns pubs; only if every instance fails do we
+// report an error (an all-empty result means the area genuinely has none).
 
 const ENDPOINTS = [
+  // Global-coverage community mirrors, no API key needed.
+  'https://ovp.dresel.systems/api/interpreter', // Europe (Geofabrik extracts, daily)
+  'https://overpass.atownsend.org.uk/api/interpreter', // Britain & Ireland (minutely)
+  'https://ovp.dresel.systems/api-na/interpreter', // North America
+  'https://ovp.dresel.systems/api-ca/interpreter', // Central America
+  'https://ovp.dresel.systems/api-sa/interpreter', // South America
+  'https://ovp.dresel.systems/api-as/interpreter', // Asia
+  'https://ovp.dresel.systems/api-af/interpreter', // Africa
+  'https://ovp.dresel.systems/api-oc/interpreter', // Oceania
+  // Global canonical + other mirrors (may be overloaded, banned or down).
   'https://overpass-api.de/api/interpreter',
   'https://overpass.private.coffee/api/interpreter', // formerly kumi.systems
   'https://maps.vk.com/osm/tools/overpass/api/interpreter',
@@ -22,13 +35,17 @@ export async function findPubs(polygon) {
   const query = `[out:json][timeout:25];(\n  ${clauses}\n);\nout center;`;
 
   const failures = [];
+  let firstSuccess = null; // a region-limited mirror answering 0 is not proof of "no pubs"
   for (const ep of ENDPOINTS) {
     try {
-      return await queryInstance(ep, query);
+      const pois = await queryInstance(ep, query);
+      if (pois.length > 0) return pois;
+      if (firstSuccess === null) firstSuccess = pois;
     } catch (e) {
       failures.push(`${new URL(ep).hostname}: ${e.message}`);
     }
   }
+  if (firstSuccess !== null) return firstSuccess; // every mirror agrees: nothing here
   throw new Error(`All Overpass instances failed (${failures.join('; ')})`);
 }
 

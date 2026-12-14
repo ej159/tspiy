@@ -2,7 +2,7 @@
 // deliberately NOT cached (they're cross-origin and always fresh).
 // Bump CACHE when the shell changes so clients pick up updates.
 
-const CACHE = 'tspiy-v8';
+const CACHE = 'tspiy-v9';
 
 const SHELL = [
   './',
