@@ -13,6 +13,13 @@ re-solves behind your back.
 No build step: vanilla ES modules + [Leaflet 1.9.4](https://leafletjs.com/) from a
 pinned CDN. Installable as a PWA.
 
+## v0.4.4: pub markers stay orange-yellow
+
+The map's pub dots are now plain **amber circles** — no numbers, and no
+colour change on clicking (they no longer grey out when excluded; visited
+ones stay amber too). The star stays red, and selection keeps its blue ring +
+lines + location card.
+
 ## v0.4.3: set start/dinner from the map popup
 
 Tap a found pub's popup and press **▶️** to make it the start point or **🍽️**

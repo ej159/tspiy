@@ -185,10 +185,12 @@ export function showArea(area, opts = {}) {
 
 // ---- POI markers --------------------------------------------------------
 
-function pubIcon(num, cls) {
+// v0.4.4: a plain amber dot — no number badge (the user's ask) and no
+// per-state text; the only state left is the star (red, via cls).
+function pubIcon(cls) {
   return L.divIcon({
     className: 'pub-marker' + (cls ? ' ' + cls : ''),
-    html: `<div class="pub-dot${num != null ? ' numbered' : ''}">${num != null ? num : ''}</div>`,
+    html: '<div class="pub-dot"></div>',
     iconSize: [26, 26],
     iconAnchor: [13, 13],
   });
@@ -196,23 +198,24 @@ function pubIcon(num, cls) {
 
 /**
  * Render pub markers.
- * opts: { routeIds:[], visitedIds:[], starredIds:[], highlightNextId,
+ * opts: { routeIds:[], starredIds:[], highlightNextId,
  *         dinnerId, startId, onClick(pub), onRoleAction(pub, role) }
- * Starred pubs get a red marker (number badge kept) and win over every other
- * class; out-of-route pubs stay dim by default. The pub whose id matches
- * `dinnerId` gets the distinctive "D" reservation marker (no candidacy
- * toggle — the reservation is managed from the dinner card). Every popup
- * carries the v0.4.3 role buttons (▶️ start / 🍽️ dinner), dispatched through
- * onRoleAction — the same role-assignment path as the list pickers.
+ * v0.4.4: every pub dot is amber — no numbers, and no colour change for
+ * route/visited state (clicking no longer greys a pub out). The star stays
+ * red; selection keeps its own cues (blue ring + lines + location card). The
+ * pub whose id matches `dinnerId` gets the distinctive "D" reservation marker
+ * (no candidacy toggle — the reservation is managed from the dinner card).
+ * Every popup carries the v0.4.3 role buttons (▶️ start / 🍽️ dinner),
+ * dispatched through onRoleAction — the same role-assignment path as the
+ * list pickers.
  */
 export function renderPois(pois, opts = {}) {
   layers.pois.clearLayers();
   const {
-    routeIds = [], visitedIds = [], starredIds = [], highlightNextId = null,
+    routeIds = [], starredIds = [], highlightNextId = null,
     dinnerId = null, startId = null, onClick, onRoleAction,
   } = opts;
   const routeIndex = new Map(routeIds.map((id, i) => [id, i + 1]));
-  const visited = new Set(visitedIds);
   const starred = new Set(starredIds);
   for (const pub of pois) {
     const isDinner = !!(dinnerId && pub.id === dinnerId);
@@ -225,13 +228,12 @@ export function renderPois(pois, opts = {}) {
       });
       marker.bindTooltip('Dinner reservation');
     } else {
+      // num now drives z-order only (route markers above the rest) — the
+      // number badge and the route/visited colour states are gone (v0.4.4).
       const num = routeIndex.get(pub.id);
-      let cls = '';
-      if (starred.has(pub.id)) cls = 'starred';
-      else if (num != null) cls = 'on-route';
-      else if (visited.has(pub.id)) cls = 'visited';
+      const cls = starred.has(pub.id) ? 'starred' : '';
       marker = L.marker([pub.lat, pub.lng], {
-        icon: pubIcon(num, cls),
+        icon: pubIcon(cls),
         zIndexOffset: num != null ? 1000 : 0,
       });
     }

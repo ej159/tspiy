@@ -353,20 +353,14 @@ main {
 .pub-dot {
   width: 26px; height: 26px;
   border-radius: 50%;
-  background: #6a6a85;
+  background: var(--amber);
   border: 2px solid #14141f;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
-  display: flex; align-items: center; justify-content: center;
-  font-size: 12px;
-  font-weight: 700;
-  color: transparent;
 }
 
-.pub-marker.on-route .pub-dot { background: var(--amber); }
-.pub-marker.visited .pub-dot { background: var(--green); }
-/* Starred wins over every other marker state (number badge kept). */
+/* v0.4.4: the star is the only state colour left — every other pub dot is
+   amber (no numbers, no route/visited colour changes on click). */
 .pub-marker.starred .pub-dot { background: var(--red); }
-.pub-dot.numbered { color: #1a1206; }
 
 .locate-control a {
   display: flex;

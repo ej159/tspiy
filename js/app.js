@@ -1688,11 +1688,12 @@ function renderOncrawl() {
   const startId = startPoiId();
   // dinnerId/startId in the key: the popup's active role buttons + the D
   // marker must refresh when a role is set or cleared from the popup (v0.4.3).
-  const key = `oncrawl|${routeIds.join(',')}|${state.visitedIds.join(',')}|${state.starredIds.join(',')}|${vm.nextHop?.id || ''}|${dinnerId || ''}|${startId || ''}`;
+  // visitedIds dropped from the key in v0.4.4: marker look no longer depends
+  // on the visited state (the on-crawl pane tracks progress instead).
+  const key = `oncrawl|${routeIds.join(',')}|${state.starredIds.join(',')}|${vm.nextHop?.id || ''}|${dinnerId || ''}|${startId || ''}`;
   if (key !== markerKey) {
     renderPois(state.pois, {
       routeIds,
-      visitedIds: state.visitedIds,
       starredIds: state.starredIds,
       highlightNextId: vm.nextHop?.id || null,
       dinnerId,
