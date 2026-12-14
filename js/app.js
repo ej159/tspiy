@@ -192,7 +192,9 @@ $('#dinner-poi').addEventListener('change', (e) => {
 // v0.4.3: the map popup's role buttons (▶️ / 🍽️ — wired in map.js) take the
 // SAME role-assignment path as the list pickers above: same guards, same
 // flash feedback, same pool exclusion. A role the pub already holds acts as
-// clear (toggle off), matching the star toggle pattern.
+// clear (toggle off), matching the star toggle pattern. The v0.4.5 ☆/★ star
+// button takes the same path as the list's star (the 'toggle-star' action):
+// toggleStar + save + render, nothing else.
 function popupRoleAction(pub, role) {
   if (role === 'start') {
     if (startPoiId() === pub.id) {
@@ -206,6 +208,8 @@ function popupRoleAction(pub, role) {
     } else if (!setDinner(pub.id, null)) {
       flashHint('That pub is already the start point — one pub, one role.');
     }
+  } else if (role === 'star') {
+    toggleStar(pub.id);
   }
   save();
   render();

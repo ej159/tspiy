@@ -936,6 +936,44 @@ ok('starred pub set from the popup keeps its star (v0.4.1 locked)', () => {
   assert.strictEqual(startPoiId(), 'a', 'the pub serves via its role');
 });
 
+ok('popup markup carries the ☆/★ star button (v0.4.5)', () => {
+  const html = pubPopupHtml(POPUP_PUB, {});
+  const starBtn = html.match(/<button[^>]*data-role="star"[^>]*>[^<]*<\/button>/)[0];
+  assert.ok(starBtn.includes('☆'), 'unstarred → outline star');
+  assert.ok(starBtn.includes('Star as must-visit'), 'aria/title name the action');
+  assert.ok(!starBtn.includes('is-active'));
+  assert.ok(
+    html.indexOf('data-role="start"') < html.indexOf('data-role="dinner"')
+      && html.indexOf('data-role="dinner"') < html.indexOf('data-role="star"'),
+    'the star is the third button in the row');
+});
+
+ok('popup star button reflects the starred state', () => {
+  const html = pubPopupHtml(POPUP_PUB, { isStarred: true });
+  const starBtn = html.match(/<button[^>]*data-role="star"[^>]*>[^<]*<\/button>/)[0];
+  assert.ok(starBtn.includes('★') && starBtn.includes('is-active') && starBtn.includes('aria-pressed="true"'));
+  assert.ok(starBtn.includes('Unstar'), 'held star → the button un-stars');
+});
+
+ok('popup star toggle == list star toggle; the star survives a role set after it', () => {
+  clearAll();
+  state.pois = [{ id: 'a', lat: 0, lng: 0 }, { id: 'b', lat: 1, lng: 1 }];
+  state.routeSolved = true;
+  // popupRoleAction's star branch calls exactly toggleStar(id) — the same
+  // invocation the list's star button dispatches ('toggle-star' in app.js).
+  toggleStar('a');
+  assert.deepStrictEqual(state.starredIds, ['a']);
+  assert.strictEqual(state.routeSolved, false, 'star toggle marks the tour stale, like the list');
+  assert.strictEqual(excludePub('a'), false, 'starred = protected from removal');
+  assert.strictEqual(setStartPoint(0, 0, 'a'), true, 'a role set after the star keeps it (v0.4.1)');
+  assert.ok(state.starredIds.includes('a'), 'the star survives the role');
+  assert.strictEqual(startPoiId(), 'a');
+  toggleStar('a');
+  assert.deepStrictEqual(state.starredIds, [], 'un-star via the popup path');
+  clearStartPoint(); // role off, so exclusion is governed by the star again
+  assert.strictEqual(excludePub('a'), true, 'un-starred = removable again');
+});
+
 console.log('oncrawl.js: display re-rooting (bug A) + dinner pseudo-stop');
 ok('routeOrderFrom re-roots numbering at the selected pub, display only', () => {
   const rem = [

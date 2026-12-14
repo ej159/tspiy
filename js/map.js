@@ -237,7 +237,7 @@ export function renderPois(pois, opts = {}) {
         zIndexOffset: num != null ? 1000 : 0,
       });
     }
-    marker.bindPopup(pubPopupHtml(pub, { isStart, isDinner }));
+    marker.bindPopup(pubPopupHtml(pub, { isStart, isDinner, isStarred: starred.has(pub.id) }));
     bindRoleButtons(marker, pub, onRoleAction);
     if (onClick) marker.on('click', () => onClick(pub));
     marker.addTo(layers.pois);
@@ -246,11 +246,12 @@ export function renderPois(pois, opts = {}) {
 
 /**
  * Pub popup HTML: name, amenity badge, opening hours — plus the v0.4.3 role
- * buttons: ▶️ set/clear as start, 🍽️ set/clear as dinner. A pure string
- * builder so tests can assert the markup without Leaflet. A role the pub
- * already holds shows active (aria-pressed); tapping it clears the role.
+ * buttons: ▶️ set/clear as start, 🍽️ set/clear as dinner, and the v0.4.5
+ * ☆/★ must-visit star toggle. A pure string builder so tests can assert the
+ * markup without Leaflet. A role the pub already holds shows active
+ * (aria-pressed); tapping it clears the role (the star un-stars).
  */
-export function pubPopupHtml(pub, { isStart = false, isDinner = false } = {}) {
+export function pubPopupHtml(pub, { isStart = false, isDinner = false, isStarred = false } = {}) {
   const label = pub.name || 'Unnamed ' + (pub.amenity || 'pub');
   let html = `<strong>${escapeHtml(label)}</strong>`;
   if (pub.amenity) html += `<br><span class="popup-badge">${escapeHtml(pub.amenity)}</span>`;
@@ -261,6 +262,7 @@ export function pubPopupHtml(pub, { isStart = false, isDinner = false } = {}) {
   return html + '<div class="popup-roles">'
     + btn('start', '▶️', isStart, isStart ? 'Clear start point' : 'Set as start point')
     + btn('dinner', '🍽️', isDinner, isDinner ? 'Clear dinner reservation' : 'Set as dinner reservation')
+    + btn('star', isStarred ? '★' : '☆', isStarred, isStarred ? 'Unstar' : 'Star as must-visit')
     + '</div>';
 }
 

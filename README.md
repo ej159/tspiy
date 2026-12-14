@@ -13,6 +13,12 @@ re-solves behind your back.
 No build step: vanilla ES modules + [Leaflet 1.9.4](https://leafletjs.com/) from a
 pinned CDN. Installable as a PWA.
 
+## v0.4.5: star button in the pub popup
+
+The popup's button row gains a third control: **☆/★** toggles the must-visit
+star right from the map — the same mechanism as the list's star (starred pubs
+stay mandatory in Plan tour and protected from removal until un-starred).
+
 ## v0.4.4: pub markers stay orange-yellow
 
 The map's pub dots are now plain **amber circles** — no numbers, and no
