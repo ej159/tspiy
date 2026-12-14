@@ -301,6 +301,14 @@ main {
   flex: 0 0 auto;
 }
 
+/* v0.4.6: numbered route list in the on-crawl route card (crawl order). */
+.crawl-stop.next .route-name { color: var(--amber); font-weight: 700; }
+.crawl-stop.done .route-name,
+.crawl-stop.skipped .route-name { color: var(--muted); }
+.route-num.muted { background: var(--line); color: var(--muted); }
+.stop-tag { font-size: 12px; color: var(--muted); }
+.stop-tag.next { color: var(--amber); font-weight: 700; }
+
 /* ---- on-crawl ---- */
 
 .next-card { border-color: var(--amber); }

@@ -13,6 +13,14 @@ re-solves behind your back.
 No build step: vanilla ES modules + [Leaflet 1.9.4](https://leafletjs.com/) from a
 pinned CDN. Installable as a PWA.
 
+## v0.4.6: dynamic route numbers in the on-crawl pane
+
+The route card now lists every stop with its **number in crawl order**
+(1…n, matching "Stop x of n"). The numbers update whenever the route
+changes — Plan tour edits, Go next, skip/unskip — and show progress:
+visited stops get a ✓ and dim, the next stop is amber, skipped stops keep
+their number. The map markers stay bare amber dots (v0.4.4).
+
 ## v0.4.5: star button in the pub popup
 
 The popup's button row gains a third control: **☆/★** toggles the must-visit

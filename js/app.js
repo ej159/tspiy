@@ -1560,7 +1560,11 @@ function renderOncrawl() {
 
   // Route box: progress + remaining distance/time + basis note. Always visible
   // and position-independent (the crawl reads routeIds, not your fix).
-  const stopNo = Math.min(vm.visitedCount + 1, vm.totalCount);
+  // v0.4.6: the header quotes the NUMBERED next stop (the route list below,
+  // vm.stops) so "Stop x of n" matches the highlighted row even when a skip
+  // or "Go next" makes visitedCount+1 drift from the list's numbering.
+  const nextStop = vm.stops.find((s) => s.next);
+  const stopNo = nextStop ? nextStop.num : Math.min(vm.visitedCount + 1, vm.totalCount);
   $('#crawl-progress').textContent = vm.done
     ? (vm.totalCount ? `${vm.totalCount} of ${vm.totalCount} stops done` : 'No stops left')
     : `Stop ${stopNo} of ${vm.totalCount} · ${vm.routePubs.length} to go`;
@@ -1580,6 +1584,21 @@ function renderOncrawl() {
     stats.innerHTML = `<strong>${formatDistance(s.km, state.units)}</strong> to go · ${formatTime(s.min)} <span class="hint">${s.label}</span>`;
   }
   $('#crawl-attr').hidden = !roadUsed;
+
+  // v0.4.6: the route's numbered stops — crawl order, re-derived on every
+  // render, so the numbers update whenever the route changes (Plan tour
+  // edits, Go next, skip/unskip, I'm here). Visited = ✓ + dimmed; the next
+  // stop = amber; skipped keeps its number, dimmed.
+  $('#crawl-route').innerHTML = vm.stops.map((s) => {
+    const cls = s.done ? ' done' : s.skipped ? ' skipped' : s.next ? ' next' : '';
+    const tag = s.done ? '✓' : s.skipped ? 'skipped' : s.next ? 'next' : '';
+    return `<div class="route-row crawl-stop${cls}">
+      <span class="route-num${s.done || s.skipped ? ' muted' : ''}">${s.num}</span>
+      ${s.dinner ? '<span class="d-badge" title="Dinner reservation">D</span>' : ''}
+      <span class="route-name">${esc(s.pub.name || 'unnamed')}</span>
+      ${tag ? `<span class="stop-tag${s.next ? ' next' : ''}">${tag}</span>` : ''}
+    </div>`;
+  }).join('');
 
   // v0.4.2: live dinner status — late / too early / on track, with the slack.
   renderDinnerStatus(vm);

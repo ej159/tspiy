@@ -64,9 +64,24 @@ export function computeOncrawl(state) {
   );
 
   const inRoute = new Set(state.routeIds);
+  const nextId = remaining.length ? remaining[0].id : null;
   const base = {
     routePubsAll,
     routePubs: remaining,
+    // v0.4.6: crawl-order numbering for the route card's stop list. One entry
+    // per route member, in the order the crawl progresses (routeIds order), so
+    // the next stop's number is the "Stop x of n" the header quotes. done =
+    // visited; skipped = parked in "not now" (it keeps its number); dinner =
+    // the hand-picked dinner pseudo-stop. Pure — re-derived on every render,
+    // so numbers update whenever the route changes.
+    stops: routePubsAll.map((p, i) => ({
+      num: i + 1,
+      pub: p,
+      done: visited.has(p.id),
+      skipped: skipped.has(p.id),
+      next: p.id === nextId,
+      dinner: p.id === DINNER_ID,
+    })),
     // Only visited ids still in the route count — removing a visited pub from
     // the route leaves its id in visitedIds, and "Stop X of N" must not drift.
     visitedCount: state.visitedIds.filter((id) => inRoute.has(id)).length,

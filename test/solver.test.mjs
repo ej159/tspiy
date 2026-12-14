@@ -396,6 +396,103 @@ ok('visitedCount only counts visited pubs still in the route', () => {
   assert.strictEqual(vm.done, false);
 });
 
+console.log('oncrawl.js: v0.4.6 route stop numbers');
+ok('vm.stops numbers every route member in crawl order', () => {
+  const st = {
+    pois: [
+      { id: 'a', lat: 51.5, lng: -0.1 },
+      { id: 'b', lat: 51.51, lng: -0.1 },
+      { id: 'c', lat: 51.52, lng: -0.1 },
+    ],
+    routeIds: ['a', 'b', 'c'],
+    visitedIds: [], skippedIds: [], position: null,
+  };
+  const vm = computeOncrawl(st);
+  assert.deepStrictEqual(vm.stops.map((s) => s.pub.id), ['a', 'b', 'c'],
+    'stops follow routeIds order');
+  assert.deepStrictEqual(vm.stops.map((s) => s.num), [1, 2, 3],
+    'numbers are sequential from 1');
+  assert.strictEqual(vm.stops[0].next, true, 'the head of the remaining route is the next stop');
+  assert.ok(vm.stops.every((s) => !s.done && !s.skipped && !s.dinner));
+});
+
+ok('visiting walks the next flag down the list; the header number matches', () => {
+  const st = {
+    pois: [
+      { id: 'a', lat: 51.5, lng: -0.1 },
+      { id: 'b', lat: 51.51, lng: -0.1 },
+      { id: 'c', lat: 51.52, lng: -0.1 },
+    ],
+    routeIds: ['a', 'b', 'c'],
+    visitedIds: [], skippedIds: [], position: null,
+  };
+  st.visitedIds = ['a'];
+  let vm = computeOncrawl(st);
+  let next = vm.stops.find((s) => s.next);
+  assert.strictEqual(next.pub.id, 'b');
+  assert.strictEqual(next.num, 2);
+  assert.strictEqual(next.num, vm.visitedCount + 1,
+    'the header "Stop x of n" quotes the highlighted stop’s number');
+  st.visitedIds = ['a', 'b'];
+  vm = computeOncrawl(st);
+  assert.strictEqual(vm.stops.find((s) => s.next).num, 3, 'the next stop’s number advances');
+  st.visitedIds = ['a', 'b', 'c'];
+  vm = computeOncrawl(st);
+  assert.ok(vm.stops.every((s) => s.done), 'everything visited');
+  assert.ok(vm.stops.every((s) => !s.next), 'no next flag once the crawl is done');
+});
+
+ok('numbers re-derive when the route changes (Go next / Remove)', () => {
+  clearAll();
+  state.pois = [
+    { id: 'a', lat: 51.5, lng: -0.1 },
+    { id: 'b', lat: 51.51, lng: -0.1 },
+    { id: 'c', lat: 51.52, lng: -0.1 },
+  ];
+  state.routeIds = ['a', 'b', 'c'];
+  // "Go next" on c reorders the crawl — the numbers follow the new order.
+  assert.strictEqual(moveToFront('c'), true);
+  let vm = computeOncrawl(state);
+  assert.deepStrictEqual(vm.stops.map((s) => s.pub.id), ['c', 'a', 'b']);
+  assert.deepStrictEqual(vm.stops.map((s) => s.num), [1, 2, 3]);
+  assert.strictEqual(vm.stops[0].next, true, 'c is now the next stop');
+  // Remove a from the tour: the list shrinks and renumbers.
+  assert.strictEqual(excludePub('a'), true);
+  vm = computeOncrawl(state);
+  assert.deepStrictEqual(vm.stops.map((s) => s.pub.id), ['c', 'b']);
+  assert.deepStrictEqual(vm.stops.map((s) => s.num), [1, 2]);
+});
+
+ok('skipped stops keep their number; the dinner pseudo-stop is numbered', () => {
+  const st = {
+    pois: [
+      { id: 'a', lat: 51.5, lng: -0.1 },
+      { id: 'b', lat: 51.51, lng: -0.1 },
+      { id: 'c', lat: 51.52, lng: -0.1 },
+    ],
+    routeIds: ['a', 'b', 'c'],
+    visitedIds: [], skippedIds: ['b'], position: null,
+  };
+  const vm = computeOncrawl(st);
+  assert.deepStrictEqual(vm.stops.map((s) => s.num), [1, 2, 3],
+    'a skipped stop keeps its number (no gaps)');
+  assert.strictEqual(vm.stops[1].skipped, true);
+  assert.strictEqual(vm.stops.find((s) => s.next).pub.id, 'a',
+    'the head of the remaining route is still the next stop');
+  // A hand-picked dinner point rides the route as a numbered pseudo-stop.
+  const dst = {
+    pois: [{ id: 'a', lat: 51.5, lng: -0.1 }],
+    routeIds: ['@dinner', 'a'],
+    dinner: { poiId: null, point: { lat: 51.51, lng: -0.11 } },
+    visitedIds: [], skippedIds: [], position: null,
+  };
+  const dvm = computeOncrawl(dst);
+  assert.deepStrictEqual(dvm.stops.map((s) => s.num), [1, 2]);
+  assert.strictEqual(dvm.stops[0].dinner, true);
+  assert.strictEqual(dvm.stops[0].pub.name, 'Dinner (map point)');
+  assert.strictEqual(dvm.stops[1].dinner, false);
+});
+
 // Brute-force optimal CLOSED-cycle length (depot pinned at index 0) under a
 // given matrix: permute the stops, keep the depot put.
 function bruteForceCycle(n, m) {
