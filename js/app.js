@@ -5,7 +5,7 @@ import { findPubs } from './overpass.js';
 import { planRoute } from './route.js';
 import {
   haversine, travelMinutes, formatDistance, formatTime,
-  circleToPolygon, watchPosition, stopPosition,
+  circleToPolygon, watchPosition, stopPosition, pointInPolygon,
 } from './geo.js';
 import {
   computeOncrawl, dismissPub, skipPub, unskipPub, markVisited, setForcedNext,
@@ -32,6 +32,7 @@ let markerKey = '';         // skip marker re-render when nothing changed
 let pubFilter = '';         // search-bar filter for the pub checklist (transient)
 let clearArmed = false;     // "clear all": first click arms, second click confirms
 let clearArmTimer = null;
+let placeMode = false;      // on-crawl: next map tap sets "my position" manually
 
 // ---- boot ---------------------------------------------------------------
 
@@ -40,7 +41,9 @@ syncOptKey();
 
 initMap($('#map'), {
   onMapClick: (latlng) => {
-    if (drawMode === 'polygon') {
+    if (placeMode) {
+      setPositionManual(latlng.lat, latlng.lng);
+    } else if (drawMode === 'polygon') {
       draftPoints.push({ lat: latlng.lat, lng: latlng.lng });
       setDraft({ mode: 'polygon', points: draftPoints });
       render();
@@ -50,10 +53,25 @@ initMap($('#map'), {
       render();
     }
   },
+  // Draft-shape handles moved: panel text may need updating.
+  onDraftChanged: () => render(),
+  onDraftRadiusEnd: (radiusM) => {
+    draftRadius = radiusM;
+    render();
+  },
+  // Confirmed-area handles moved: geometry already mutated state.area in place.
+  onAreaEdit: () => {
+    if (!state.area) return;
+    const dropped = pruneRouteToArea();
+    save();
+    render();
+    if (dropped) {
+      flashHint(`${dropped} stop${dropped === 1 ? '' : 's'} outside the new area — dropped from the route.`);
+    }
+  },
 });
 
 if (state.area) {
-  showArea(state.area);
   fitArea(state.area);
 } else if (state.pois.length) {
   fitPubs(state.pois);
@@ -75,7 +93,14 @@ $('#pub-search').addEventListener('input', (e) => {
   render();
 });
 
-if (state.mode === 'oncrawl') startWatch();
+if (state.mode === 'oncrawl') {
+  if (state.manualPos) {
+    state.position = { ...state.manualPos, accuracy: 0, manual: true };
+    ensureLocate();
+  } else {
+    startWatch();
+  }
+}
 render();
 
 if ('serviceWorker' in navigator) {
@@ -89,6 +114,7 @@ if ('serviceWorker' in navigator) {
 function setMode(mode) {
   if (mode === state.mode) return;
   disarmClear();
+  placeMode = false;
   if (mode === 'oncrawl' && state.selectedIds.length === 0) {
     findMessage = '';
     render();
@@ -97,7 +123,13 @@ function setMode(mode) {
   }
   state.mode = mode;
   if (mode === 'oncrawl') {
-    startWatch();
+    if (state.manualPos) {
+      // A manually patched position overrides GPS until the user opts back in.
+      state.position = { ...state.manualPos, accuracy: 0, manual: true };
+      ensureLocate();
+    } else {
+      startWatch();
+    }
   } else {
     stopWatch();
     state.position = null;
@@ -111,15 +143,33 @@ function setMode(mode) {
 }
 
 function startWatch() {
-  if (watchId != null) return;
-  watchId = watchPosition(
-    (pos) => { state.position = pos; render(); },
-    (msg) => { state.positionError = msg; render(); }
-  );
-  if (watchId == null) state.positionError = 'Geolocation is not supported by this browser.';
+  if (watchId == null) {
+    watchId = watchPosition(
+      (pos) => { state.position = pos; render(); },
+      (msg) => { state.positionError = msg; render(); }
+    );
+    if (watchId == null) state.positionError = 'Geolocation is not supported by this browser.';
+  }
+  ensureLocate();
+}
+
+function ensureLocate() {
   if (!locateControl) {
     locateControl = addLocateControl(() => flyToPosition(state.position));
   }
+}
+
+// Patch the position by hand (testing/simulation): stops GPS, persists the
+// spot so a reload mid-crawl keeps it.
+function setPositionManual(lat, lng) {
+  state.position = { lat, lng, accuracy: 0, manual: true };
+  state.manualPos = { lat, lng };
+  state.positionError = null;
+  placeMode = false;
+  stopWatch();
+  ensureLocate();
+  save();
+  render();
 }
 
 function stopWatch() {
@@ -160,6 +210,52 @@ function visiblePois() {
   return state.pois.filter((p) => !hidden.has(p.id));
 }
 
+// Pubs matching the current search filter (what the checklist shows).
+function filteredPubs() {
+  const pois = visiblePois();
+  const q = pubFilter.trim().toLowerCase();
+  return q
+    ? pois.filter((p) => (p.name || '').toLowerCase().includes(q) || (p.amenity || '') === q)
+    : pois;
+}
+
+// "Select all" toggles the whole filtered set: select what's shown, or drop
+// it from the selection when everything shown is already in.
+function toggleSelectAll() {
+  const shown = filteredPubs();
+  if (!shown.length) return;
+  const allIn = shown.every((p) => state.selectedIds.includes(p.id));
+  if (allIn) {
+    const ids = new Set(shown.map((p) => p.id));
+    state.selectedIds = state.selectedIds.filter((id) => !ids.has(id));
+    state.routeIds = state.routeIds.filter((id) => !ids.has(id));
+  } else {
+    for (const p of shown) {
+      if (!state.selectedIds.includes(p.id)) state.selectedIds.push(p.id);
+    }
+  }
+  save();
+  render();
+}
+
+// Drop selected stops that fall outside the current area (after a redraw or a
+// handle drag — "we can't go that far"). Returns how many were dropped.
+function pruneRouteToArea() {
+  if (!state.area || state.selectedIds.length === 0) return 0;
+  const ring = state.area.type === 'polygon'
+    ? state.area.points
+    : circleToPolygon(state.area.center, state.area.radius);
+  const outside = state.selectedIds.filter((id) => {
+    const p = pubById(id);
+    return p && !pointInPolygon(p.lat, p.lng, ring);
+  });
+  if (!outside.length) return 0;
+  const drop = new Set(outside);
+  state.selectedIds = state.selectedIds.filter((id) => !drop.has(id));
+  state.routeIds = state.routeIds.filter((id) => !drop.has(id));
+  return outside.length;
+}
+
 // ---- panel event delegation ---------------------------------------------
 
 function onPanelClick(e) {
@@ -175,6 +271,17 @@ function onPanelClick(e) {
     case 'finish-draw': finishPolygon(); break;
     case 'use-radius': confirmRadius(); break;
     case 'find': doFindPubs(); break;
+    case 'select-all': toggleSelectAll(); break;
+    case 'place-position': placeMode = !placeMode; render(); break;
+    case 'use-gps':
+      placeMode = false;
+      state.manualPos = null;
+      state.position = null;
+      state.positionError = null;
+      startWatch();
+      save();
+      render();
+      break;
     case 'move-up': moveRouteItem(id, -1); break;
     case 'move-down': moveRouteItem(id, 1); break;
     case 'reoptimize': lastOptKey = null; save(); render(); break;
@@ -240,9 +347,8 @@ function cancelDraw() {
 
 function clearArea() {
   state.area = null;
-  showArea(null);
-  cancelDraw();
   save();
+  cancelDraw();
 }
 
 function finishPolygon() {
@@ -252,10 +358,13 @@ function finishPolygon() {
   state.area = { type: 'polygon', points: pts };
   drawMode = null;
   clearDraft();
-  showArea(state.area);
   fitArea(state.area);
+  const dropped = pruneRouteToArea();
   save();
   render();
+  if (dropped) {
+    flashHint(`${dropped} stop${dropped === 1 ? '' : 's'} outside the new area — dropped from the route.`);
+  }
 }
 
 function confirmRadius() {
@@ -263,10 +372,13 @@ function confirmRadius() {
   state.area = { type: 'circle', center: draftCenter, radius: draftRadius };
   drawMode = null;
   clearDraft();
-  showArea(state.area);
   fitArea(state.area);
+  const dropped = pruneRouteToArea();
   save();
   render();
+  if (dropped) {
+    flashHint(`${dropped} stop${dropped === 1 ? '' : 's'} outside the new area — dropped from the route.`);
+  }
 }
 
 // ---- pub lookup ----------------------------------------------------------
@@ -368,6 +480,9 @@ function doClearAll() {
 
 function render() {
   const planner = state.mode === 'planner';
+  // The area layer is cheap to rebuild and stays in sync with mode/draft state:
+  // drag handles only exist while planning and not mid-draw.
+  showArea(state.area, { editable: planner && !drawMode });
   $('#mode-planner').classList.toggle('active', planner);
   $('#mode-oncrawl').classList.toggle('active', !planner);
   $('#planner-view').hidden = !planner;
@@ -409,11 +524,14 @@ function renderPlanner() {
 
   // pub list — the search bar filters the checklist; the map keeps showing everything
   const pois = visiblePois();
-  const q = pubFilter.trim().toLowerCase();
-  const shown = q
-    ? pois.filter((p) => (p.name || '').toLowerCase().includes(q) || (p.amenity || '') === q)
-    : pois;
+  const shown = filteredPubs();
+  const q = pubFilter.trim();
   $('#pub-search').hidden = loading || !pois.length;
+  $('#select-row').hidden = loading || !pois.length;
+  const allShownIn = shown.length > 0 && shown.every((p) => state.selectedIds.includes(p.id));
+  $('#btn-select-all').textContent = allShownIn
+    ? `Deselect all (${shown.length})`
+    : `Select all (${shown.length})`;
   const list = $('#pub-list');
   if (loading) {
     list.innerHTML = '<div class="hint">Searching Overpass…</div>';
@@ -495,7 +613,7 @@ function renderRouteSummary(route) {
   let km = 0;
   for (let i = 0; i < route.length - 1; i++) km += haversine(route[i], route[i + 1]);
   const min = travelMinutes(km, state.travelMode);
-  el.innerHTML = `<strong>${route.length} stops</strong> · ${formatDistance(km)} · ${formatTime(min)}
+  el.innerHTML = `<strong>${route.length} ${route.length === 1 ? 'stop' : 'stops'}</strong> · ${formatDistance(km)} · ${formatTime(min)}
     <span class="hint">straight-line estimate</span>`;
 }
 
@@ -535,6 +653,18 @@ function renderOncrawl() {
   // progress + stats
   $('#crawl-progress').textContent =
     `${vm.visitedCount} of ${vm.totalCount} visited`;
+
+  // location source: GPS watch vs a hand-placed position
+  $('#btn-place-pos').textContent = placeMode ? 'Cancel' : 'Set on map';
+  $('#btn-place-pos').classList.toggle('primary', placeMode);
+  $('#pos-status').textContent = placeMode
+    ? 'Tap the map to drop your position here.'
+    : state.position && state.position.manual
+      ? 'Position set manually — GPS is off.'
+      : watchId != null
+        ? (state.positionError ? 'GPS not available.' : 'Using GPS.')
+        : 'No position yet.';
+
   const stats = $('#crawl-stats');
   if (!state.position) {
     stats.innerHTML = state.positionError

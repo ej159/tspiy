@@ -84,6 +84,20 @@ export function circleToPolygon(center, radiusM, vertices = 40) {
   return pts;
 }
 
+// Ray-casting point-in-polygon test. `ring` is a closed ring of [lat,lng]
+// points (first == last); the point is {lat,lng}.
+export function pointInPolygon(lat, lng, ring) {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [latI, lngI] = ring[i];
+    const [latJ, lngJ] = ring[j];
+    const crosses = (latI > lat) !== (latJ > lat) &&
+      lng < ((lngJ - lngI) * (lat - latI)) / (latJ - latI) + lngI;
+    if (crosses) inside = !inside;
+  }
+  return inside;
+}
+
 // Bounding box of a set of [lat,lng] points -> {south,west,north,east}.
 export function boundsOf(points) {
   let south = 90, west = 180, north = -90, east = -180;

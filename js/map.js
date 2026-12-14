@@ -1,5 +1,7 @@
 // map.js — Leaflet wiring: tiles, area drawing, POI markers, route line, position.
 
+import { haversine } from './geo.js';
+
 const TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
 const TILE_ATTR =
   '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
@@ -39,48 +41,138 @@ export function clearDraft() {
   renderDraft();
 }
 
+// Draggable handle marker. onDrag(ll) runs live during the drag (update the
+// shape here); onEnd(ll) fires on release (commit). DOM clicks are stopped so
+// tapping a handle never counts as a map click.
+function makeHandle(latlng, cls, group, onDrag, onEnd) {
+  const m = L.marker(latlng, {
+    icon: L.divIcon({
+      className: '',
+      html: `<div class="map-handle ${cls}"></div>`,
+      iconSize: [22, 22],
+      iconAnchor: [11, 11],
+    }),
+    draggable: true,
+    zIndexOffset: 1200,
+  });
+  m.on('drag', (e) => onDrag(e.target.getLatLng()));
+  m.on('dragend', (e) => onEnd(e.target.getLatLng()));
+  m.on('add', () => {
+    const el = m.getElement();
+    if (el) L.DomEvent.on(el, 'click', L.DomEvent.stopPropagation);
+  });
+  m.addTo(group);
+  return m;
+}
+
+// Point `radiusM` metres due east of `center` — where the radius handle sits.
+function eastPoint(center, radiusM) {
+  const mPerDegLng = 111320 * Math.cos((center.lat * Math.PI) / 180);
+  return L.latLng(center.lat, center.lng + (mPerDegLng ? radiusM / mPerDegLng : 0));
+}
+
+function clampRadius(metres) {
+  return Math.min(5000, Math.max(100, Math.round(metres / 10) * 10));
+}
+
 function renderDraft() {
   layers.draft.clearLayers();
   if (!draft) return;
   if (draft.mode === 'polygon' && draft.points.length) {
-    const latlngs = draft.points.map((p) => [p.lat, p.lng]);
-    L.polyline(latlngs, { color: '#e94f64', weight: 2, dashArray: '6 6' }).addTo(layers.draft);
-    if (latlngs.length >= 2) {
-      L.polyline([latlngs[latlngs.length - 1], latlngs[0]], {
-        color: '#e94f64', weight: 2, dashArray: '6 6',
-      }).addTo(layers.draft);
+    // Handles mutate draft.points in place — the array is shared with app.js.
+    const toLatLngs = () => draft.points.map((p) => [p.lat, p.lng]);
+    const poly = L.polyline(toLatLngs(), { color: '#e94f64', weight: 2, dashArray: '6 6' }).addTo(layers.draft);
+    let closeSeg = null;
+    if (draft.points.length >= 2) {
+      const ll = toLatLngs();
+      closeSeg = L.polyline([ll[ll.length - 1], ll[0]], { color: '#e94f64', weight: 2, dashArray: '6 6' }).addTo(layers.draft);
     }
-    for (const p of draft.points) {
-      L.circleMarker([p.lat, p.lng], {
-        radius: 4, color: '#e94f64', weight: 2, fillColor: '#fff', fill: true,
-      }).addTo(layers.draft);
-    }
+    draft.points.forEach((p, i) => {
+      makeHandle([p.lat, p.lng], '', layers.draft,
+        (ll) => {
+          draft.points[i].lat = ll.lat;
+          draft.points[i].lng = ll.lng;
+          poly.setLatLngs(toLatLngs());
+          if (closeSeg && draft.points.length >= 2) {
+            const cur = toLatLngs();
+            closeSeg.setLatLngs([cur[cur.length - 1], cur[0]]);
+          }
+        },
+        () => { if (handlers.onDraftChanged) handlers.onDraftChanged(); });
+    });
   }
   if (draft.mode === 'circle' && draft.center) {
-    L.circle([draft.center.lat, draft.center.lng], {
+    const circle = L.circle([draft.center.lat, draft.center.lng], {
       radius: draft.radius, color: '#e94f64', weight: 2, dashArray: '6 6',
       fillColor: '#e94f64', fillOpacity: 0.08,
     }).addTo(layers.draft);
-    L.circleMarker([draft.center.lat, draft.center.lng], {
-      radius: 4, color: '#e94f64', weight: 2, fillColor: '#fff', fill: true,
-    }).addTo(layers.draft);
+    const radiusHandle = makeHandle(eastPoint(draft.center, draft.radius), '', layers.draft,
+      (ll) => circle.setRadius(clampRadius(haversine(draft.center, ll) * 1000)),
+      (ll) => {
+        if (handlers.onDraftRadiusEnd) {
+          handlers.onDraftRadiusEnd(clampRadius(haversine(draft.center, ll) * 1000));
+        }
+      });
+    makeHandle([draft.center.lat, draft.center.lng], '', layers.draft,
+      (ll) => {
+        draft.center.lat = ll.lat;
+        draft.center.lng = ll.lng;
+        circle.setLatLng(ll);
+        radiusHandle.setLatLng(eastPoint(draft.center, draft.radius));
+      },
+      () => { if (handlers.onDraftChanged) handlers.onDraftChanged(); });
   }
 }
 
 // ---- confirmed area -----------------------------------------------------
 
-export function showArea(area) {
+/**
+ * Render the confirmed area. opts.editable: show drag handles (vertices for a
+ * polygon; centre + edge for a circle) that mutate `area` in place and fire
+ * handlers.onAreaEdit() on release.
+ */
+export function showArea(area, opts = {}) {
   layers.area.clearLayers();
   if (!area) return;
+  const editable = !!opts.editable;
+  const endEdit = () => { if (handlers.onAreaEdit) handlers.onAreaEdit(); };
   if (area.type === 'polygon') {
-    L.polygon(area.points.map((p) => [p[0], p[1]]), {
+    const poly = L.polygon(area.points.map((p) => [p[0], p[1]]), {
       color: '#4f9ddc', weight: 2, fillColor: '#4f9ddc', fillOpacity: 0.08,
     }).addTo(layers.area);
+    if (editable) {
+      // The ring is closed (first == last): one handle per unique vertex.
+      for (let i = 0; i < area.points.length - 1; i++) {
+        makeHandle([area.points[i][0], area.points[i][1]], 'area', layers.area,
+          (ll) => {
+            area.points[i] = [ll.lat, ll.lng];
+            if (i === 0) area.points[area.points.length - 1] = [ll.lat, ll.lng];
+            poly.setLatLngs(area.points.map((p) => [p[0], p[1]]));
+          },
+          endEdit);
+      }
+    }
   } else {
-    L.circle([area.center.lat, area.center.lng], {
+    const circle = L.circle([area.center.lat, area.center.lng], {
       radius: area.radius, color: '#4f9ddc', weight: 2,
       fillColor: '#4f9ddc', fillOpacity: 0.08,
     }).addTo(layers.area);
+    if (editable) {
+      const radiusHandle = makeHandle(eastPoint(area.center, area.radius), 'area', layers.area,
+        (ll) => {
+          area.radius = clampRadius(haversine(area.center, ll) * 1000);
+          circle.setRadius(area.radius);
+        },
+        endEdit);
+      makeHandle([area.center.lat, area.center.lng], 'area', layers.area,
+        (ll) => {
+          area.center.lat = ll.lat;
+          area.center.lng = ll.lng;
+          circle.setLatLng(ll);
+          radiusHandle.setLatLng(eastPoint(area.center, area.radius));
+        },
+        endEdit);
+    }
   }
 }
 

@@ -15,8 +15,10 @@ export const state = {
   skippedIds: [],           // on-crawl: "not now" pool
   dismissedIds: [],         // on-crawl: removed for good
   forcedNextId: null,       // on-crawl: user-chosen next stop (overrides optimiser)
-  position: null,           // {lat,lng,accuracy} (transient)
+  position: null,           // {lat,lng,accuracy,manual?} (transient)
   positionError: null,      // transient
+  manualPos: null,          // on-crawl: position set by tapping the map (persisted;
+                            // overrides GPS until the user presses "Use GPS")
 };
 
 export function pubById(id) {

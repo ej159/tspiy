@@ -14,7 +14,9 @@ npm start          # python3 -m http.server 8080
 ```
 
 Open <http://localhost:8080>. Geolocation needs a secure context, so use
-`localhost` (or HTTPS) — `file://` won't give you live location.
+`localhost` (or HTTPS) — `file://` won't give you live location. If GPS is
+unavailable (or you just want to simulate), **Set on map** in On the crawl
+mode drops your position by hand; it overrides GPS until you press **Use GPS**.
 
 ## Test
 

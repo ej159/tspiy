@@ -200,6 +200,21 @@ main {
 .hint { color: var(--muted); font-size: 13px; margin-top: 6px; }
 .hint.error { color: var(--red); }
 
+/* ---- draggable map handles (area vertices / radius edge) ---- */
+
+.map-handle {
+  width: 20px;
+  height: 20px;
+  background: #fff;
+  border: 3px solid var(--red);
+  border-radius: 50%;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+  cursor: grab;
+}
+
+.map-handle.area { border-color: var(--blue); }
+.map-handle:active { cursor: grabbing; }
+
 /* ---- pub list ---- */
 
 .pub-search {
