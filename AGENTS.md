@@ -7,8 +7,9 @@ Bar-crawl planning PWA: vanilla ES modules, no build step. See README.md for run
 - Bump the `CACHE` version in `sw.js` on EVERY shell change (index.html, css, js, sw). The browser needs a double-reload to pick it up.
 - Overpass mirrors: query `ovp.dresel.systems` and `overpass.atownsend.org.uk` FIRST (the maintainer's IP is banned on overpass-api.de); fall back only after both fail.
 - Drive matrix: OSRM Table API, coordinates are lon,lat; validate responses (reject null/zero/garbage — the server can return code Ok with all-zero durations); hard cap 100 coords → fall back to crow with a hint. The OSRM foot profile is FAKE (byte-identical to driving) — never use it for walking.
-- Tests: `node --test test/` — all must pass before committing.
+- Tests: `node test/solver.test.mjs` (or `npm test`) — all must pass before committing. NOTE: the directory form `node --test test/` is BROKEN on Node v25 here — it fails with MODULE_NOT_FOUND even when the suite passes.
 - Commit on `main` when verified (solo-commit history). A commit only lands after tests pass and the browser checklist is green.
+- EVERY version is tagged (user rule): on each release bump the `version` in `package.json`, commit, then `git tag -a vX.Y.Z` on the release commit. (v0.2.0 is tagged at 1054a87.)
 
 ## Harness limits (verified, don't rediscover these)
 - Synthetic browser events CANNOT fire Leaflet marker clicks/drags, and geolocation is denied in automated tabs. Verify tap-driven features by code/geometry review or the manual-position workaround — and say so explicitly; never claim "browser-verified" for something synthetic events couldn't prove.
