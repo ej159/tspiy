@@ -15,6 +15,6 @@ Bar-crawl planning PWA: vanilla ES modules, no build step. See README.md for run
 - The service worker caches the app shell: after a shell change, reload twice.
 
 ## Delegation & verification protocol
-- A subagent that ends with "completed without a text response" (no report) is a FAILURE, not a success — it means the model step never ran (observed twice; both times it raced an opencode server restart). Check `git status` / `git log`, then relaunch it fresh on the settled server.
+- A subagent that ends with "completed without a text response" (no report) is a FAILURE, not a success. Two observed modes (2026-12-14): (a) the model step produced nothing at all — zero assistant messages; that launch raced an opencode server restart; (b) on a settled server, the model emitted one opening line ("Let me read all the key files.") and ended the turn without executing any tool call. Cure: check `git status` / `git log` first, then send the child a "continue" follow-up; if it dies again, relaunch it fresh.
 - Never close a strand of work on a subagent's claims alone: confirm with one command first (git log, test run).
 - The lead verifies every commit personally before reporting it as done.
