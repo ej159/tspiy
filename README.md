@@ -13,6 +13,38 @@ re-solves behind your back.
 No build step: vanilla ES modules + [Leaflet 1.9.4](https://leafletjs.com/) from a
 pinned CDN. Installable as a PWA.
 
+## v0.4.8: check-in/check-out, one location box, starred always in the tour
+
+The on-crawl pane's location box shows ONE state at a time — green **Current
+Location** XOR blue **Selected Location** (select a pub → blue; "Return to
+current location" / "Move position here" → green). "Set on map" and the
+standing "Use GPS" are gone (a snap stops the GPS watch, so "Use GPS" appears
+only while the position is manual — the only way back).
+
+- **Check-in / Check-out** (green box): check-in starts the dwell timer — a
+  countdown of the planned dwell (setting, default 45 min) with a "drink up"
+  alarm at the stay-alarm threshold (setting, default 5 min left), plus the
+  elapsed time. Check-out ends it and logs the stay.
+- **GPS auto check-in** (setting, default ON): within ~40 m of the next stop
+  checks you in automatically. **LATE alarm**: when the planned travel time to
+  the next stop has passed and you haven't checked in, the next-stop box
+  warns (only when the plan knows the leg time).
+- **Arrived** (next-stop box): makes that stop the current location.
+- **Previous stops**: each row shows its logged duration (check-out −
+  check-in; entries without timestamps show no time) and a ✕ that UN-VISITS
+  the stop — back in the route as not visited, log entry dropped.
+- **Clear all / Find pubs**: a start that was a found pub leaves with its pub
+  (no dangling role); a hand-picked map-point start stays. Clear all also
+  clears the check-in state and stay log.
+- **Starred always in the tour**: starring a pub un-excludes it (starred beats
+  ✕); planTour already forces starred + dinner + start in (INFEASIBLE with
+  the actionable reason if they don't fit). A planning edit since the last
+  Plan tour now says so plainly — "Plan changed — press Plan tour" — the
+  route stays gated on Plan tour (no auto-replan).
+
+Settings (route card → "Crawl settings"): GPS auto check-in (on), stay alarm
+(5 min left), planned dwell (45 min). No per-stop dwell override this round.
+
 ## v0.4.7: on-crawl pane redesign
 
 The on-crawl pane is restructured top to bottom: route header → next stop

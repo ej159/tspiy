@@ -170,11 +170,13 @@
       </div>
 
       <!-- ============ ON THE CRAWL ============ -->
-      <!-- Always-visible boxes, top to bottom: route header + stats →
-           next stop (alternatives + route-from-here inside) → UNIFIED
-           location box (green current + blue selected + browse controls +
-           I'm here) → (near you) → previous stops → drop suggestion →
-           skipped. -->
+      <!-- Always-visible boxes, top to bottom: route header + stats (+ stale
+           hint + crawl settings) → next stop (Arrived / Skip / Remove,
+           alternatives + route-from-here inside) → LOCATION BOX — one state
+           at a time: green Current Location (Check-in/Check-out + dwell
+           timer) XOR blue Selected Location (browse ‹ › + Move position
+           here) → (near you) → previous stops (durations + un-visit) →
+           drop suggestion → skipped. -->
       <div id="oncrawl-view" hidden>
         <div class="card">
           <div class="row spread">
@@ -183,7 +185,20 @@
           </div>
           <div id="crawl-stats" class="route-summary"></div>
           <div id="crawl-attr" class="attr" hidden>Road times &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &mdash; routing by <a href="https://wiki.openstreetmap.org/wiki/OSRM">OSRM</a>, <a href="https://www.openstreetmap.org/fixthe-map">fix the map</a></div>
+          <div id="crawl-stale-hint" class="hint warn" hidden></div>
           <div id="dinner-status" hidden></div>
+          <details id="crawl-settings">
+            <summary>Crawl settings ▾</summary>
+            <label class="switch-row"><input type="checkbox" id="set-autocheckin"> GPS auto check-in (within ~40&nbsp;m of the next stop)</label>
+            <label class="slider-row">Stay alarm
+              <input type="number" id="set-stayalarm" class="dwell-num" min="1" max="60" step="1" value="5" aria-label="Minutes before the end of the dwell at which the alarm fires">
+              <span class="hint dwell-unit">min left</span>
+            </label>
+            <label class="slider-row">Planned dwell
+              <input type="number" id="set-dwell" class="dwell-num" min="5" max="600" step="5" value="45" aria-label="Default planned dwell per stop in minutes">
+              <span class="hint dwell-unit">min</span>
+            </label>
+          </details>
         </div>
 
         <div class="card next-card" id="next-hop-card">
@@ -199,11 +214,7 @@
           </details>
         </div>
 
-        <div class="card loc-box" id="loc-box">
-          <div id="current-loc-card" class="loc-sect"></div>
-          <div id="selected-loc-card" class="loc-sect"></div>
-          <div id="loc-controls" class="loc-controls"></div>
-        </div>
+        <div class="card loc-box" id="loc-box"></div>
 
         <div class="card" id="nearby-card" hidden>
           <h2>Near you</h2>

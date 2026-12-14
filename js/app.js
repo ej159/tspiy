@@ -20,7 +20,10 @@ import {
   wrapPastMidnight, circleToPolygon, watchPosition, stopPosition, pointInPolygon,
   geoHref,
 } from './geo.js';
-import { computeOncrawl, routeOrderFrom, skipPub, unskipPub, markVisited, dinnerSlack } from './oncrawl.js';
+import {
+  computeOncrawl, routeOrderFrom, skipPub, unskipPub, dinnerSlack,
+  checkInStop, checkOutStop, unvisit, shouldAutoCheckin, travelAlarm,
+} from './oncrawl.js';
 import {
   initMap, setDraft, clearDraft, showArea, renderPois, renderRoute, renderSpecial,
   renderPosition, renderSelection, addLocateControl, removeLocateControl,
@@ -43,7 +46,7 @@ let pubFilter = '';         // search-bar filter for the pub dropdown (transient
 let clearArmed = false;     // "clear all": first click arms, second click confirms
 let clearArmTimer = null;
 let flashTimer = null;
-let placeMode = false;      // on-crawl: next map tap sets "my position" manually
+let unvisitGuard = null;    // v0.4.8: a just-unvisited stop isn't auto re-checked-in while you stand at it
 let pickStart = false;      // planner: next map tap sets the start point
 let pickDinner = false;     // planner: next map tap sets a hand-picked dinner point
 let dinnerFormOpen = false; // planner: dinner card shows the picker even with no reservation yet
@@ -83,8 +86,6 @@ initMap($('#map'), {
       setDinner(null, { lat: latlng.lat, lng: latlng.lng });
       save();
       render();
-    } else if (placeMode) {
-      setPositionManual(latlng.lat, latlng.lng); // free point, not snapped
     } else if (drawMode === 'polygon') {
       draftPoints.push({ lat: latlng.lat, lng: latlng.lng });
       setDraft({ mode: 'polygon', points: draftPoints });
@@ -257,6 +258,26 @@ $('#dwell-dinner-num').addEventListener('change', (e) => {
   render();
 });
 
+// v0.4.8: crawl settings — the minimal surface (GPS auto check-in, stay
+// alarm threshold, default planned dwell). No framework: three controls,
+// clamped inline, persisted with the rest of the state.
+$('#set-autocheckin').addEventListener('change', (e) => {
+  state.crawlSettings.autoCheckin = e.target.checked;
+  save();
+});
+$('#set-stayalarm').addEventListener('change', (e) => {
+  const n = Number(e.target.value);
+  state.crawlSettings.stayAlarmMin = Number.isFinite(n) ? Math.min(60, Math.max(1, Math.round(n))) : 5;
+  save();
+  render();
+});
+$('#set-dwell').addEventListener('change', (e) => {
+  const n = Number(e.target.value);
+  state.crawlSettings.dwellMin = Number.isFinite(n) ? Math.min(600, Math.max(5, Math.round(n))) : 45;
+  save();
+  render();
+});
+
 // The GPS watch runs in BOTH modes: the default start point follows the
 // current location (an explicitly-set start point never moves with the user).
 if (state.manualPos) {
@@ -273,12 +294,33 @@ if ('serviceWorker' in navigator) {
   });
 }
 
+// v0.4.8: the dwell timer ticks live while a stay is open (countdown +
+// elapsed; the "drink up" alarm class flips when the threshold is crossed).
+// The LATE alarm is time-triggered too: with a manual (frozen) position
+// nothing else re-renders, so the tick fires ONE render when the travel
+// deadline crosses unmet (the flag stops per-second re-renders; any user
+// action re-renders anyway).
+let alarmFiredFor = 0;
+setInterval(() => {
+  const el = document.querySelector('#checkin-timer');
+  if (el && state.checkIn) {
+    const t = checkinTimerText(Date.now());
+    el.textContent = (t.alarm ? '🍻 ' : '') + t.txt;
+    el.classList.toggle('warn', t.alarm);
+  }
+  const td = state.travelDue;
+  const met = td && state.checkIn && state.checkIn.id === td.toId;
+  if (td && !met && Date.now() > td.at && alarmFiredFor !== td.at) {
+    alarmFiredFor = td.at;
+    render();
+  }
+}, 1000);
+
 // ---- mode switching ------------------------------------------------------
 
 function setMode(mode) {
   if (mode === state.mode) return;
   disarmClear();
-  placeMode = false;
   pickStart = false;
   pickDinner = false;
   if (mode === 'oncrawl' && state.routeIds.length === 0) {
@@ -330,13 +372,14 @@ function ensureLocate() {
   }
 }
 
-// Patch the position by hand (testing/simulation): stops GPS, persists the
-// spot so a reload mid-crawl keeps it. snapId records a "snapped to pub" fix.
+// Patch the position by hand (snap): stops GPS, persists the spot so a reload
+// mid-crawl keeps it. snapId records a "snapped to pub" fix. This is what
+// "Move position here" and "Arrived" use (v0.4.8: the only manual position
+// path left — "Set on map" is gone, the position comes from GPS or a snap).
 function setPositionManual(lat, lng, snapId = null) {
   state.position = { lat, lng, accuracy: 0, manual: true };
   state.manualPos = { lat, lng, snapId };
   state.positionError = null;
-  placeMode = false;
   stopWatch();
   ensureLocate();
   save();
@@ -613,10 +656,18 @@ function legStats(from, to, fromPub = null) {
 // v0.4.2: dropped pubs are also EXCLUDED from candidacy, so the next Plan
 // tour doesn't re-insert them (starred pubs stay mandatory — the star wins).
 function pruneRouteToArea() {
-  if (!state.area || state.routeIds.length === 0) return 0;
+  if (!state.area) return 0;
   const ring = state.area.type === 'polygon'
     ? state.area.points
     : circleToPolygon(state.area.center, state.area.radius);
+  // v0.4.8 item 1: the start ROLE must not dangle — a start pub outside the
+  // new area loses the role (the point is independent of routeIds, so this
+  // check runs even when the route is empty).
+  if (state.startPoint && state.startPoint.poiId) {
+    const sp = pubById(state.startPoint.poiId);
+    if (sp && !pointInPolygon(sp.lat, sp.lng, ring)) state.startPoint = null;
+  }
+  if (state.routeIds.length === 0) return 0;
   const outside = state.routeIds.filter((id) => {
     if (id === DINNER_ID) return false;
     const p = pubById(id);
@@ -698,9 +749,17 @@ function onPanelClick(e) {
       save();
       render();
       break;
-    case 'place-position': placeMode = !placeMode; render(); break;
+    case 'snap': {
+      const pub = pubById(id);
+      if (pub) setPositionManual(pub.lat, pub.lng, pub.id);
+      break;
+    }
+    // v0.4.8: "Use GPS" is gone from the box as a standing control — but a
+    // snap STOPS the GPS watch, so this recovery (shown only while the
+    // position is manual) is the only way back to GPS. Without it, one snap
+    // would freeze the position forever and break auto check-in at every
+    // later stop.
     case 'use-gps':
-      placeMode = false;
       state.manualPos = null;
       state.position = null;
       state.positionError = null;
@@ -708,11 +767,24 @@ function onPanelClick(e) {
       save();
       render();
       break;
-    case 'snap': {
+    // v0.4.8 item 6: "Arrived" on the next-stop box makes that stop the
+    // current location — the same snap "Move position here" does (the pane
+    // then shows the green Current Location box for it).
+    case 'arrived': {
       const pub = pubById(id);
-      if (pub) setPositionManual(pub.lat, pub.lng, pub.id);
+      if (pub) { unvisitGuard = null; setPositionManual(pub.lat, pub.lng, pub.id); }
       break;
     }
+    // v0.4.8 item 5: Check-in / Check-out. Check-in targets the stop the
+    // current location IS at (snapped pub, else the next stop within ~40 m);
+    // it starts the dwell timer. Check-out ends it and logs the stay.
+    case 'check-in': {
+      unvisitGuard = null; // explicit check-in overrides the un-visit guard
+      const targetId = checkinTargetId();
+      if (targetId) { checkInStop(state, targetId, Date.now()); save(); render(); }
+      break;
+    }
+    case 'check-out': doCheckOut(); break;
     case 'select-pub':
       selectedPoiId = id; // "Route from here" dropdown: make it the selected point
       render();
@@ -731,12 +803,18 @@ function onPanelClick(e) {
       break;
     case 'plan': doPlanTour(); break;
     case 'start-crawl': setMode('oncrawl'); break;
-    case 'visited': markVisited(state, id); afterCrawlAction(); break;
     case 'browse-prev': browseStops(-1); break;
     case 'browse-next': browseStops(1); break;
     case 'skip': skipPub(state, id); afterCrawlAction(); break;
     case 'force-next': moveToFront(id); save(); render(); break; // progression, not an edit
     case 'unskip': unskipPub(state, id); afterCrawlAction(); break;
+    // v0.4.8 item 7: un-visit a previous stop (mistake correction) — it
+    // leaves the log and returns to the route as not visited.
+    // v0.4.8 item 7: un-visit a previous stop (mistake correction) — it
+    // leaves the log and returns to the route as not visited. The guard
+    // stops the auto check-in from instantly re-visiting the stop you are
+    // still standing at (which would make the ✕ look broken).
+    case 'unvisit': unvisitGuard = id; unvisit(state, id); save(); render(); break;
     case 'end-crawl': endCrawl(); break;
     case 'clear-all':
       if (!clearArmed) {
@@ -753,6 +831,38 @@ function onPanelClick(e) {
 }
 
 function afterCrawlAction() {
+  save();
+  render();
+}
+
+// v0.4.8: the stop the current location IS at — the snapped pub if the
+// position was snapped ("Move position here" / "Arrived"), else the next
+// stop when the GPS fix is within its ~40 m auto check-in radius. Null when
+// neither applies (Check-in disabled — you are not at a stop).
+function checkinTargetId() {
+  if (state.manualPos && state.manualPos.snapId) return state.manualPos.snapId;
+  const vm = computeOncrawl(state);
+  if (shouldAutoCheckin(state, vm)) return vm.nextHop.id;
+  return null;
+}
+
+// v0.4.8: check out — end the open stay (its duration goes to the log) and
+// start the LATE clock for the next leg: when the planned travel time from
+// the checked-out stop to the next stop has passed unmet, the next-stop box
+// alarms (only when the leg time is known — crow or cached road times).
+function doCheckOut() {
+  const closed = checkOutStop(state, Date.now());
+  if (!closed) return;
+  const from = pubById(closed.id);
+  const vm = computeOncrawl(state);
+  const hop = vm.nextHop;
+  state.travelDue = null;
+  if (from && hop) {
+    const leg = legStats(from, hop, from);
+    if (leg && Number.isFinite(leg.min) && leg.min > 0) {
+      state.travelDue = { toId: hop.id, at: Date.now() + leg.min * 60000 };
+    }
+  }
   save();
   render();
 }
@@ -950,6 +1060,13 @@ async function doFindPubs() {
     // dinner point is independent of the pub set and joins as an extra node.
     if (state.dinner && state.dinner.poiId && !pois.some((p) => p.id === state.dinner.poiId)) {
       state.dinner = null;
+    }
+    // v0.4.8 item 1: a start that WAS a found pub leaves with its pub (a role
+    // must not dangle at a removed pub). A hand-picked map-point start is
+    // independent of the pub set — like a hand-picked dinner point, it stays.
+    if (state.startPoint && state.startPoint.poiId
+        && !pois.some((p) => p.id === state.startPoint.poiId)) {
+      state.startPoint = null;
     }
     const set = planningSet();
     const hasStart = !!startNode();
@@ -1214,6 +1331,12 @@ function renderPlanControls() {
   const hint = $('#plan-hint');
   if (matrixHint) {
     hint.textContent = matrixHint;
+    hint.hidden = false;
+  } else if (stale && state.routeIds.length > 0) {
+    // v0.4.8 item 2: a planning edit (star, exclude, …) since the last Plan
+    // tour — the old tour stays on screen; say so plainly. No auto-replan:
+    // the route stays gated on "Plan tour".
+    hint.textContent = 'Plan changed — press Plan tour to re-apply.';
     hint.hidden = false;
   } else {
     hint.hidden = true;
@@ -1563,14 +1686,23 @@ function renderDinnerStatus(vm) {
 function renderOncrawl() {
   const vm = computeOncrawl(state);
 
-  // Auto-visit: within ~40 m of the next stop counts as "I'm here".
-  if (vm.nextHop && state.position) {
-    const dKm = haversine(state.position, vm.nextHop);
-    if (dKm < 0.04) {
-      markVisited(state, vm.nextHop.id);
-      save();
-      return render(); // recompute with it marked visited
+  // v0.4.8 item 5: GPS auto check-in (setting, default ON) — within ~40 m of
+  // the next stop checks you in (the dwell timer starts). Setting OFF → the
+  // manual Check-in button only. checkInStop marks the stop visited, so the
+  // v0.4.6 numbering/progression is unchanged.
+  // unvisitGuard: a just-unvisited stop is NOT auto re-checked-in while you
+  // still stand at it (the ✕ would look broken); the guard lifts once the
+  // position moves away, and explicit Check-in / Arrived clear it outright.
+  if (unvisitGuard) {
+    const gPub = pubById(unvisitGuard);
+    if (!gPub || !state.position || haversine(state.position, gPub) >= 0.04) {
+      unvisitGuard = null;
     }
+  }
+  if (shouldAutoCheckin(state, vm) && vm.nextHop.id !== unvisitGuard) {
+    checkInStop(state, vm.nextHop.id, Date.now());
+    save();
+    return render(); // recompute with the open stay
   }
 
   // Display numbering re-roots at the selected pub (bug A): the selected pub
@@ -1606,25 +1738,55 @@ function renderOncrawl() {
   }
   $('#crawl-attr').hidden = !roadUsed;
 
-  // v0.4.7: previous stops = the stops the crawl has ACTUALLY visited (the
-  // vm.stops done flag), in crawl order — not the planned route. Skipped
-  // stops are not "previous" (they live in the skipped card). The numbers are
-  // the same vm.stops numbering the header and the next-stop box quote.
+  // v0.4.8: previous stops = the stops the crawl has ACTUALLY visited (the
+  // vm.stops done flag), in crawl order — not the planned route. Each row
+  // carries its logged stay duration (check-out − check-in; entries without
+  // timestamps show no time) and a ✕ that UN-VISITS it (mistake correction:
+  // back in the route as not visited, log entry dropped). Skipped stops are
+  // not "previous" (they live in the skipped card).
+  const stayOf = (id) => {
+    for (let i = state.visitLog.length - 1; i >= 0; i--) {
+      if (state.visitLog[i].id === id) return state.visitLog[i];
+    }
+    return null;
+  };
   const prev = vm.stops.filter((s) => s.done);
   $('#prev-list').innerHTML = prev.length
-    ? prev.map((s) => `
+    ? prev.map((s) => {
+        const stay = stayOf(s.pub.id);
+        const dur = stay
+          ? `<span class="stop-dur" title="Time at this stop">${formatTime((stay.out - stay.in) / 60000)}</span>`
+          : '';
+        return `
     <div class="route-row crawl-stop done">
       <span class="route-num muted">${s.num}</span>
       ${s.dinner ? '<span class="d-badge" title="Dinner reservation">D</span>' : ''}
       <span class="route-name">${esc(s.pub.name || 'unnamed')}</span>
+      ${dur}
       <span class="stop-tag">✓</span>
-    </div>`).join('')
-    : '<div class="hint">No stops visited yet — mark one with “I’m here ✓” in the location box.</div>';
+      <button class="btn tiny ghost" type="button" data-action="unvisit" data-id="${esc(s.pub.id)}" title="Undo this visit — back to the route as not visited">✕</button>
+    </div>`;
+      }).join('')
+    : '<div class="hint">No stops visited yet — check in at one from the location box.</div>';
+
+  // v0.4.8 item 2: a planning edit since the last Plan tour (star, exclude,
+  // …) leaves the old tour on screen — say so; the route stays gated on
+  // "Plan tour" (no auto-replan).
+  const staleHint = $('#crawl-stale-hint');
+  const crawlStale = !state.routeSolved && state.routeIds.length > 0;
+  staleHint.hidden = !crawlStale;
+  if (crawlStale) staleHint.textContent = 'Plan changed — press Plan tour (Plan mode) to re-apply.';
+
+  // v0.4.8: keep the crawl-settings controls in sync (never mid-typing).
+  const acBox = $('#set-autocheckin');
+  if (document.activeElement !== acBox) acBox.checked = state.crawlSettings.autoCheckin;
+  setInput($('#set-stayalarm'), String(state.crawlSettings.stayAlarmMin));
+  setInput($('#set-dwell'), String(state.crawlSettings.dwellMin));
 
   // v0.4.2: live dinner status — late / too early / on track, with the slack.
   renderDinnerStatus(vm);
 
-  renderLocationCards(vm);
+  renderLocationBox(vm);
   renderNearby();
 
   // Next stop box (orange): the next hop on top; alternatives and the
@@ -1653,12 +1815,18 @@ function renderOncrawl() {
     // v0.4.7: the stop's number from vm.stops, so the header, the next box
     // and the previous-stops list all quote ONE numbering.
     const nextNum = vm.stops.find((s) => s.next)?.num;
+    // v0.4.8: the LATE alarm — the planned travel time to this stop has
+    // passed and the user hasn't checked in (only when the plan knows the
+    // leg time; travelDue is set on check-out).
+    const late = travelAlarm(state, vm, Date.now());
     body.innerHTML = `
       <div class="hint">Next stop</div>
       <div class="next-name">${nextNum ? `<span class="route-num">${nextNum}</span>` : ''}${starBtn(pub)} ${isDinnerStopId(pub.id) ? '<span class="d-badge" title="Dinner reservation">D</span> ' : ''}${esc(stopName)}</div>
       <div class="next-meta">${formatDistance(leg.km, state.units)} · ${formatTime(leg.min)} ${leg.mode} <span class="hint">(${leg.label})</span></div>
       ${navHref ? `<div class="next-nav"><a class="btn small ghost" href="${navHref}" rel="noopener">📍 Navigate to ${esc(stopName)}</a></div>` : ''}
+      ${late ? `<div class="loc-note warn">⏰ Travel time to ${esc(stopName)} has passed — check in when you arrive.</div>` : ''}
       <div class="row">
+        <button class="btn primary" type="button" data-action="arrived" data-id="${esc(pub.id)}" title="Make this stop the current location">Arrived</button>
         <button class="btn" type="button" data-action="skip" data-id="${esc(pub.id)}">Skip for now</button>
         <button class="btn danger" type="button" data-action="remove-pub" data-id="${esc(pub.id)}" ${isStarred(pub.id) ? 'disabled title="Un-star to remove"' : ''}>Remove</button>
       </div>`;
@@ -1746,12 +1914,8 @@ function renderOncrawl() {
       startId,
       onRoleAction: popupRoleAction,
       onClick: (pub) => {
-        if (placeMode) {
-          setPositionManual(pub.lat, pub.lng, pub.id); // snap position to the pub
-        } else {
-          selectedPoiId = pub.id; // show it in the Location card
-          render();
-        }
+        selectedPoiId = pub.id; // show it in the (blue) Selected Location box
+        render();
       },
     });
     markerKey = key;
@@ -1786,26 +1950,54 @@ function renderOncrawl() {
   renderPosition(state.position);
 }
 
-// The unified location box (v0.4.7): green "Current location" (source: GPS
-// ±m / manual / snapped to ⟨pub⟩ + the position controls) over blue
-// "Selected location" (the tapped or browsed pub, or a slim hint), over ONE
-// control row: ‹ › browse the numbered route, "I’m here ✓" marks the stop
-// you're at, "Move position here" snaps the position onto the selection,
-// Exclude, and "Return to current location" (clears the selection). A
-// selection inside the ~40 m auto-visit radius IS the current location, so
-// it gets cleared.
-function renderLocationCards(vm) {
-  const cur = $('#current-loc-card');
-  const selCard = $('#selected-loc-card');
+// v0.4.8 item 3: ONE location box, ONE state at a time — green "Current
+// Location" XOR blue "Selected Location". Selecting a pub (map tap, ‹ ›
+// browse, the Route-from-here dropdown) → blue; "Return to current location"
+// / clearing the selection → green; "Move position here" (snap) → green. A
+// selection inside the ~40 m auto check-in radius IS the current location, so
+// it gets cleared (the box stays green). Item 4: the "I'm here ✓" button is
+// gone — "Move position here" is the only move verb; Check-in/Check-out
+// (item 5) live in the green box.
+function renderLocationBox(vm) {
+  const box = $('#loc-box');
   const pos = state.position;
 
   let sel = selectedPoiId ? pubById(selectedPoiId) : null;
   if (sel && pos && haversine(pos, sel) < 0.04) {
-    selectedPoiId = null; // inside the auto-visit radius: it's "here" already
+    selectedPoiId = null; // inside the auto check-in radius: it's "here"
     sel = null;
   }
 
-  // -- current location (green) --
+  // -- blue: speculating about a selected pub --
+  if (sel) {
+    const snapPub = pos && pos.manual && state.manualPos && state.manualPos.snapId
+      ? pubById(state.manualPos.snapId)
+      : null;
+    const leg = pos ? legStats(pos, sel, snapPub) : null;
+    const meta = leg
+      ? `${formatDistance(leg.km, state.units)} · ${formatTime(leg.min)} ${leg.mode} from you <span class="hint">(${leg.label})</span>`
+      : 'Set your location first, then this shows the distance from you.';
+    const idx = vm.stops.findIndex((s) => s.pub.id === sel.id);
+    const stopNum = idx >= 0 ? vm.stops[idx].num : null;
+    box.innerHTML = `
+      <div class="loc-sect selected">
+        <div class="loc-title blue">Selected location${stopNum ? ` · stop ${stopNum}` : ''}</div>
+        <div class="next-name">${starBtn(sel)} ${esc(sel.name || 'Unnamed ' + (sel.amenity || 'pub'))}</div>
+        <div class="next-meta">${meta}</div>
+        <div class="loc-controls">
+          <button class="btn small" type="button" data-action="browse-prev" ${idx > 0 ? '' : 'disabled'} aria-label="Previous stop">‹</button>
+          <button class="btn small" type="button" data-action="browse-next" ${vm.stops.length && idx < vm.stops.length - 1 ? '' : 'disabled'} aria-label="Next stop">›</button>
+          <button class="btn small" type="button" data-action="snap" data-id="${esc(sel.id)}" title="Move my current location to this pub">Move position here</button>
+          ${state.routeIds.includes(sel.id)
+            ? `<button class="btn small danger" type="button" data-action="remove-pub" data-id="${esc(sel.id)}" ${isStarred(sel.id) ? 'disabled title="Un-star to remove"' : 'title="Exclude from candidacy and the tour"'}>Exclude</button>`
+            : ''}
+          <button class="btn small ghost" type="button" data-action="clear-selection">Return to current location</button>
+        </div>
+      </div>`;
+    return;
+  }
+
+  // -- green: the current location (GPS, or snapped to a pub) --
   let source;
   if (!pos) {
     source = state.positionError
@@ -1817,62 +2009,73 @@ function renderLocationCards(vm) {
   } else {
     source = pos.accuracy != null ? `GPS · ±${Math.round(pos.accuracy)} m` : 'GPS';
   }
-  const posStatus = placeMode
-    ? 'Tap the map to drop your position here — or tap a pub to snap to it.'
-    : pos && pos.manual
-      ? 'Position set manually — GPS is off.'
-      : watchId != null
-        ? (state.positionError ? 'GPS not available.' : 'Using GPS.')
-        : pos
-          ? 'No GPS watch running.'
-          : 'Waiting for your location…';
-  cur.className = `loc-sect${pos ? ' current' : ''}`;
-  cur.innerHTML = `
-    <div class="loc-title">Current location</div>
-    <div class="hint">${source}</div>
-    <div class="row">
-      <button class="btn small${placeMode ? ' primary' : ''}" type="button" data-action="place-position">${placeMode ? 'Cancel' : 'Set on map'}</button>
-      <button class="btn small" type="button" data-action="use-gps">Use GPS</button>
-    </div>
-    <div class="hint">${posStatus}</div>`;
+  const posStatus = pos && pos.manual
+    ? 'GPS is off'
+    : watchId != null
+      ? (state.positionError ? 'GPS not available' : 'Using GPS')
+      : pos
+        ? 'No GPS watch running'
+        : 'Waiting for your location…';
+  // The recovery button: only while the position is a snap (a snap stops the
+  // GPS watch; this is the only way back — see the use-gps dispatch case).
+  const gpsBack = pos && pos.manual
+    ? `<button class="btn tiny ghost" type="button" data-action="use-gps">Use GPS</button>`
+    : '';
 
-  // -- selected location (blue) --
-  selCard.className = 'loc-sect selected';
-  if (sel) {
-    const snapPub = pos && pos.manual && state.manualPos && state.manualPos.snapId
-      ? pubById(state.manualPos.snapId)
-      : null;
-    const leg = pos ? legStats(pos, sel, snapPub) : null;
-    const meta = leg
-      ? `${formatDistance(leg.km, state.units)} · ${formatTime(leg.min)} ${leg.mode} from you <span class="hint">(${leg.label})</span>`
-      : 'Set your location first, then this shows the distance from you.';
-    selCard.innerHTML = `
-      <div class="loc-title blue">Selected location</div>
-      <div class="next-name">${starBtn(sel)} ${esc(sel.name || 'Unnamed ' + (sel.amenity || 'pub'))}</div>
-      <div class="next-meta">${meta}</div>`;
+  const c = state.checkIn;
+  const cPub = c ? pubById(c.id) : null;
+  const targetId = checkinTargetId();
+  const target = targetId ? pubById(targetId) : null;
+  let timerHtml = '';
+  if (c) {
+    const since = formatClock((((c.at / 60000) % 1440) + 1440) % 1440);
+    const t = checkinTimerText(Date.now());
+    timerHtml = `
+      <div class="checkin-now">
+        <div class="checkin-at">At ${esc(cPub ? (cPub.name || 'unnamed pub') : 'a stop')} since ${since}</div>
+        <div id="checkin-timer" class="checkin-timer${t.alarm ? ' warn' : ''}">${t.alarm ? '🍻 ' : ''}${t.txt}</div>
+        <button class="btn small danger" type="button" data-action="check-out">Check-out</button>
+      </div>`;
   } else {
-    selCard.innerHTML = `
-      <div class="loc-title blue">Selected location</div>
-      <div class="loc-hint">Tap a pub on the map, or browse the route with ‹ ›</div>`;
+    timerHtml = `
+      <div class="row">
+        <button class="btn small primary" type="button" data-action="check-in" ${target ? `title="${esc('Check in at ' + (target.name || 'this stop'))}"` : 'disabled title="Move to a stop to check in"'}>Check-in</button>
+        <button class="btn small" type="button" data-action="check-out" disabled>Check-out</button>
+      </div>`;
   }
+  box.innerHTML = `
+    <div class="loc-sect current">
+      <div class="loc-title">Current location</div>
+      <div class="hint">${source} · ${posStatus} ${gpsBack}</div>
+      ${timerHtml}
+    </div>`;
+}
 
-  // -- the one control row --
-  // "I’m here ✓" marks the SELECTED stop, or the next hop when nothing is
-  // selected — the old one-tap path. The fallback matters: a selection inside
-  // the auto-visit radius is cleared above, which would otherwise disable the
-  // button exactly when the user is standing at the pub.
-  const hereId = sel ? sel.id : (vm.nextHop ? vm.nextHop.id : null);
-  const idx = sel ? vm.stops.findIndex((s) => s.pub.id === sel.id) : -1;
-  const hereName = hereId ? (pubById(hereId)?.name || 'this stop') : 'no stops left';
-  $('#loc-controls').innerHTML = `
-    <button class="btn small" type="button" data-action="browse-prev" ${idx > 0 ? '' : 'disabled'} aria-label="Previous stop">‹</button>
-    <button class="btn small" type="button" data-action="browse-next" ${vm.stops.length && (idx < 0 || idx < vm.stops.length - 1) ? '' : 'disabled'} aria-label="Next stop">›</button>
-    <button class="btn small primary" type="button" data-action="visited" ${hereId ? `data-id="${esc(hereId)}"` : 'disabled'} title="${esc('Mark ' + hereName + ' as visited')}">I’m here ✓</button>
-    <button class="btn small" type="button" data-action="snap" ${sel ? `data-id="${esc(sel.id)}"` : 'disabled'} title="Move my position to this pub">Move position here</button>
-    ${sel && state.routeIds.includes(sel.id)
-      ? `<button class="btn small danger" type="button" data-action="remove-pub" data-id="${esc(sel.id)}" ${isStarred(sel.id) ? 'disabled title="Un-star to remove"' : 'title="Exclude from candidacy and the tour"'}>Exclude</button>`
-      : ''}
-    <button class="btn small ghost" type="button" data-action="clear-selection" ${sel ? '' : 'disabled'}>Return to current location</button>`;
+// v0.4.8: the live dwell text — elapsed since check-in plus a countdown of
+// the planned dwell, with the "drink up" alarm once the countdown has
+// stayAlarmMin minutes left (or is over). Pure-ish (reads state.crawlSettings)
+// so render and the 1 s tick share one source of truth.
+function checkinTimerText(now) {
+  const c = state.checkIn;
+  if (!c) return { txt: '', alarm: false };
+  const cs = state.crawlSettings;
+  const elapsedMs = Math.max(0, now - c.at);
+  const leftMs = cs.dwellMin * 60000 - elapsedMs;
+  const over = leftMs < 0;
+  const txt = `In ${fmtDur(elapsedMs)} · ${over
+    ? `${fmtDur(-leftMs)} over — time to leave`
+    : `${fmtDur(leftMs)} left of ${cs.dwellMin} min`}`;
+  return { txt, alarm: over || leftMs <= cs.stayAlarmMin * 60000 };
+}
+
+function fmtDur(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  return h
+    ? `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`
+    : `${m}:${String(sec).padStart(2, '0')}`;
 }
 
 // GPS-drift fix: with GPS active, offer nearby pubs (within ~1 km) to snap
@@ -1881,7 +2084,7 @@ function renderNearby() {
   const card = $('#nearby-card');
   const list = $('#nearby-list');
   let near = [];
-  if (watchId != null && state.position && !state.position.manual && !placeMode) {
+  if (watchId != null && state.position && !state.position.manual) {
     near = state.pois
       .map((p) => ({ pub: p, km: haversine(state.position, p) }))
       .filter((x) => x.km < 1)

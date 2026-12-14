@@ -20,6 +20,70 @@ export function skipPub(state, id) { placeIn(state, id, 'skippedIds'); }
 export function unskipPub(state, id) { placeIn(state, id, null); }
 export function markVisited(state, id) { placeIn(state, id, 'visitedIds'); }
 
+// v0.4.8: check-in/check-out stays (pure state mutations — app.js wires the
+// rendering and the travel-deadline clock). One open stay at a time:
+//  - checkInStop(state, id, now): checking in at a DIFFERENT stop closes the
+//    open stay first (you left it when you arrived here — its `out` is this
+//    arrival), marks the stop visited (route progression, v0.4.6 numbering)
+//    and opens the new stay. Checking in at the already-open stop: no-op.
+//  - checkOutStop(state, now): closes the open stay into visitLog
+//    ({id, in, out} — out−in is the logged duration) and clears it.
+//    Returns the closed entry, or null when there was no open stay.
+export function checkInStop(state, id, now) {
+  if (state.checkIn && state.checkIn.id === id) return null;
+  let closed = null;
+  if (state.checkIn) {
+    closed = { id: state.checkIn.id, in: state.checkIn.at, out: now };
+    state.visitLog.push(closed);
+  }
+  markVisited(state, id);
+  state.checkIn = { id, at: now };
+  // Arriving clears the deadline for THIS stop (it is met).
+  if (state.travelDue && state.travelDue.toId === id) state.travelDue = null;
+  return closed;
+}
+
+export function checkOutStop(state, now) {
+  if (!state.checkIn) return null;
+  const entry = { id: state.checkIn.id, in: state.checkIn.at, out: now };
+  state.visitLog.push(entry);
+  state.checkIn = null;
+  return entry;
+}
+
+// v0.4.8 item 7: un-visit — mistake correction. The stop leaves visitedIds
+// (back in the route as not visited), its stay-log entries go with it, and an
+// open stay there is discarded (it was never finished).
+export function unvisit(state, id) {
+  state.visitedIds = state.visitedIds.filter((x) => x !== id);
+  state.visitLog = state.visitLog.filter((e) => e.id !== id);
+  if (state.checkIn && state.checkIn.id === id) state.checkIn = null;
+}
+
+// GPS auto check-in (v0.4.8, setting default ON): within ~40 m of the NEXT
+// stop checks you in (the timer starts). Off → manual Check-in only. False
+// when already checked in at that stop. Pure — testable without a DOM.
+export function shouldAutoCheckin(state, vm) {
+  if (!state.crawlSettings.autoCheckin) return false;
+  const hop = vm && vm.nextHop;
+  const pos = state.position;
+  if (!hop || !pos) return false;
+  if (state.checkIn && state.checkIn.id === hop.id) return false;
+  return haversine(pos, hop) < 0.04;
+}
+
+// Late alarm (v0.4.8): the planned travel time to the next stop has passed
+// and you haven't checked in there. Only fires when a plan with travel times
+// exists (travelDue is set on check-out from the leg time) and the deadline
+// still names the CURRENT next stop. Pure — testable.
+export function travelAlarm(state, vm, now) {
+  const due = state.travelDue;
+  const hop = vm && vm.nextHop;
+  if (!due || !hop || due.toId !== hop.id) return false;
+  if (state.checkIn && state.checkIn.id === hop.id) return false;
+  return now > due.at;
+}
+
 // v0.4.2: classify an estimated dinner arrival against the reservation
 // window. late = past the latest bound; early = before the earliest bound;
 // on = inside, with `minutes` of slack until the latest bound. The bounds are

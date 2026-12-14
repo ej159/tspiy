@@ -16,7 +16,10 @@ import {
   setDinner, removeDinner, isDinnerStopId, setEndTime,
   setStartPoint, clearStartPoint, setStartPlan, startPoiId, isRoleLocked,
 } from '../js/store.js';
-import { computeOncrawl, routeOrderFrom, dinnerSlack } from '../js/oncrawl.js';
+import {
+  computeOncrawl, routeOrderFrom, dinnerSlack,
+  checkInStop, checkOutStop, unvisit, shouldAutoCheckin, travelAlarm,
+} from '../js/oncrawl.js';
 import { pubPopupHtml } from '../js/map.js'; // pure popup builder — node-safe (no top-level Leaflet use)
 
 let passed = 0;
@@ -517,6 +520,194 @@ ok('previous stops = actually visited stops, in crawl order (v0.4.7)', () => {
   assert.strictEqual(vm.nextHop.id, 'd', 'a/c visited, b skipped → d is next');
   const next = vm.stops.find((s) => s.next);
   assert.strictEqual(next.num, 4, 'the header quotes this number');
+});
+
+console.log('oncrawl.js + store.js: v0.4.8 check-in/check-out stays, un-visit, auto check-in, late alarm');
+
+// A bare crawl state for the stay-machine tests (the pure functions take it).
+function crawlState() {
+  return {
+    pois: [
+      { id: 'a', lat: 51.5, lng: -0.1 },
+      { id: 'b', lat: 51.51, lng: -0.1 },
+      { id: 'c', lat: 51.52, lng: -0.1 },
+    ],
+    routeIds: ['a', 'b', 'c'],
+    visitedIds: [], skippedIds: [],
+    checkIn: null, visitLog: [], travelDue: null,
+    crawlSettings: { autoCheckin: true, stayAlarmMin: 5, dwellMin: 45 },
+    position: null,
+  };
+}
+
+ok('check-in/check-out: one open stay, durations logged on check-out (v0.4.8)', () => {
+  const st = crawlState();
+  const t0 = 1_000_000;
+  const MIN = 60000;
+  // Check in at a: the stay opens, the stop is visited (route progression,
+  // v0.4.6 numbering), nothing is logged yet.
+  checkInStop(st, 'a', t0);
+  assert.deepStrictEqual(st.checkIn, { id: 'a', at: t0 });
+  assert.deepStrictEqual(st.visitedIds, ['a'], 'check-in marks the stop visited');
+  assert.deepStrictEqual(st.visitLog, [], 'an open stay is not in the log');
+  // Check out 30 min later: the stay lands in the log with its duration.
+  const closed = checkOutStop(st, t0 + 30 * MIN);
+  assert.deepStrictEqual(closed, { id: 'a', in: t0, out: t0 + 30 * MIN });
+  assert.deepStrictEqual(st.visitLog, [closed]);
+  assert.strictEqual(st.checkIn, null);
+  // Check out with no open stay: null, nothing logged.
+  assert.strictEqual(checkOutStop(st, t0 + 31 * MIN), null);
+  assert.strictEqual(st.visitLog.length, 1);
+  // Check in at b, then at b again: no-op (the stay is already open).
+  checkInStop(st, 'b', t0 + 40 * MIN);
+  const openB = st.checkIn;
+  assert.strictEqual(checkInStop(st, 'b', t0 + 41 * MIN), null);
+  assert.deepStrictEqual(st.checkIn, openB, 're-checking-in the open stop changes nothing');
+  // Check in at a DIFFERENT stop closes the open one: you left b when you
+  // arrived at c — b's `out` is the arrival at c.
+  checkInStop(st, 'c', t0 + 70 * MIN);
+  assert.deepStrictEqual(st.visitLog[1], { id: 'b', in: t0 + 40 * MIN, out: t0 + 70 * MIN });
+  assert.deepStrictEqual(st.checkIn, { id: 'c', at: t0 + 70 * MIN });
+  assert.deepStrictEqual(st.visitedIds, ['a', 'b', 'c']);
+  // Arrival clears the deadline for THAT stop (it is met).
+  st.travelDue = { toId: 'c', at: t0 + 99 * MIN };
+  checkInStop(st, 'c', t0 + 71 * MIN); // same stop → no-op… deadline untouched
+  assert.ok(st.travelDue, 'a no-op check-in does not touch the deadline');
+  st.checkIn = null;
+  checkInStop(st, 'c', t0 + 72 * MIN);
+  assert.strictEqual(st.travelDue, null, 'arriving clears the met deadline');
+});
+
+ok('un-visit: leaves the log and returns to the route as not visited (v0.4.8)', () => {
+  const st = crawlState();
+  const t0 = 1_000_000;
+  checkInStop(st, 'a', t0);
+  checkOutStop(st, t0 + 30 * 60000);
+  checkInStop(st, 'b', t0 + 40 * 60000);
+  checkOutStop(st, t0 + 55 * 60000);
+  // Un-visit b: gone from visitedIds AND from the log; a and c untouched.
+  unvisit(st, 'b');
+  assert.deepStrictEqual(st.visitedIds, ['a']);
+  assert.ok(!st.visitLog.some((e) => e.id === 'b'), 'the stay log entry is dropped');
+  assert.strictEqual(st.visitLog.length, 1, "a's entry survives");
+  // b is back in the route as not visited → it is the next hop again.
+  const vm = computeOncrawl(st);
+  assert.strictEqual(vm.nextHop.id, 'b');
+  // An open stay at the un-visited stop is discarded (it was never finished).
+  checkInStop(st, 'c', t0 + 60 * 60000);
+  assert.deepStrictEqual(st.checkIn, { id: 'c', at: t0 + 60 * 60000 });
+  unvisit(st, 'c');
+  assert.strictEqual(st.checkIn, null, 'the open stay goes with the un-visit');
+  assert.strictEqual(computeOncrawl(st).nextHop.id, 'b', 'c is back in the route too');
+});
+
+ok('GPS auto check-in: within ~40 m of the next stop, setting-gated (v0.4.8)', () => {
+  const st = crawlState();
+  st.position = { lat: 51.5 + 0.00009, lng: -0.1 }; // ~10 m north of a
+  let vm = computeOncrawl(st);
+  assert.strictEqual(vm.nextHop.id, 'a');
+  assert.strictEqual(shouldAutoCheckin(st, vm), true, 'at the next stop → check in');
+  st.crawlSettings.autoCheckin = false;
+  assert.strictEqual(shouldAutoCheckin(st, vm), false, 'setting off → manual only');
+  st.crawlSettings.autoCheckin = true;
+  checkInStop(st, 'a', 5);
+  assert.strictEqual(shouldAutoCheckin(st, vm), false, 'already checked in → no re-check-in');
+  st.checkIn = null;
+  st.position = { lat: 52.0, lng: 0 }; // far away
+  assert.strictEqual(shouldAutoCheckin(st, vm), false);
+  st.position = null; // no fix → no
+  assert.strictEqual(shouldAutoCheckin(st, vm), false);
+  st.position = { lat: 51.5 + 0.00009, lng: -0.1 };
+  checkInStop(st, 'a', 10); // the check-in itself advances the crawl…
+  vm = computeOncrawl(st);
+  assert.strictEqual(vm.nextHop.id, 'b', '…a is visited, b is next');
+  assert.strictEqual(shouldAutoCheckin(st, vm), false, 'standing at a, b is not next-reached');
+});
+
+ok('late alarm: travel deadline passed unmet (v0.4.8)', () => {
+  const st = crawlState();
+  st.travelDue = { toId: 'a', at: 1000 };
+  const vm = computeOncrawl(st); // nextHop a
+  assert.strictEqual(travelAlarm(st, vm, 2000), true, 'deadline passed, not checked in');
+  assert.strictEqual(travelAlarm(st, vm, 500), false, 'deadline not yet passed');
+  checkInStop(st, 'a', 1500); // checked in AT the deadline's stop
+  st.travelDue = { toId: 'a', at: 1000 }; // re-set: the predicate reads state, not the clearing
+  assert.strictEqual(travelAlarm(st, vm, 2000), false, 'checked in at the stop → no alarm');
+  st.checkIn = null;
+  st.travelDue = { toId: 'zzz', at: 1000 }; // deadline names a different stop
+  assert.strictEqual(travelAlarm(st, vm, 2000), false, 'a deadline for another stop does not fire');
+  st.travelDue = null; // no plan with travel times → no alarm
+  assert.strictEqual(travelAlarm(st, vm, 2000), false);
+});
+
+ok('un-visit + stay log: the previous-stops list shows durations (v0.4.8)', () => {
+  const st = crawlState();
+  const t0 = 1_000_000;
+  checkInStop(st, 'a', t0);
+  checkOutStop(st, t0 + 75 * 60000); // 1 h 15 m at a
+  // The logged entry is what the row's duration quotes (formatTime of the
+  // minutes between in and out).
+  assert.strictEqual(st.visitLog.length, 1);
+  assert.strictEqual((st.visitLog[0].out - st.visitLog[0].in) / 60000, 75);
+  assert.strictEqual(formatTime(75), '1h 15m');
+  // A visited stop with NO log entry (e.g. a v0.4.7-era visit) shows no time:
+  // the row's duration lookup finds nothing — the list logic in app.js renders
+  // no .stop-dur span for it. Here we prove the lookup shape:
+  st.visitedIds.push('b');
+  assert.ok(!st.visitLog.some((e) => e.id === 'b'), 'no entry → no duration to show');
+});
+
+ok('starred beats ✕: starring an excluded pub un-excludes it (v0.4.8 item 2)', () => {
+  clearAll();
+  state.pois = [{ id: 'a', lat: 51.5, lng: -0.1 }];
+  state.routeIds = [];
+  excludePub('a');
+  assert.ok(state.excludedIds.includes('a'), 'excluded first');
+  toggleStar('a');
+  assert.ok(state.starredIds.includes('a'));
+  assert.ok(!state.excludedIds.includes('a'), 'the star un-excludes — starred beats ✕');
+  assert.strictEqual(state.routeSolved, false, 'still a planning edit → stale');
+  // And the star still protects from exclusion while starred.
+  assert.strictEqual(excludePub('a'), false);
+});
+
+ok('v0.4.8 migration: stay fields and crawl settings default sanely', () => {
+  const out = migratePersisted({ routeIds: ['a'] });
+  assert.deepStrictEqual(out.visitLog, []);
+  assert.strictEqual(out.checkIn, null);
+  assert.strictEqual(out.travelDue, null);
+  assert.deepStrictEqual(out.crawlSettings, { autoCheckin: true, stayAlarmMin: 5, dwellMin: 45 },
+    'defaults: GPS auto check-in ON, 5 min alarm, 45 min dwell');
+  const bad = migratePersisted({
+    routeIds: ['a'],
+    visitLog: [{ id: 'a', in: 'x', out: 5 }, null, 7, { id: 'b', in: 1, out: 2 }],
+    checkIn: { id: 'a', at: 'noon' },
+    travelDue: { toId: 5, at: 1 },
+    crawlSettings: { autoCheckin: 'off-ish', stayAlarmMin: -3, dwellMin: 9999 },
+  });
+  assert.deepStrictEqual(bad.visitLog, [{ id: 'b', in: 1, out: 2 }], 'malformed entries dropped');
+  assert.strictEqual(bad.checkIn, null, 'garbage at → null');
+  assert.strictEqual(bad.travelDue, null, 'garbage toId → null');
+  assert.strictEqual(bad.crawlSettings.autoCheckin, true, "a non-false value → default ON");
+  assert.strictEqual(bad.crawlSettings.stayAlarmMin, 5, 'negative → default');
+  assert.strictEqual(bad.crawlSettings.dwellMin, 45, 'over 600 → default');
+});
+
+ok('clear all: the start and the crawl progress go with it (v0.4.8 item 1)', () => {
+  state.pois = [{ id: 'a', lat: 51.5, lng: -0.1 }];
+  state.routeIds = ['a'];
+  setStartPoint(51.5, -0.1, 'a');
+  checkInStop(state, 'a', 1000);
+  checkOutStop(state, 2000);
+  assert.ok(state.startPoint, 'start set');
+  assert.strictEqual(state.visitLog.length, 1, 'a stay logged');
+  clearAll();
+  assert.strictEqual(state.startPoint, null, 'the start is gone after clear all');
+  assert.deepStrictEqual(state.pois, []);
+  assert.deepStrictEqual(state.routeIds, []);
+  assert.strictEqual(state.checkIn, null);
+  assert.deepStrictEqual(state.visitLog, []);
+  assert.strictEqual(state.travelDue, null);
 });
 
 // Brute-force optimal CLOSED-cycle length (depot pinned at index 0) under a
@@ -1381,6 +1572,28 @@ ok('the dinner dwell is charged with no window (budget honesty)', () => {
     dwellPerStop: 0, dwellDinner: 60, durationMatrix: m,
   });
   assert.strictEqual(fits.feasible, true);
+});
+ok('mandatory (starred) nodes are never dropped — they fit or the plan is INFEASIBLE (v0.4.8 item 2)', () => {
+  // Node 2 is the "starred pub" (30-min leg), node 1 the cheap one (10-min).
+  const m = costMatrix(2, [10, 30], 999);
+  const nodes = lineNodes(2);
+  // Budget 40: depot → 1 → 2 = 10 + 30 = 40 exactly — both in.
+  const res = planTour(nodes, {
+    candidates: [1, 2], mandatory: [2],
+    budget: { departureMin: 0, endMin: 40 },
+    dwellPerStop: 0, durationMatrix: m,
+  });
+  assert.strictEqual(res.feasible, true);
+  assert.ok(res.included.includes(2), 'the starred node is in the tour');
+  // Budget 20: the starred core alone (30) overruns → INFEASIBLE, never
+  // "drop the star and plan something else".
+  const over = planTour(nodes, {
+    candidates: [1, 2], mandatory: [2],
+    budget: { departureMin: 0, endMin: 20 },
+    dwellPerStop: 0, durationMatrix: m,
+  });
+  assert.strictEqual(over.reason, 'mandatory-overflow');
+  assert.strictEqual(over.feasible, false);
 });
 ok('INFEASIBLE reasons: no-time, mandatory-overflow, window', () => {
   // node 2 costs 30 (the "starred pub") so the core alone overruns a 20-min budget.

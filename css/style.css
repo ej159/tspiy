@@ -301,24 +301,50 @@ main {
   flex: 0 0 auto;
 }
 
-/* v0.4.7: previous-stops rows (the v0.4.6 route list, folded): visited
-   stops keep their number, dimmed, with a ✓. */
+/* v0.4.7→v0.4.8: previous-stops rows — visited stops keep their number,
+   dimmed, with a ✓, the logged stay duration (check-out − check-in) and an
+   un-visit ✕ (mistake correction). */
 .crawl-stop.done .route-name { color: var(--muted); }
 .route-num.muted { background: var(--line); color: var(--muted); }
 .stop-tag { font-size: 12px; color: var(--muted); }
 .next-name .route-num { display: inline-flex; vertical-align: -4px; margin-right: 6px; }
+.stop-dur { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; flex: 0 0 auto; }
 
-/* v0.4.7: unified location box — green current + blue selected + one control
-   row (browse ‹ ›, I'm here ✓, move position, exclude, return). */
+/* v0.4.8: the location box — ONE state at a time: green Current Location
+   XOR blue Selected Location. The check-in row carries the live dwell timer;
+   .warn flips it amber once the countdown reaches the stay-alarm threshold. */
 .loc-box { padding: 0; overflow: hidden; }
 .loc-sect { padding: 10px 12px; }
-.loc-sect + .loc-sect { border-top: 1px solid var(--line); }
 .loc-sect.current { border-left: 3px solid var(--green); }
 .loc-sect.selected { border-left: 3px solid var(--blue); }
 .loc-controls {
   display: flex; flex-wrap: wrap; gap: 6px;
   border-top: 1px solid var(--line); padding: 8px 12px;
 }
+.checkin-now { margin-top: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.checkin-at { font-weight: 600; }
+.checkin-timer { font-variant-numeric: tabular-nums; color: var(--muted); }
+.checkin-timer.warn { color: var(--amber); font-weight: 700; }
+
+/* v0.4.8: the LATE alarm (travel time passed, not checked in) and the
+   plan-changed hint — amber like the dinner "too early" status. */
+.loc-note.warn {
+  color: var(--amber);
+  font-size: 13px;
+  font-weight: 600;
+  border: 1px solid var(--amber);
+  border-radius: 8px;
+  padding: 6px 9px;
+  margin: 6px 0;
+  background: rgba(242, 163, 60, 0.1);
+}
+.hint.warn { color: var(--amber); }
+
+/* v0.4.8: crawl settings — the minimal surface (a <details> in the route
+   card): GPS auto check-in, stay-alarm minutes, default planned dwell. */
+#crawl-settings { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 6px; }
+#crawl-settings summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+#crawl-settings .switch-row { display: flex; align-items: center; gap: 8px; margin: 8px 0 2px; font-size: 13px; }
 
 /* ---- on-crawl ---- */
 

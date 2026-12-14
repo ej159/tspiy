@@ -49,6 +49,18 @@ export const state = {
   dinner: null,             // dinner reservation: {poiId:id|null, point:{lat,lng}|null,
                             //   timeMode:'fixed'|'range', targetTime:'HH:MM'|null,
                             //   rangeStart/rangeEnd:'HH:MM'|null, dwellPerStop, dwellDinner}
+  // v0.4.8: check-in/check-out stays. checkIn = the open stay {id, at(ms)};
+  // visitLog = finished stays [{id, in, out}] (out−in = the logged duration);
+  // travelDue = {toId, at(ms)} — the planned arrival deadline for the next
+  // stop (set on check-out from the leg time; alarms when it passes unmet).
+  checkIn: null,
+  visitLog: [],
+  travelDue: null,
+  crawlSettings: {          // v0.4.8: minimal crawl settings (no framework)
+    autoCheckin: true,      // GPS within ~40 m of the next stop checks you in
+    stayAlarmMin: 5,        // alarm when the dwell countdown has this long left
+    dwellMin: 45,           // default planned dwell for the countdown (min)
+  },
 };
 
 export function pubById(id) {
@@ -62,11 +74,18 @@ export function isStarred(id) {
 }
 
 // Toggling a star is a planning edit: the solved order may no longer be what
-// the user wants, so the route goes stale.
+// the user wants, so the route goes stale. Starring ALSO un-excludes: a star
+// is a must-visit, and an old ✕ must never keep it out of the planned tour
+// (starred beats exclusion — v0.4.8).
 export function toggleStar(id) {
   const i = state.starredIds.indexOf(id);
-  if (i >= 0) state.starredIds.splice(i, 1);
-  else state.starredIds.push(id);
+  if (i >= 0) {
+    state.starredIds.splice(i, 1);
+  } else {
+    state.starredIds.push(id);
+    const j = state.excludedIds.indexOf(id);
+    if (j >= 0) state.excludedIds.splice(j, 1);
+  }
   markRouteStale();
 }
 
@@ -264,6 +283,7 @@ export function migratePersisted(data) {
   }
   migrateV041(data);
   migrateV042(data);
+  migrateV048(data);
   return data;
 }
 
@@ -342,6 +362,29 @@ function migrateV042(data) {
   data.endTime = timeStr(data.endTime); // missing/garbage → null (midnight default)
 }
 
+// v0.4.8: check-in/check-out stays. Old saves have none of it → defaults.
+// visitLog keeps only well-formed entries; crawlSettings falls back to the
+// defaults (auto check-in ON, 5 min alarm threshold, 45 min dwell).
+function migrateV048(data) {
+  data.visitLog = Array.isArray(data.visitLog)
+    ? data.visitLog.filter((e) => e && typeof e === 'object'
+        && typeof e.id === 'string' && e.id
+        && Number.isFinite(e.in) && Number.isFinite(e.out))
+    : [];
+  const c = data.checkIn;
+  data.checkIn = c && typeof c === 'object' && typeof c.id === 'string' && c.id
+    && Number.isFinite(c.at) ? { id: c.id, at: c.at } : null;
+  const t = data.travelDue;
+  data.travelDue = t && typeof t === 'object' && typeof t.toId === 'string' && t.toId
+    && Number.isFinite(t.at) ? { toId: t.toId, at: t.at } : null;
+  const cs = data.crawlSettings && typeof data.crawlSettings === 'object' ? data.crawlSettings : {};
+  data.crawlSettings = {
+    autoCheckin: cs.autoCheckin !== false, // default ON
+    stayAlarmMin: cs.stayAlarmMin != null ? dwell(cs.stayAlarmMin, 5) : 5,
+    dwellMin: cs.dwellMin != null ? dwell(cs.dwellMin, 45) : 45,
+  };
+}
+
 function validPoint(p) {
   return !!p && typeof p === 'object' && Number.isFinite(p.lat) && Number.isFinite(p.lng)
     && Math.abs(p.lat) <= 90 && Math.abs(p.lng) <= 180;
@@ -388,6 +431,11 @@ export function clearAll() {
     startPlan: null,
     endTime: null,
     dinner: null,
+    // v0.4.8: crawl progress goes with the wipe (check-ins, stay log, travel
+    // deadline). crawlSettings are preferences — they survive, like units.
+    checkIn: null,
+    visitLog: [],
+    travelDue: null,
   });
   try { localStorage.removeItem(STORAGE_KEY); } catch (e) { /* ignore */ }
 }
