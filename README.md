@@ -33,8 +33,8 @@ npm test           # node test/solver.test.mjs
 
 Covers the haversine/circle math, the open-TSP solver (nearest neighbour +
 2-opt) against brute force, matrix-based solving (Drive basis) incl. null-cell
-handling, OSRM response validation, the star-protection rule and the v0.1→v0.2
-state migration.
+handling, OSRM response validation, the star-protection rule, the v0.1→v0.2
+state migration and the km/mi distance formatting.
 
 ## How it works
 
@@ -57,6 +57,21 @@ failure falls back to Crow with a visible hint — planning never blocks on the
 network. Starred (★) pubs are "must visits": protected from removal until
 un-starred, red on the map.
 
+On the crawl, four boxes are always visible: **Route** (progress, remaining
+distance/time + basis note), **Current location** (green — GPS ±m / manual /
+snapped to a pub), **Selected location** (blue — tap a pub on the map or pick
+one in the **Route from here** dropdown inside the orange **Next stop** box,
+which also holds the alternatives). The selected point gets a blue ring and
+blue lines to the next stop and alternatives; it can be removed from the route
+(starred protected) or made your position with **I'm here**. Pubs already in
+the route can be removed from the Find-pubs dropdown too. Every travel stat
+states its basis: "straight-line crow estimates" or "OSRM driving times".
+With Drive, a leg between two POIs (position snapped to a pub, or any two
+route pubs) uses the cached OSRM road matrix; from a free GPS/manual point
+that leg stays straight-line, computed at driving speed, labelled as such.
+The **km ⇄ mi** toggle (beside Solve) is persisted; minutes are always
+minutes.
+
 ## Known limits (by design, for now)
 
 - **OSRM demo server** (`router.project-osrm.org`) is best-effort, no SLA,
@@ -69,8 +84,8 @@ un-starred, red on the map.
   foot-routing source yet, so a Walk basis returns later. Crow-basis times are
   straight-line ÷ constant speed (walk 5 km/h).
 - **Crow fallback** whenever road times are unavailable (offline, OSRM down,
-  un-snappable coordinates) — the summary/stats then say "straight-line
-  estimate".
+  un-snappable coordinates) — the summary/stats then say "straight-line crow
+  estimates".
 - **Drop suggestions** re-solve the route per candidate pub (crow) — fine for a
   few dozen pubs, would need caching beyond that.
 - **Auto "I'm here"** fires within ~40 m of the next stop; GPS jitter near a

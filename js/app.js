@@ -17,7 +17,7 @@ import {
 import { computeOncrawl, skipPub, unskipPub, markVisited } from './oncrawl.js';
 import {
   initMap, setDraft, clearDraft, showArea, renderPois, renderRoute,
-  renderPosition, addLocateControl, removeLocateControl,
+  renderPosition, renderSelection, addLocateControl, removeLocateControl,
   fitArea, fitPubs, flyToPosition,
 } from './map.js';
 
@@ -219,12 +219,37 @@ function routeStats(pubs) {
             typeof dist !== 'number' || !Number.isFinite(dist)) ok = false;
         else { sec += d; meters += dist; }
       }
-      if (ok) return { km: meters / 1000, min: sec / 60, label: 'road times', road: true };
+      if (ok) return { km: meters / 1000, min: sec / 60, label: 'OSRM driving times', road: true };
     }
   }
   let km = 0;
   for (let i = 0; i < pubs.length - 1; i++) km += haversine(pubs[i], pubs[i + 1]);
-  return { km, min: travelMinutes(km, 'walking'), label: 'straight-line estimate', road: false };
+  return { km, min: travelMinutes(km, 'walking'), label: 'straight-line crow estimates', road: false };
+}
+
+// Distance/time for ONE leg (your position → a pub, or pub → pub).
+// Drive basis: road times from the cached solved matrix when BOTH ends are
+// POIs (position snapped to a pub, or any two route pubs). From a free
+// GPS/manual point that one leg stays straight-line, computed at driving
+// speed, and labelled as such. Crow basis: straight-line walking, as before.
+// Returns { km, min, label, mode }.
+function legStats(from, to, fromPub = null) {
+  if (state.solveBasis === 'drive' && state.routeSolved) {
+    if (fromPub && to && to.id) {
+      const m = projectedMatrixFor(routePubsArr(), [fromPub, to]) ||
+        cachedMatrixFor([fromPub, to]);
+      const sec = m && m.durations && m.durations[0] ? m.durations[0][1] : null;
+      const meters = m && m.distances && m.distances[0] ? m.distances[0][1] : null;
+      if (typeof sec === 'number' && Number.isFinite(sec) &&
+          typeof meters === 'number' && Number.isFinite(meters)) {
+        return { km: meters / 1000, min: sec / 60, label: 'OSRM driving times', mode: 'drive' };
+      }
+    }
+    const km = haversine(from, to);
+    return { km, min: travelMinutes(km, 'driving'), label: 'straight-line · driving speed', mode: 'drive' };
+  }
+  const km = haversine(from, to);
+  return { km, min: travelMinutes(km, 'walking'), label: 'straight-line crow estimates', mode: 'walk' };
 }
 
 // Drop route stops that fall outside the current area (after a redraw or a
@@ -283,12 +308,21 @@ function onPanelClick(e) {
       if (pub) setPositionManual(pub.lat, pub.lng, pub.id);
       break;
     }
+    case 'select-pub':
+      selectedPoiId = id; // "Route from here" dropdown: make it the selected point
+      render();
+      break;
     case 'clear-selection': selectedPoiId = null; render(); break;
     case 'move-up': moveRouteItem(id, -1); break;
     case 'move-down': moveRouteItem(id, 1); break;
     case 'basis':
       state.solveBasis = mode;
       markRouteStale(); // switching basis after solving means re-solve
+      save();
+      render();
+      break;
+    case 'units':
+      state.units = mode === 'mi' ? 'mi' : 'km';
       save();
       render();
       break;
@@ -608,6 +642,7 @@ function renderPlanner() {
     markerKey = key;
   }
   renderRoute(route); // the line follows routeIds live, solved or not
+  renderSelection(null); // no selection in the planner — clear any leftover ring/lines
 }
 
 function pubRow(pub) {
@@ -620,7 +655,7 @@ function pubRow(pub) {
     <span class="badge">${pub.amenity === 'bar' ? 'bar' : 'pub'}</span>
     ${hours}
     ${inRoute
-      ? '<span class="in-route">✓ in route</span>'
+      ? `<button class="btn tiny danger" type="button" data-action="remove-pub" data-id="${esc(pub.id)}" ${starred ? 'disabled title="Un-star to remove"' : 'title="Remove from route"'} aria-label="Remove from route">✕ Remove</button>`
       : `<button class="btn tiny" type="button" data-action="add-pub" data-id="${esc(pub.id)}">Add</button>`}
   </div>`;
 }
@@ -633,6 +668,9 @@ function starBtn(pub) {
 function renderSolveControls() {
   document.querySelectorAll('[data-action="basis"]').forEach((b) => {
     b.classList.toggle('active', b.dataset.mode === state.solveBasis);
+  });
+  document.querySelectorAll('[data-action="units"]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.mode === state.units);
   });
   const btn = $('#btn-solve');
   const stale = !state.routeSolved && state.routeIds.length >= 2;
@@ -661,7 +699,7 @@ function renderRouteSummary(route) {
     return;
   }
   const s = routeStats(route);
-  el.innerHTML = `<strong>${route.length} ${route.length === 1 ? 'stop' : 'stops'}</strong> · ${formatDistance(s.km)} · ${formatTime(s.min)} <span class="hint">${s.label}</span>`;
+  el.innerHTML = `<strong>${route.length} ${route.length === 1 ? 'stop' : 'stops'}</strong> · ${formatDistance(s.km, state.units)} · ${formatTime(s.min)} <span class="hint">${s.label}</span>`;
   $('#matrix-attr').hidden = !s.road;
 }
 
@@ -670,7 +708,7 @@ function renderRouteList(route) {
   if (route.length === 0) { el.innerHTML = ''; return; }
   let prev = null;
   el.innerHTML = route.map((pub, i) => {
-    const leg = prev ? formatDistance(haversine(prev, pub)) : '';
+    const leg = prev ? formatDistance(haversine(prev, pub), state.units) : '';
     prev = pub;
     const name = esc(pub.name || `Unnamed ${pub.amenity || 'pub'}`);
     const starred = isStarred(pub.id);
@@ -701,61 +739,85 @@ function renderOncrawl() {
     }
   }
 
-  // progress + stats
-  $('#crawl-progress').textContent =
-    `${vm.visitedCount} of ${vm.totalCount} visited`;
-
-  // location source: GPS watch vs a hand-placed position
-  $('#btn-place-pos').textContent = placeMode ? 'Cancel' : 'Set on map';
-  $('#btn-place-pos').classList.toggle('primary', placeMode);
-  $('#pos-status').textContent = placeMode
-    ? 'Tap the map to drop your position here — or tap a pub to snap to it.'
-    : state.position && state.position.manual
-      ? 'Position set manually — GPS is off.'
-      : watchId != null
-        ? (state.positionError ? 'GPS not available.' : 'Using GPS.')
-        : 'No position yet.';
+  // Route box: progress + remaining distance/time + basis note. Always visible
+  // and position-independent (the crawl reads routeIds, not your fix).
+  const stopNo = Math.min(vm.visitedCount + 1, vm.totalCount);
+  $('#crawl-progress').textContent = vm.done
+    ? (vm.totalCount ? `${vm.totalCount} of ${vm.totalCount} stops done` : 'No stops left')
+    : `Stop ${stopNo} of ${vm.totalCount} · ${vm.routePubs.length} to go`;
 
   const stats = $('#crawl-stats');
   let roadUsed = false;
-  if (!state.position) {
-    stats.innerHTML = state.positionError
-      ? `<span class="hint error">Location unavailable: ${esc(state.positionError)}</span>`
-      : '<span class="hint">Waiting for your location…</span>';
-  } else if (vm.done) {
-    stats.innerHTML = '<span class="hint">That’s the last one — crawl complete! 🍻</span>';
+  if (vm.done) {
+    stats.innerHTML = vm.totalCount
+      ? '<span class="hint">That’s the last one — crawl complete! 🍻</span>'
+      : '<span class="hint">No stops in this route yet — add pubs in Plan mode.</span>';
   } else {
     // Follows the solved basis: road times from cache when solved with Drive.
     const s = routeStats(vm.routePubs);
     roadUsed = s.road;
-    stats.innerHTML = `<strong>${formatDistance(s.km)}</strong> to go · ${formatTime(s.min)} <span class="hint">${s.label}</span>`;
+    stats.innerHTML = `<strong>${formatDistance(s.km, state.units)}</strong> to go · ${formatTime(s.min)} <span class="hint">${s.label}</span>`;
   }
   $('#crawl-attr').hidden = !roadUsed;
 
-  renderLocationCard();
+  renderLocationCards();
   renderNearby();
 
-  // next hop card
-  const card = $('#next-hop-card');
+  // Next stop box (orange): the next hop on top; alternatives and the
+  // "Route from here" dropdown live INSIDE this box (static shells in
+  // index.html, so the <details> open state survives re-renders).
+  const body = $('#next-hop-body');
+  const snapPub = state.position && state.position.manual && state.manualPos && state.manualPos.snapId
+    ? pubById(state.manualPos.snapId)
+    : null;
   if (!state.position) {
-    card.innerHTML = '<div class="hint">Next stop appears once we know where you are.</div>';
+    body.innerHTML = '<div class="hint">Next stop appears once we know where you are.</div>';
   } else if (vm.done) {
-    card.innerHTML = '<div class="hint">No pubs left to visit.</div>';
+    body.innerHTML = '<div class="hint">No pubs left to visit.</div>';
   } else {
     const pub = vm.nextHop;
-    // The position→next-hop leg is ALWAYS straight-line (you're not in the matrix).
-    const km = haversine(state.position, pub);
-    const min = travelMinutes(km, 'walking');
-    card.innerHTML = `
+    // Position → next stop: road times when Drive and both ends are POIs
+    // (position snapped to a pub); from a free GPS/manual point this one leg
+    // stays straight-line at driving speed — labelled either way.
+    const leg = legStats(state.position, pub, snapPub);
+    body.innerHTML = `
       <div class="hint">Next stop</div>
       <div class="next-name">${starBtn(pub)} ${esc(pub.name || 'Unnamed ' + (pub.amenity || 'pub'))}</div>
-      <div class="next-meta">${formatDistance(km)} · ${formatTime(min)} walk</div>
+      <div class="next-meta">${formatDistance(leg.km, state.units)} · ${formatTime(leg.min)} ${leg.mode} <span class="hint">(${leg.label})</span></div>
       <div class="row">
         <button class="btn primary" type="button" data-action="visited" data-id="${esc(pub.id)}">I’m here ✓</button>
         <button class="btn" type="button" data-action="skip" data-id="${esc(pub.id)}">Skip for now</button>
         <button class="btn danger" type="button" data-action="remove-pub" data-id="${esc(pub.id)}" ${isStarred(pub.id) ? 'disabled title="Un-star to remove"' : ''}>Remove</button>
       </div>`;
   }
+
+  // alternatives — inside the next-stop box
+  const altWrap = $('#alt-wrap');
+  if (vm.alternatives.length === 0) {
+    altWrap.hidden = true;
+  } else {
+    altWrap.hidden = false;
+    $('#alt-list').innerHTML = vm.alternatives.map((a) => `
+      <div class="alt-row">
+        ${starBtn(a.pub)}
+        <span class="alt-name">${esc(a.pub.name || 'Unnamed pub')}</span>
+        <span class="alt-meta">${formatDistance(a.km, state.units)} · ${formatTime(a.min)} walk</span>
+        <button class="btn tiny" type="button" data-action="force-next" data-id="${esc(a.pub.id)}">Go next</button>
+      </div>`).join('');
+  }
+
+  // "Route from here" dropdown: tap a name to make that pub the selected
+  // point (blue card + blue ring on the map); each row's red ✕ removes the
+  // pub from the route (starred protected).
+  $('#route-from-list').innerHTML = vm.routePubs.length
+    ? vm.routePubs.map((p) => {
+        const starred = isStarred(p.id);
+        return `<div class="sel-row">
+          <button class="sel-name" type="button" data-action="select-pub" data-id="${esc(p.id)}">${esc(p.name || 'unnamed')}</button>
+          <button class="btn tiny danger" type="button" data-action="remove-pub" data-id="${esc(p.id)}" ${starred ? 'disabled title="Un-star to remove"' : 'title="Remove from route"'} aria-label="Remove from route">✕</button>
+        </div>`;
+      }).join('')
+    : '<div class="hint">—</div>';
 
   // drop suggestion (position-based crow logic, unchanged)
   const banner = $('#suggestion-banner');
@@ -772,27 +834,6 @@ function renderOncrawl() {
     banner.hidden = true;
     banner.innerHTML = '';
   }
-
-  // alternatives
-  const altEl = $('#alt-list');
-  if (vm.alternatives.length === 0) {
-    $('#alt-card').hidden = true;
-  } else {
-    $('#alt-card').hidden = false;
-    altEl.innerHTML = vm.alternatives.map((a) => `
-      <div class="alt-row">
-        ${starBtn(a.pub)}
-        <span class="alt-name">${esc(a.pub.name || 'Unnamed pub')}</span>
-        <span class="alt-meta">${formatDistance(a.km)} · ${formatTime(a.min)}</span>
-        <button class="btn tiny" type="button" data-action="force-next" data-id="${esc(a.pub.id)}">Go next</button>
-      </div>`).join('');
-  }
-
-  // remaining route order
-  const orderEl = $('#route-order');
-  orderEl.innerHTML = vm.routePubs.length
-    ? vm.routePubs.map((p, i) => `<span class="order-chip">${i + 1}. ${esc(p.name || 'unnamed')}</span>`).join('')
-    : '<span class="hint">—</span>';
 
   // skipped pool
   const skipEl = $('#skipped-list');
@@ -821,50 +862,92 @@ function renderOncrawl() {
     });
     markerKey = key;
   }
+  // Blue selection ring + straight blue lines: selected point → next stop and
+  // all alternatives. Cleared on deselect (sel null) or mode switch.
+  const sel = selectedPoiId ? pubById(selectedPoiId) : null;
+  const selTargets = sel
+    ? [vm.nextHop, ...vm.alternatives.map((a) => a.pub)].filter((p) => p && p.id !== sel.id)
+    : [];
+  renderSelection(sel, selTargets);
   // The dashed "to next stop" leg is an on-crawl-only extra, always straight-line.
   renderRoute(vm.routePubs, { from: state.position });
   renderPosition(state.position);
 }
 
-// Location card: green "Current location" by default; blue "Selected location"
-// when a POI is tapped on the map (unless it's inside the ~40 m auto-visit
-// radius — then it IS the current location).
-function renderLocationCard() {
-  const card = $('#location-card');
+// Location cards (on-crawl), both always visible:
+//  - green "Current location": source (GPS ±m / manual / snapped to ⟨pub⟩)
+//    + the position controls;
+//  - blue "Selected location" directly below: the tapped pub (or a slim hint
+//    when nothing is selected). A selection inside the ~40 m auto-visit
+//    radius IS the current location, so it gets cleared.
+function renderLocationCards() {
+  const cur = $('#current-loc-card');
+  const selCard = $('#selected-loc-card');
   const pos = state.position;
-  if (!pos) {
-    card.className = 'card loc-card';
-    card.innerHTML = '<div class="hint">Current location appears once we know where you are.</div>';
-    return;
-  }
+
   let sel = selectedPoiId ? pubById(selectedPoiId) : null;
-  if (sel && haversine(pos, sel) < 0.04) {
+  if (sel && pos && haversine(pos, sel) < 0.04) {
     selectedPoiId = null; // inside the auto-visit radius: it's "here" already
     sel = null;
   }
+
+  // -- current location (green) --
+  let source;
+  if (!pos) {
+    source = state.positionError
+      ? `Location unavailable: ${esc(state.positionError)}`
+      : 'Waiting for your location…';
+  } else if (pos.manual) {
+    const snap = state.manualPos && state.manualPos.snapId ? pubById(state.manualPos.snapId) : null;
+    source = snap ? `Snapped to ${esc(snap.name || 'unnamed pub')}` : 'Set manually';
+  } else {
+    source = pos.accuracy != null ? `GPS · ±${Math.round(pos.accuracy)} m` : 'GPS';
+  }
+  const posStatus = placeMode
+    ? 'Tap the map to drop your position here — or tap a pub to snap to it.'
+    : pos && pos.manual
+      ? 'Position set manually — GPS is off.'
+      : watchId != null
+        ? (state.positionError ? 'GPS not available.' : 'Using GPS.')
+        : pos
+          ? 'No GPS watch running.'
+          : 'Waiting for your location…';
+  cur.className = `card loc-card${pos ? ' current' : ''}`;
+  cur.innerHTML = `
+    <div class="loc-title">Current location</div>
+    <div class="hint">${source}</div>
+    <div class="row">
+      <button class="btn small${placeMode ? ' primary' : ''}" type="button" data-action="place-position">${placeMode ? 'Cancel' : 'Set on map'}</button>
+      <button class="btn small" type="button" data-action="use-gps">Use GPS</button>
+    </div>
+    <div class="hint">${posStatus}</div>`;
+
+  // -- selected location (blue), directly below --
+  selCard.className = 'card loc-card selected';
   if (sel) {
-    const km = haversine(pos, sel);
-    const min = travelMinutes(km, 'walking');
-    card.className = 'card loc-card selected';
-    card.innerHTML = `
+    const snapPub = pos && pos.manual && state.manualPos && state.manualPos.snapId
+      ? pubById(state.manualPos.snapId)
+      : null;
+    const leg = pos ? legStats(pos, sel, snapPub) : null;
+    const meta = leg
+      ? `${formatDistance(leg.km, state.units)} · ${formatTime(leg.min)} ${leg.mode} from you <span class="hint">(${leg.label})</span>`
+      : 'Set your location first, then this shows the distance from you.';
+    const inRoute = state.routeIds.includes(sel.id);
+    selCard.innerHTML = `
       <div class="loc-title blue">Selected location</div>
       <div class="next-name">${starBtn(sel)} ${esc(sel.name || 'Unnamed ' + (sel.amenity || 'pub'))}</div>
-      <div class="next-meta">${formatDistance(km)} · ${formatTime(min)} walk from you</div>
+      <div class="next-meta">${meta}</div>
       <div class="row">
-        <button class="btn small" type="button" data-action="clear-selection">← Back to current location</button>
+        <button class="btn small" type="button" data-action="snap" data-id="${esc(sel.id)}" title="Move my position to this pub">I’m here</button>
+        ${inRoute
+          ? `<button class="btn small danger" type="button" data-action="remove-pub" data-id="${esc(sel.id)}" ${isStarred(sel.id) ? 'disabled title="Un-star to remove"' : ''}>Remove from route</button>`
+          : ''}
+        <button class="btn small ghost" type="button" data-action="clear-selection">Clear selection</button>
       </div>`;
   } else {
-    let source;
-    if (pos.manual) {
-      const snap = state.manualPos && state.manualPos.snapId ? pubById(state.manualPos.snapId) : null;
-      source = snap ? `Snapped to ${esc(snap.name || 'unnamed pub')}` : 'Set manually';
-    } else {
-      source = pos.accuracy != null ? `GPS · ±${Math.round(pos.accuracy)} m` : 'GPS';
-    }
-    card.className = 'card loc-card current';
-    card.innerHTML = `
-      <div class="loc-title">Current location</div>
-      <div class="hint">${source}</div>`;
+    selCard.innerHTML = `
+      <div class="loc-title blue">Selected location</div>
+      <div class="loc-hint">Tap a pub on the map</div>`;
   }
 }
 
@@ -886,7 +969,7 @@ function renderNearby() {
   list.innerHTML = near.map((x) => `
     <div class="alt-row">
       <span class="alt-name">${esc(x.pub.name || 'Unnamed ' + (x.pub.amenity || 'pub'))}</span>
-      <span class="alt-meta">${formatDistance(x.km)}</span>
+      <span class="alt-meta">${formatDistance(x.km, state.units)}</span>
       <button class="btn tiny" type="button" data-action="snap" data-id="${esc(x.pub.id)}">Snap</button>
     </div>`).join('');
 }
@@ -894,6 +977,7 @@ function renderNearby() {
 // ---- helpers -------------------------------------------------------------
 
 function formatRadius(m) {
+  if (state.units === 'mi') return formatDistance(m / 1000, 'mi');
   return m >= 1000 ? `${(m / 1000).toFixed(m % 1000 ? 1 : 0)} km` : `${m} m`;
 }
 

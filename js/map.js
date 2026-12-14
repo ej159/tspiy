@@ -22,6 +22,7 @@ export function initMap(el, h) {
   layers.pois = L.layerGroup().addTo(map);
   layers.route = L.layerGroup().addTo(map);
   layers.position = L.layerGroup().addTo(map);
+  layers.selection = L.layerGroup().addTo(map);
   map.on('click', (e) => {
     if (handlers.onMapClick) handlers.onMapClick(e.latlng);
   });
@@ -256,7 +257,9 @@ export function renderRoute(pubs, opts = {}) {
 
 // ---- user position ------------------------------------------------------
 
-// Green, larger, and on the positionPane (above every marker).
+// Green, larger, and on the positionPane (above every marker). BOTH layers are
+// non-interactive: otherwise they sit over the pub marker you're standing on
+// and swallow its taps (popup/click never fire). Taps must fall through.
 export function renderPosition(pos) {
   layers.position.clearLayers();
   if (!pos) return;
@@ -265,12 +268,38 @@ export function renderPosition(pos) {
       pane: 'positionPane',
       radius: pos.accuracy, color: '#58c98a', weight: 1,
       fillColor: '#58c98a', fillOpacity: 0.12,
+      interactive: false,
     }).addTo(layers.position);
   }
   L.circleMarker([pos.lat, pos.lng], {
     pane: 'positionPane',
     radius: 9, color: '#fff', weight: 3, fillColor: '#58c98a', fill: true,
+    interactive: false,
   }).addTo(layers.position);
+}
+
+// ---- selection visuals (on-crawl) ----------------------------------------
+
+/**
+ * Blue selection: a ring around the selected pub (on the positionPane, above
+ * the marker) plus straight blue lines from it to `targets` (the next stop and
+ * all alternatives). `sel` is {lat,lng} or null — null clears everything
+ * (deselect / mode switch). Everything is non-interactive: taps must fall
+ * through to the pub markers underneath.
+ */
+export function renderSelection(sel, targets = []) {
+  layers.selection.clearLayers();
+  if (!sel) return;
+  for (const t of targets) {
+    L.polyline([[sel.lat, sel.lng], [t.lat, t.lng]], {
+      color: '#4f9ddc', weight: 2, opacity: 0.85, interactive: false,
+    }).addTo(layers.selection);
+  }
+  L.circleMarker([sel.lat, sel.lng], {
+    pane: 'positionPane',
+    radius: 18, color: '#4f9ddc', weight: 3, fill: false,
+    interactive: false,
+  }).addTo(layers.selection);
 }
 
 // ---- locate control (L.Control.extend, per the 1.9.x control API) -------

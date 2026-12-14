@@ -1,7 +1,7 @@
 // Solver/geo sanity checks. Run: node test/solver.test.mjs
 import assert from 'node:assert';
 import {
-  haversine, formatDistance, formatTime, circleToPolygon,
+  haversine, formatDistance, formatTime, circleToPolygon, KM_PER_MI,
 } from '../js/geo.js';
 import {
   distanceMatrix, planRoute, planFromPosition, suggestDrop, tourLength,
@@ -11,8 +11,9 @@ import {
   validateRoadResponse, pubSetKey, getRoadMatrix, MAX_STOPS,
 } from '../js/matrix.js';
 import {
-  state, migratePersisted, toggleStar, removeFromRoute, addPubToRoute, moveToFront,
+  state, migratePersisted, clearAll, toggleStar, removeFromRoute, addPubToRoute, moveToFront,
 } from '../js/store.js';
+import { computeOncrawl } from '../js/oncrawl.js';
 
 let passed = 0;
 function ok(name, fn) {
@@ -68,6 +69,13 @@ ok('formatDistance / formatTime', () => {
   assert.strictEqual(formatDistance(2.34), '2.3 km');
   assert.strictEqual(formatTime(0.4), '<1 min');
   assert.strictEqual(formatTime(75), '1h 15m');
+});
+ok('formatDistance: mi conversion, ft for short hops, km default unchanged', () => {
+  assert.strictEqual(formatDistance(KM_PER_MI, 'mi'), '1.0 mi');
+  assert.strictEqual(formatDistance(KM_PER_MI * 5, 'mi'), '5.0 mi');
+  assert.strictEqual(formatDistance(KM_PER_MI * 12, 'mi'), '12 mi');
+  assert.strictEqual(formatDistance(0.05, 'mi'), '164 ft'); // 50 m in feet
+  assert.strictEqual(formatDistance(0.5), '500 m'); // default stays metric
 });
 ok('circleToPolygon: vertices ~radius away, ring closed', () => {
   const c = { lat: 51.5, lng: -0.1 };
@@ -349,6 +357,34 @@ ok('existing routeIds kept; hand-reordered route migrates as not-solved', () => 
   const out = migratePersisted({ selectedIds: ['a', 'b'], routeIds: ['b', 'a'], routeManual: true });
   assert.deepStrictEqual(out.routeIds, ['b', 'a']);
   assert.strictEqual(out.routeSolved, false);
+});
+ok('units: defaults to km, mi preserved, garbage → km; clearAll resets', () => {
+  assert.strictEqual(migratePersisted({}).units, 'km');
+  assert.strictEqual(migratePersisted({ units: 'mi' }).units, 'mi');
+  assert.strictEqual(migratePersisted({ units: 'furlongs' }).units, 'km');
+  state.units = 'mi';
+  clearAll();
+  assert.strictEqual(state.units, 'km');
+});
+
+console.log('oncrawl.js: live view model');
+ok('visitedCount only counts visited pubs still in the route', () => {
+  const st = {
+    pois: [
+      { id: 'a', lat: 51.5, lng: -0.1 },
+      { id: 'b', lat: 51.51, lng: -0.1 },
+      { id: 'c', lat: 51.52, lng: -0.1 },
+    ],
+    routeIds: ['a', 'b', 'c'],
+    visitedIds: ['a', 'ghost'], // 'a' visited; 'ghost' visited then removed from the route
+    skippedIds: [],
+    position: null,
+  };
+  const vm = computeOncrawl(st);
+  assert.strictEqual(vm.visitedCount, 1, 'a removed pub must not inflate the progress counter');
+  assert.strictEqual(vm.totalCount, 3);
+  assert.strictEqual(vm.nextHop.id, 'b', 'visited head of the route is skipped');
+  assert.strictEqual(vm.done, false);
 });
 
 console.log('\n' + passed + ' checks passed' + (process.exitCode ? ' (with failures)' : ''));

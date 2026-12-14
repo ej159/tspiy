@@ -2,6 +2,10 @@
 
 export const R_EARTH_KM = 6371;
 
+// Conversion factors for the km ⇄ mi display toggle (store.js `units`).
+export const KM_PER_MI = 1.609344;
+export const FT_PER_M = 3.28084;
+
 // Assumed average speeds (km/h) for the straight-line time estimates.
 // Driving is deliberately conservative: straight lines underestimate real road
 // distance, so a lower effective speed keeps the estimate honest-ish.
@@ -27,8 +31,13 @@ export function travelMinutes(km, mode) {
   return (km / (SPEEDS[mode] || SPEEDS.walking)) * 60;
 }
 
-export function formatDistance(km) {
+export function formatDistance(km, units = 'km') {
   if (km == null || isNaN(km)) return '—';
+  if (units === 'mi') {
+    const mi = km / KM_PER_MI;
+    if (mi < 0.1) return `${Math.round(km * 1000 * FT_PER_M)} ft`;
+    return `${mi.toFixed(mi < 10 ? 1 : 0)} mi`;
+  }
   if (km < 1) return `${Math.round(km * 1000)} m`;
   return `${km.toFixed(km < 10 ? 1 : 0)} km`;
 }

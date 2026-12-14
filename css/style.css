@@ -287,7 +287,7 @@ main {
 
 /* ---- on-crawl ---- */
 
-.next-card { border-color: var(--green); }
+.next-card { border-color: var(--amber); }
 
 .next-name { font-size: 20px; font-weight: 700; margin: 4px 0; }
 .next-meta { color: var(--muted); margin-bottom: 10px; }
@@ -308,16 +308,6 @@ main {
 .alt-row:last-child { border-bottom: none; }
 .alt-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .alt-meta { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
-
-.order-row { display: flex; flex-wrap: wrap; gap: 6px; }
-
-.order-chip {
-  font-size: 12px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  background: var(--card-2);
-  color: var(--text);
-}
 
 .chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
 
@@ -416,8 +406,6 @@ main {
 
 #pub-dropdown summary:hover { color: var(--text); }
 
-.in-route { color: var(--green); font-size: 12px; flex: 0 0 auto; }
-
 .pub-row .btn.tiny { flex: 0 0 auto; }
 
 /* location card (on-crawl) */
@@ -426,3 +414,57 @@ main {
 
 .loc-title { color: var(--green); font-weight: 700; font-size: 15px; margin-bottom: 2px; }
 .loc-title.blue { color: var(--blue); }
+
+/* ---- v0.3: on-crawl boxes, selected-location rows, route-from dropdown ---- */
+
+/* slim "nothing selected yet" hint inside the blue selected-location box */
+.loc-hint { color: var(--muted); font-size: 13px; margin-top: 4px; }
+
+.sub-title {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  color: var(--muted);
+  margin: 10px 0 2px;
+}
+
+/* "Route from here" rows: name button (selects the point) + red ✕ (removes) */
+.sel-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 2px;
+  border-bottom: 1px solid var(--line);
+}
+
+.sel-row:last-child { border-bottom: none; }
+
+.sel-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+  padding: 6px 4px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.sel-name:hover { background: var(--card-2); }
+
+#route-from-details { margin-top: 10px; }
+
+#route-from-details summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 13px;
+  padding: 6px 2px;
+  user-select: none;
+}
+
+#route-from-details summary:hover { color: var(--text); }

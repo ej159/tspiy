@@ -70,6 +70,10 @@
               <button class="seg-btn active" type="button" data-action="basis" data-mode="crow">Crow</button>
               <button class="seg-btn" type="button" data-action="basis" data-mode="drive">Drive</button>
             </div>
+            <div class="segmented" role="group" aria-label="Distance units">
+              <button class="seg-btn active" type="button" data-action="units" data-mode="km">km</button>
+              <button class="seg-btn" type="button" data-action="units" data-mode="mi">mi</button>
+            </div>
             <button class="btn solve" type="button" data-action="solve" id="btn-solve">Solve route</button>
           </div>
           <div id="solve-hint" class="hint" hidden></div>
@@ -81,41 +85,42 @@
       </div>
 
       <!-- ============ ON THE CRAWL ============ -->
+      <!-- Always-visible boxes: route → current location → selected location
+           → (near you) → next stop (alternatives + route-from-here inside)
+           → drop suggestion → skipped. -->
       <div id="oncrawl-view" hidden>
         <div class="card">
           <div class="row spread">
-            <strong id="crawl-progress">0 of 0 visited</strong>
+            <strong id="crawl-progress">0 of 0</strong>
             <button class="btn ghost tiny" type="button" data-action="end-crawl">End crawl</button>
           </div>
           <div id="crawl-stats" class="route-summary"></div>
           <div id="crawl-attr" class="attr" hidden>Road times &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &mdash; routing by <a href="https://wiki.openstreetmap.org/wiki/OSRM">OSRM</a>, <a href="https://www.openstreetmap.org/fixthe-map">fix the map</a></div>
-          <div class="row" id="pos-row">
-            <button class="btn small" type="button" data-action="place-position" id="btn-place-pos">Set on map</button>
-            <button class="btn small" type="button" data-action="use-gps" id="btn-use-gps">Use GPS</button>
-          </div>
-          <div id="pos-status" class="hint"></div>
         </div>
 
-        <div class="card loc-card" id="location-card"></div>
+        <div class="card loc-card" id="current-loc-card"></div>
+
+        <div class="card loc-card selected" id="selected-loc-card"></div>
 
         <div class="card" id="nearby-card" hidden>
           <h2>Near you</h2>
           <div id="nearby-list" class="alt-list"></div>
         </div>
 
-        <div class="card next-card" id="next-hop-card"></div>
+        <div class="card next-card" id="next-hop-card">
+          <div id="next-hop-body"></div>
+          <div id="alt-wrap" hidden>
+            <div class="sub-title">Alternatives</div>
+            <div id="alt-list" class="alt-list"></div>
+            <div class="hint">straight-line crow estimates</div>
+          </div>
+          <details id="route-from-details">
+            <summary>Route from here ▾</summary>
+            <div id="route-from-list"></div>
+          </details>
+        </div>
 
         <div class="card suggestion" id="suggestion-banner" hidden></div>
-
-        <div class="card" id="alt-card" hidden>
-          <h2>Alternatives</h2>
-          <div id="alt-list" class="alt-list"></div>
-        </div>
-
-        <div class="card">
-          <h2>Route from here</h2>
-          <div id="route-order" class="order-row"></div>
-        </div>
 
         <div class="card" id="skip-card" hidden>
           <h2>Skipped — not now</h2>

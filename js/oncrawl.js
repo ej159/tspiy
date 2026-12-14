@@ -30,10 +30,13 @@ export function computeOncrawl(state) {
     (p) => !visited.has(p.id) && !skipped.has(p.id)
   );
 
+  const inRoute = new Set(state.routeIds);
   const base = {
     routePubsAll,
     routePubs: remaining,
-    visitedCount: state.visitedIds.length,
+    // Only visited ids still in the route count — removing a visited pub from
+    // the route leaves its id in visitedIds, and "Stop X of N" must not drift.
+    visitedCount: state.visitedIds.filter((id) => inRoute.has(id)).length,
     totalCount: routePubsAll.length,
     nextHop: remaining[0] || null,
     alternatives: [],

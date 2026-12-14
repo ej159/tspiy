@@ -18,6 +18,7 @@ export const state = {
   positionError: null,      // transient
   manualPos: null,          // on-crawl: position set by tapping the map or snapping to a pub
                             // ({lat,lng,snapId?}); persisted, overrides GPS until "Use GPS"
+  units: 'km',              // distance display units: 'km' | 'mi' (minutes are always minutes)
 };
 
 export function pubById(id) {
@@ -95,6 +96,7 @@ export function migratePersisted(data) {
     data.routeSolved = !data.routeManual && data.routeIds.length > 0;
   }
   data.solveBasis = data.solveBasis === 'drive' ? 'drive' : 'crow';
+  data.units = data.units === 'mi' ? 'mi' : 'km';
   if (!Array.isArray(data.starredIds)) data.starredIds = [];
   for (const dead of ['selectedIds', 'hiddenIds', 'dismissedIds', 'forcedNextId', 'travelMode', 'routeManual']) {
     delete data[dead];
@@ -128,6 +130,7 @@ export function clearAll() {
     visitedIds: [],
     skippedIds: [],
     manualPos: null,
+    units: 'km',
   });
   try { localStorage.removeItem(STORAGE_KEY); } catch (e) { /* ignore */ }
 }
