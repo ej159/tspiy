@@ -12,25 +12,36 @@ identical line — the crawl never re-solves behind your back.
 No build step: vanilla ES modules + [Leaflet 1.9.4](https://leafletjs.com/) from a
 pinned CDN. Installable as a PWA.
 
-## v0.4: circuits, start point, dinner deadline
+## v0.4.1: dinner joins the optimisation; selectable start
 
 - **Closed circuits.** Routes are cycles: start → stops → … → back to start.
-  The depot is pinned first; the line visibly closes in both modes. With no
-  resolvable start (no explicit point, no GPS) the route degrades gracefully to
-  an open path.
+  The line visibly closes in both modes. With no resolvable start (no explicit
+  point, no GPS) the route degrades gracefully to an open path.
 - **Start point** ("S", green). Defaults to your current location and follows
-  GPS; **Set start on map** pins it (an explicit start never moves with you).
+  GPS; set it explicitly by **picking a found pub** or placing a point on the
+  map (an explicit start never moves with you; reset with **Use my current
+  location**). The start gains a **target time** (the crawl departs at target +
+  dwell) and a **dwell** — minutes at the start before departure; none on the
+  way back. A found pub used as the start **leaves the visitable pool** until
+  you reset it: one pub, one role, so it cannot also be dinner.
 - **Dinner reservation** — a found pub or a hand-picked map point ("D", amber).
-  It keeps the position you give it (the solver weaves the other stops around
-  it) and can sit anywhere in the route, movable ↑/↓. Removing it cancels the
-  reservation; it is *not* star-protected.
-- **Dwell-inclusive timing.** Per-stop dwell (default 20 min) and dinner dwell
-  (default 90 min), each a slider + box. The card simulates the night forward
-  from the crawl start time and compares the projected dinner arrival with the
-  reservation: slack ("on time, X to spare") or **INFEASIBLE — X LATE**. The
-  deadline is hard: it is never relaxed and starred stops are never dropped
-  automatically — you decide (move dinner earlier, drop a stop, re-book).
-  Targets behind the start time are read across midnight.
+  Dinner is a **free constrained waypoint**: the optimiser places it anywhere
+  in the circuit so the projected arrival lands inside your window, at minimum
+  route cost. Two modes, toggled on the card:
+  - **Fixed time** — hard window [T−30 min, T]: arrive no earlier than 30 min
+    before the reservation, never later.
+  - **Free within a range** — you give [earliest, latest]; the optimiser picks
+    the order and the dinner slot, and the chosen arrival becomes the
+    **effective reservation** (shown on the card, used by the simulation).
+  Removing the dinner cancels the reservation; it is *not* star-protected.
+- **Dwell-inclusive timing.** Per-stop dwell (default 20 min), dinner dwell
+  (default 90 min) and start dwell, each a slider + box. The card simulates
+  the night forward from the departure time and flags the projected dinner
+  arrival: slack ("on time, X to spare"), **INFEASIBLE — too early / too late**
+  naming the bound that broke it, or (range mode) the effective reservation.
+  The window is hard: it is never relaxed and starred stops are never dropped
+  automatically — you decide (move dinner, drop a stop, re-book). A latest
+  bound behind the crawl start is read across midnight.
 - **Selection-line labels.** On the crawl, the selected pub's lines to the next
   stop (bright blue) and alternatives (duller blue) carry their stats —
   destination name, distance, time — at the line's midpoint in the line's
@@ -64,22 +75,25 @@ npm test           # node test/solver.test.mjs
 
 Covers the haversine/circle math and clock helpers, the open-TSP solver
 (nearest neighbour + 2-opt) against brute force, the closed-circuit solver
-(depot pin, dinner pin, asymmetric-matrix termination) against brute force,
-matrix-based solving (Drive basis) incl. null-cell handling, the dwell-
-inclusive simulation (arrivals, slack, hard deadline, midnight wrap, fallback
-legs), OSRM response validation, the star-protection rule, dinner
-start/point/move/remove semantics, the v0.1→v0.2 and v0.4 state migrations and
-the km/mi distance formatting.
+(depot pin, **dinner as a free node with a hard arrival window**,
+asymmetric-matrix termination) against brute force, matrix-based solving
+(Drive basis) incl. null-cell handling, the dwell-inclusive windowed
+simulation (start dwell, arrivals, slack, too-early/too-late infeasibility,
+midnight wrap, fallback legs), OSRM response validation, the star-protection
+rule, **pool exclusion for role-locked pubs (start/dinner leave the visitable
+pool; removing the role returns it)**, dinner start/point/move/remove
+semantics, the v0.1→v0.2, v0.4 and v0.4.1 state migrations and the km/mi
+distance formatting.
 
 ## How it works
 
 | File | Role |
 |---|---|
 | `js/geo.js` | haversine distance, speed-based time estimates, formatting, clocks, geolocation watch, circle→polygon |
-| `js/route.js` | open-path TSP + closed-circuit solver (`solveCircuit`: depot pinned, dinner pinned, true reversal gain on asymmetric matrices), dwell-inclusive forward simulation (`simulateRoute`), drop suggestions |
+| `js/route.js` | open-path TSP + closed-circuit solver (`solveCircuit`: depot pinned, dinner a free node constrained by a hard arrival window, true reversal gain on asymmetric matrices), dwell-inclusive windowed forward simulation (`simulateRoute`: start dwell, dinner window), drop suggestions |
 | `js/matrix.js` | OSRM Table API road-time matrix: validated, cached per pub-set in localStorage, crow fallback on any failure |
 | `js/overpass.js` | Overpass API lookup of `amenity=pub/bar` inside a polygon (nodes + ways, with mirror fallback) |
-| `js/store.js` | app state + localStorage persistence; `routeIds` is the source of truth; start point, dinner reservation, star protection |
+| `js/store.js` | app state + localStorage persistence; `routeIds` is the source of truth; start point (with pub role), dinner reservation, star protection, pool exclusion for role-locked pubs |
 | `js/oncrawl.js` | live view model: next hop = head of the remaining route, alternatives, skip/visit, drop suggestion, display re-rooting |
 | `js/map.js` | Leaflet wiring: drawing, markers (S/D specials), circuit line, selection lines + labels, position, locate control |
 | `js/app.js` | UI wiring for the two screens |

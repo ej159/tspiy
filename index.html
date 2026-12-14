@@ -61,12 +61,35 @@
           </details>
         </div>
 
-        <div class="card" id="start-card"></div>
+        <div class="card" id="start-card">
+          <h2>3 · Start point</h2>
+          <div id="start-where" class="hint" style="margin-top:0"></div>
+          <div id="start-pick-hint" class="hint pick" hidden>Tap the map to drop the start point…</div>
+          <div class="row">
+            <label class="field">Start from a found pub
+              <select id="start-poi" class="input" aria-label="Start from a found pub"></select>
+            </label>
+            <button class="btn tiny" type="button" data-action="pick-start" id="btn-pick-start" style="align-self:flex-end;margin-bottom:2px">Set start on map</button>
+            <button class="btn tiny ghost" type="button" data-action="clear-start" id="btn-clear-start" hidden title="Reset: stop using the pinned start and follow your current location again">Use my current location</button>
+          </div>
+          <div class="hint">The start follows your current location until you set it — pick a found pub or place a point on the map. An explicit start never moves with you. A found pub used as the start leaves the visitable pool until you reset it.</div>
+          <div class="row time-row">
+            <label class="field">Start by
+              <input type="time" id="start-target-time" class="input" aria-label="Start by time">
+            </label>
+          </div>
+          <label class="slider-row">Time at the start
+            <input type="range" id="start-dwell-slider" min="0" max="120" step="5" value="0">
+            <input type="number" id="start-dwell-num" class="dwell-num" min="0" max="600" step="5" value="0" aria-label="Minutes at the start before departure">
+            <span class="hint dwell-unit">min</span>
+          </label>
+          <div id="start-sim-hint" class="hint"></div>
+        </div>
 
         <div class="card" id="dinner-card">
           <h2>4 · Dinner reservation</h2>
           <div id="dinner-none">
-            <div class="hint">No dinner booked. Set a reservation — choose a found pub or place your own dinner point on the map. The route weaves around it and the times check against your booking.</div>
+            <div class="hint">No dinner booked. Set a reservation — choose a found pub or place your own dinner point on the map. Dinner joins the route optimisation: the optimiser places it in the circuit so you arrive inside your window.</div>
             <div class="row" style="margin-top:8px">
               <button class="btn small" type="button" data-action="open-dinner">Set dinner reservation…</button>
             </div>
@@ -83,14 +106,26 @@
             <div class="row btn-row">
               <button class="btn tiny danger" type="button" data-action="remove-dinner">Remove dinner</button>
             </div>
-            <div class="row time-row">
-              <label class="field">Start crawling
-                <input type="time" id="dinner-start-time" class="input">
-              </label>
+            <div class="row" style="margin-top:10px">
+              <div class="segmented" role="group" aria-label="Dinner time mode">
+                <button class="seg-btn" type="button" data-action="dinner-time-mode" data-mode="fixed">Fixed time</button>
+                <button class="seg-btn" type="button" data-action="dinner-time-mode" data-mode="range">Free within a range</button>
+              </div>
+            </div>
+            <div id="dinner-fixed-time" class="row time-row">
               <label class="field">Dinner reserved
                 <input type="time" id="dinner-target-time" class="input">
               </label>
             </div>
+            <div id="dinner-range-time" class="row time-row" hidden>
+              <label class="field">Earliest
+                <input type="time" id="dinner-range-start" class="input">
+              </label>
+              <label class="field">Latest
+                <input type="time" id="dinner-range-end" class="input">
+              </label>
+            </div>
+            <div id="dinner-time-hint" class="hint"></div>
             <label class="slider-row">Per stop
               <input type="range" id="dwell-stop-slider" min="0" max="120" step="5" value="20">
               <input type="number" id="dwell-stop-num" class="dwell-num" min="0" max="600" step="5" value="20" aria-label="Minutes per stop">

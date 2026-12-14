@@ -2,9 +2,14 @@
 // forward simulation. Works on straight-line distances (the Crow basis) or, when
 // given a duration matrix (the Drive basis, from js/matrix.js), on OSRM road
 // times. v0.4: routes are CLOSED CIRCUITS — solveCircuit optimises the cycle
-// depot → stops → … → depot, with the depot pinned first and (optionally) the
-// dinner stop pinned at its user-given index. The open-path planRoute stays for
-// on-crawl helpers (drop suggestions) and for routes with no resolvable start.
+// depot → stops → … → depot, with the depot pinned first. v0.4.1: the dinner
+// stop joins the optimisation as a FREE node with an arrival-time window —
+// solveCircuit opts.window makes it search for tours whose dinner arrival
+// falls inside [earliest, latest], preferring feasible tours, minimising
+// cycle cost among them; when none is found it returns the closest-to-
+// feasible tour so the caller can flag INFEASIBLE and say why. The open-path
+// planRoute stays for on-crawl helpers (drop suggestions) and for routes with
+// no resolvable start.
 
 import { haversine, travelMinutes } from './geo.js';
 
@@ -195,18 +200,187 @@ function twoOptCycle(order, m, pinned) {
   return best;
 }
 
+// ---- time-window machinery (v0.4.1) -----------------------------------------
+
+// Effective minutes for one leg: matrix seconds when the cell is routable,
+// else straight-line walking minutes (counted as a fallback by the caller).
+// Shared by the simulation and the solver's window checks so solve-time and
+// display-time agree on every leg.
+function legMinutes(nodes, matrixSeconds, a, b) {
+  if (matrixSeconds) {
+    const v = matrixSeconds[a] ? matrixSeconds[a][b] : null;
+    if (typeof v === 'number' && Number.isFinite(v) && v >= 0) return v / 60;
+  }
+  return travelMinutes(haversine(nodes[a], nodes[b]), 'walking');
+}
+
+/**
+ * Dinner arrival (minutes from midnight) for `order` under a window's timing
+ * model: depart the depot at `departureMin`, add leg times, dwell
+ * `dwellPerStop` at every stop BEFORE dinner (dinner's own dwell comes after
+ * the arrival we measure). `win`: { dinnerIndex, departureMin, dwellPerStop,
+ * matrix (raw N×N seconds or null) }. Returns null only if dinner is absent.
+ */
+function dinnerArrival(nodes, order, win) {
+  let t = win.departureMin;
+  const dwell = Number.isFinite(win.dwellPerStop) ? win.dwellPerStop : DEFAULT_DWELL_PER_STOP;
+  for (let i = 1; i < order.length; i++) {
+    t += legMinutes(nodes, win.matrix, order[i - 1], order[i]);
+    if (order[i] === win.dinnerIndex) return t;
+    t += dwell;
+  }
+  return null;
+}
+
+// How far (in minutes) an arrival falls outside [earliest, latest]: 0 when
+// inside, earliest − arrival when too early, arrival − latest when too late.
+function windowViolation(arrival, win) {
+  if (arrival == null) return Infinity;
+  if (arrival < win.earliestMin) return win.earliestMin - arrival;
+  if (arrival > win.latestMin) return arrival - win.latestMin;
+  return 0;
+}
+
+// NN tour over `pool` (node indices) starting at `first`.
+function nnOver(m, pool, first) {
+  const used = new Set([first]);
+  const order = [first];
+  let cur = first;
+  while (order.length < pool.length) {
+    let best = -1;
+    let bd = Infinity;
+    for (const j of pool) {
+      if (!used.has(j) && m[cur][j] < bd) { bd = m[cur][j]; best = j; }
+    }
+    order.push(best);
+    used.add(best);
+    cur = best;
+  }
+  return order;
+}
+
+// Re-seat node `x` in `order`: right after the depot (index 1), or last.
+function seatAfterDepot(order, x) {
+  const o = order.filter((i) => i !== x);
+  o.splice(1, 0, x);
+  return o;
+}
+function seatLast(order, x) {
+  const o = order.filter((i) => i !== x);
+  o.push(x);
+  return o;
+}
+
+// Window-targeted seed: NN over the non-dinner stops from the depot, then
+// dinner inserted into the slot whose arrival lands inside the window (or
+// closest to it when no slot does). Gives the repair/constrain passes a
+// construction that aims at the window from the start.
+function dinnerSlotSeed(nodes, m, win) {
+  const d = win.dinnerIndex;
+  const pool = [];
+  for (let i = 0; i < nodes.length; i++) if (i !== d) pool.push(i);
+  const path = nnOver(m, pool, 0); // depot first, NN over the rest
+  let best = null;
+  let bestDist = Infinity;
+  for (let s = 1; s <= path.length; s++) { // slots: after the depot, anywhere along
+    const tour = [...path.slice(0, s), d, ...path.slice(s)];
+    const arr = dinnerArrival(nodes, tour, win);
+    const v = windowViolation(arr, win);
+    if (v < bestDist) { bestDist = v; best = tour; }
+    if (v === 0) break; // inside the window: good enough
+  }
+  return best;
+}
+
+// 2-opt for a cycle that must KEEP dinner inside the window: only strict
+// shortening moves that leave the arrival feasible are accepted. Termination
+// is the usual strict-shortening argument; feasibility holds by construction.
+// Moves with i ≤ dinner-position touch (or move) the depot→dinner prefix and
+// are re-checked; suffix moves leave the arrival untouched.
+function twoOptCycleWindowed(order, m, win, nodes) {
+  const best = order.slice();
+  const n = best.length;
+  let dp = best.indexOf(win.dinnerIndex);
+  let improved = true;
+  while (improved) {
+    improved = false;
+    for (let i = 1; i < n - 1; i++) {
+      for (let k = i + 1; k < n; k++) {
+        if (cycleGain(best, m, i, k) >= -1e-9) continue;
+        const touched = i <= dp;
+        const seg = best.slice(i, k + 1).reverse();
+        best.splice(i, seg.length, ...seg);
+        if (touched) {
+          if (windowViolation(dinnerArrival(nodes, best, win), win) !== 0) {
+            const back = best.slice(i, i + seg.length); back.reverse();
+            best.splice(i, back.length, ...back);
+            continue;
+          }
+          dp = best.indexOf(win.dinnerIndex);
+        }
+        improved = true;
+      }
+    }
+  }
+  return best;
+}
+
+// Repair pass for an INFEASIBLE tour: walk toward the window, accepting only
+// moves that lexicographically improve (violation, cycle length). Strict
+// lexicographic decrease over a finite set of orders ⇒ termination. The
+// result is the solver's best shot at the window; the caller flags
+// INFEASIBLE (with this tour's arrival) when violation is still > 0.
+function repairTour(order, m, win, nodes) {
+  const best = order.slice();
+  const n = best.length;
+  let curV = windowViolation(dinnerArrival(nodes, best, win), win);
+  let curL = cycleLength(best, m);
+  let improved = true;
+  while (improved) {
+    improved = false;
+    for (let i = 1; i < n - 1; i++) {
+      for (let k = i + 1; k < n; k++) {
+        const seg = best.slice(i, k + 1).reverse();
+        best.splice(i, seg.length, ...seg);
+        const v = windowViolation(dinnerArrival(nodes, best, win), win);
+        const l = cycleLength(best, m);
+        const better = v < curV - 1e-9 ||
+          (Math.abs(v - curV) <= 1e-9 && l < curL - 1e-9);
+        if (!better) {
+          const back = best.slice(i, i + seg.length); back.reverse();
+          best.splice(i, back.length, ...back);
+          continue;
+        }
+        curV = v;
+        curL = l;
+        improved = true;
+      }
+    }
+  }
+  return best;
+}
+
 // Solve the closed tour over `nodes`, where nodes[0] is the depot (start).
 // Returns an order of node indices with order[0] === 0 (depot first; the cycle
 // implicitly returns to it after the last node).
 // opts.durationMatrix: N×N seconds — when present the solver works on road
 //   times instead of straight-line distance (depot legs included).
-// opts.pinnedIndex: a node index (≥ 1) that must keep its position (dinner).
+// opts.pinnedIndex: a node index (≥ 1) that must keep its position (legacy —
+//   v0.4 pinned dinner here; v0.4.1 lets dinner float via opts.window).
+// opts.window: { dinnerIndex, earliestMin, latestMin, departureMin,
+//   dwellPerStop?, matrix? } — dinner becomes a FREE node whose arrival must
+//   fall in [earliestMin, latestMin] (absolute minutes). Feasible tours win;
+//   among infeasible ones the closest-to-feasible is returned (smallest
+//   violation, then shortest cycle) so the caller can explain WHY.
 export function solveCircuit(nodes, opts = {}) {
   const n = nodes.length;
   if (n <= 1) return nodes.map((_, i) => i);
   const m = opts.durationMatrix ? prepMatrix(opts.durationMatrix) : distanceMatrix(nodes);
   const pinned = opts.pinnedIndex != null && opts.pinnedIndex >= 1 && opts.pinnedIndex < n
     ? opts.pinnedIndex
+    : null;
+  const win = opts.window && opts.window.dinnerIndex >= 1 && opts.window.dinnerIndex < n
+    ? opts.window
     : null;
   // Start from the caller's order (depot first, pins respected), refine with
   // 2-opt; also try a nearest-neighbour seed and keep whichever is shorter —
@@ -218,49 +392,89 @@ export function solveCircuit(nodes, opts = {}) {
   if (seed && honours(seed)) candidates.push(seed);
   const nn = nearestNeighbor(m, 0);
   if (honours(nn)) candidates.push(nn);
-  if (!candidates.length) candidates.push(nodes.map((_, i) => i)); // identity: honours any pin
-  let best = null;
-  let bestLen = Infinity;
-  for (const c of candidates) {
-    const order = twoOptCycle(c, m, pinned);
-    const len = cycleLength(order, m);
-    if (len < bestLen) { bestLen = len; best = order; }
+  if (win) {
+    const d = win.dinnerIndex;
+    candidates.push(seatAfterDepot(nn, d)); // dinner as early as the tour allows
+    candidates.push(seatLast(nn, d));       // dinner as late as the tour allows
+    candidates.push(dinnerSlotSeed(nodes, m, win));
   }
-  return best;
+  if (!candidates.length) candidates.push(nodes.map((_, i) => i)); // identity: honours any pin
+  const better = (a, b) => {
+    // feasible first; then the smaller violation; then the shorter cycle.
+    const af = a.v === 0;
+    const bf = b.v === 0;
+    if (af !== bf) return af;
+    if (!af && Math.abs(a.v - b.v) > 1e-9) return a.v < b.v;
+    return a.len < b.len - 1e-9;
+  };
+  let best = null;
+  for (const c of candidates) {
+    let order = twoOptCycle(c, m, pinned);
+    let v = 0;
+    if (win) {
+      v = windowViolation(dinnerArrival(nodes, order, win), win);
+      if (v > 0) {
+        order = repairTour(order, m, win, nodes);
+        v = windowViolation(dinnerArrival(nodes, order, win), win);
+      }
+      if (v === 0) order = twoOptCycleWindowed(order, m, win, nodes);
+    }
+    const rec = { order, v, len: cycleLength(order, m) };
+    if (!best || better(rec, best)) best = rec;
+  }
+  return best.order;
 }
 
-// ---- dwell-inclusive forward simulation (v0.4) -----------------------------
+// ---- dwell-inclusive forward simulation (v0.4, windowed in v0.4.1) ---------
 
 export const DEFAULT_DWELL_PER_STOP = 20; // minutes per pub ("a drink")
 export const DEFAULT_DWELL_DINNER = 90;   // minutes at dinner
+export const DEFAULT_DWELL_START = 0;     // minutes at the start before departure
 
 /**
- * Forward simulation of a crawl on the ACTIVE basis. Depart `startMinutes`
- * from nodes[order[0]] (the depot); add travel per leg (matrix seconds when
+ * Forward simulation of a crawl on the ACTIVE basis. Assemble at
+ * `startMinutes` at nodes[order[0]] (the depot), spend `dwellStart` there,
+ * DEPART at startMinutes + dwellStart; add travel per leg (matrix seconds when
  * `matrix` is given, else straight-line walking), then dwell at each stop
  * (dwellDinner at the dinner node, dwellPerStop elsewhere) before continuing.
+ * No dwell on the return leg — the circuit ends back at the depot.
  *
- * opts: { matrix (N×N seconds|null), dwellPerStop, dwellDinner,
+ * opts: { matrix (N×N seconds|null), dwellPerStop, dwellDinner, dwellStart,
  *         dinnerIndex (node index of the dinner stop, or -1),
- *         startMinutes (minutes from midnight), targetMinutes (deadline|null) }
+ *         startMinutes (minutes from midnight),
+ *         window ({ earliestMin, latestMin }|null — the dinner arrival must
+ *           fall inside it; a latest bound behind startMinutes is read across
+ *           midnight, as in v0.4) }
  * Returns { arrivalsMin (per stop, minutes from midnight),
- *           dinnerArrivalMin|null, slackMin|null (target − arrival; <0 = late),
- *           feasible, totalTravelMin (incl. the closing leg home),
- *           totalDwellMin, endMin (back at the depot), fallbackLegs }.
- * A target at or before the start is read as the NEXT day (crawls cross
+ *           dinnerArrivalMin|null, slackMin|null (latest − arrival; <0 = late),
+ *           feasible (arrival inside the window, or no window set),
+ *           totalTravelMin (incl. the closing leg home),
+ *           totalDwellMin (incl. the start dwell), endMin (back at the depot),
+ *           fallbackLegs }.
+ * A window bound at or before the start is read as the NEXT day (crawls cross
  * midnight). Matrix legs that are null/unroutable fall back to straight-line
  * walking minutes and are counted in `fallbackLegs` so the UI can say so.
- * `feasible` is false only when a target is set and dinner arrives after it —
- * the dinner deadline is hard: it is never relaxed and starred stops are never
+ * `feasible` is false when a window is set and dinner arrives outside it —
+ * the window is hard: it is never relaxed and starred stops are never
  * silently dropped (the caller flags INFEASIBLE and says why).
  */
 export function simulateRoute(nodes, order, opts = {}) {
   const dwellPerStop = Number.isFinite(opts.dwellPerStop) ? opts.dwellPerStop : DEFAULT_DWELL_PER_STOP;
   const dwellDinner = Number.isFinite(opts.dwellDinner) ? opts.dwellDinner : DEFAULT_DWELL_DINNER;
+  const dwellStart = Number.isFinite(opts.dwellStart) ? opts.dwellStart : DEFAULT_DWELL_START;
   const dinnerIndex = opts.dinnerIndex != null ? opts.dinnerIndex : -1;
   const startMinutes = Number.isFinite(opts.startMinutes) ? opts.startMinutes : 0;
-  let target = opts.targetMinutes;
-  if (typeof target === 'number' && Number.isFinite(target) && target < startMinutes) target += 1440;
+  let win = null;
+  if (opts.window && Number.isFinite(opts.window.earliestMin) && Number.isFinite(opts.window.latestMin)) {
+    // A LATEST bound behind the start is read across midnight (v0.4 rule —
+    // crawls run late). The earliest bound is passed through as given: callers
+    // derive it from an already-wrapped target (fixed mode) or a raw range,
+    // and an arrival can never precede the departure anyway.
+    win = {
+      earliestMin: opts.window.earliestMin,
+      latestMin: opts.window.latestMin < startMinutes ? opts.window.latestMin + 1440 : opts.window.latestMin,
+    };
+  }
   const m = opts.matrix || null;
 
   const legMin = (a, b) => {
@@ -272,9 +486,9 @@ export function simulateRoute(nodes, order, opts = {}) {
   };
 
   const arrivalsMin = [];
-  let t = startMinutes;
+  let t = startMinutes + dwellStart; // depart the start at its target + dwell
   let travel = 0;
-  let dwell = 0;
+  let dwell = dwellStart;
   let fallbackLegs = 0;
   for (let j = 1; j < order.length; j++) {
     const { min, fellBack } = legMin(order[j - 1], order[j]);
@@ -301,14 +515,15 @@ export function simulateRoute(nodes, order, opts = {}) {
       if (order[j] === dinnerIndex) { dinnerArr = arrivalsMin[j - 1]; break; }
     }
   }
-  const slackMin = (typeof target === 'number' && Number.isFinite(target) && dinnerArr != null)
-    ? target - dinnerArr
-    : null;
+  const slackMin = (win && dinnerArr != null) ? win.latestMin - dinnerArr : null;
+  const feasible = (win && dinnerArr != null)
+    ? (dinnerArr >= win.earliestMin && dinnerArr <= win.latestMin)
+    : true;
   return {
     arrivalsMin,
     dinnerArrivalMin: dinnerArr,
     slackMin,
-    feasible: slackMin == null ? true : slackMin >= 0,
+    feasible,
     totalTravelMin: travel,
     totalDwellMin: dwell,
     endMin,

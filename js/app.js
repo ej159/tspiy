@@ -6,7 +6,9 @@
 import {
   state, save, load, clearAll, pubById,
   isStarred, toggleStar, addPubToRoute, removeFromRoute, moveToFront, markRouteStale,
-  DINNER_ID, START_ID, setStartPoint, clearStartPoint, setDinner, removeDinner, isDinnerStopId,
+  DINNER_ID, START_ID, DEFAULT_DWELL_START,
+  setStartPoint, clearStartPoint, setStartPlan, setDinner, removeDinner,
+  isDinnerStopId, isRoleLocked, startPoiId,
 } from './store.js';
 import { findPubs } from './overpass.js';
 import { planRoute, solveCircuit, simulateRoute } from './route.js';
@@ -55,9 +57,10 @@ function nowMinutes() {
 // ---- boot ---------------------------------------------------------------
 
 load();
-// A persisted crawl start time (dinner.startTime) wins over "now" on reload.
-if (state.dinner && state.dinner.startTime) {
-  const m = parseClock(state.dinner.startTime);
+// The start's target time (startPlan.targetTime — which absorbed the old
+// crawl-start-time input in v0.4.1) wins over "now" on reload.
+if (state.startPlan && state.startPlan.targetTime) {
+  const m = parseClock(state.startPlan.targetTime);
   if (m != null) crawlStartMinutes = m;
 }
 
@@ -124,29 +127,67 @@ $('#pub-search').addEventListener('input', (e) => {
   render();
 });
 
-// ---- dinner reservation card inputs (static shells live in index.html) ----
+// ---- start + dinner card inputs (static shells live in index.html) ----
 
 const clampDwell = (n) => (Number.isFinite(n) ? Math.min(600, Math.max(0, Math.round(n))) : 0);
+
+// Start spot: a found pub from the list (v0.4.1 — mirrors the dinner picker).
+$('#start-poi').addEventListener('change', (e) => {
+  const v = e.target.value;
+  if (!v) return;
+  const pub = pubById(v);
+  if (!pub) return;
+  if (!setStartPoint(pub.lat, pub.lng, pub.id)) {
+    flashHint('That pub is already the dinner spot — one pub, one role.');
+  }
+  save();
+  render();
+});
+// Start target time: absorbs the old crawl-start-time input (v0.4.1). The
+// simulation departs the start at this time + the start dwell.
+$('#start-target-time').addEventListener('change', (e) => {
+  setStartPlan({ targetTime: e.target.value || null });
+  const m = parseClock(e.target.value);
+  if (m != null) crawlStartMinutes = m;
+  save();
+  render();
+});
+$('#start-dwell-slider').addEventListener('input', (e) => {
+  setStartPlan({ dwell: Number(e.target.value) });
+  save();
+  renderStartCard();
+});
+$('#start-dwell-num').addEventListener('change', (e) => {
+  setStartPlan({ dwell: clampDwell(Number(e.target.value)) });
+  save();
+  render();
+});
 
 $('#dinner-poi').addEventListener('change', (e) => {
   const v = e.target.value;
   if (!v) return;
-  setDinner(v, null); // a found pub as the dinner spot
+  if (!setDinner(v, null)) { // a found pub as the dinner spot
+    flashHint('That pub is already the start point — one pub, one role.');
+    return;
+  }
   save();
   render();
-});
-$('#dinner-start-time').addEventListener('change', (e) => {
-  const m = parseClock(e.target.value);
-  if (m != null) {
-    crawlStartMinutes = m;
-    if (state.dinner) state.dinner.startTime = e.target.value; // persists across reloads
-    save();
-  }
-  renderDinnerCard();
 });
 $('#dinner-target-time').addEventListener('change', (e) => {
   if (!state.dinner) return;
   state.dinner.targetTime = e.target.value || null;
+  save();
+  renderDinnerCard();
+});
+$('#dinner-range-start').addEventListener('change', (e) => {
+  if (!state.dinner) return;
+  state.dinner.rangeStart = e.target.value || null;
+  save();
+  renderDinnerCard();
+});
+$('#dinner-range-end').addEventListener('change', (e) => {
+  if (!state.dinner) return;
+  state.dinner.rangeEnd = e.target.value || null;
   save();
   renderDinnerCard();
 });
@@ -304,11 +345,72 @@ function dinnerNodeIndex(nodes) {
   return nodes.findIndex((p) => p.id === DINNER_ID || (!!poiId && p.id === poiId));
 }
 
-// Forward simulation of the CURRENT route order on the ACTIVE basis (v0.4):
-// depart at the crawl start time, add travel per leg (OSRM road times when the
-// Drive basis has a matrix for this exact node set, else crow), dwell per stop
-// (+ the dinner dwell at dinner), and compare the projected dinner arrival
-// with the target. Returns { sim, road } or null when there is nothing to
+// ---- time anchors and the dinner window (v0.4.1) ----------------------------
+
+// The crawl's start anchor in minutes: the start's target time when set (it
+// absorbed the old crawl-start-time input), else the boot-time "now" snapshot.
+function startTargetMinutes() {
+  if (state.startPlan && state.startPlan.targetTime != null) {
+    const m = parseClock(state.startPlan.targetTime);
+    if (m != null) return m;
+  }
+  return crawlStartMinutes;
+}
+
+// Minutes spent at the start before departure (v0.4.1; no dwell on the return).
+function startDwellMinutes() {
+  return state.startPlan && Number.isFinite(state.startPlan.dwell) ? state.startPlan.dwell : 0;
+}
+
+// The simulation/solver depart the start at its target time + start dwell.
+function departureMinutes() {
+  return startTargetMinutes() + startDwellMinutes();
+}
+
+/**
+ * The dinner time window for the CURRENT settings, in absolute minutes, or
+ * null when no constraint is set (fixed mode without a target, range mode
+ * without a usable range). Fixed mode: [T−30, T] — by the reservation, up to
+ * 30 minutes early; a target behind the crawl start is read across midnight
+ * (v0.4 rule). Range mode: the user's [earliest, latest]; a latest bound
+ * behind the crawl start is read across midnight.
+ */
+function dinnerWindow() {
+  const d = state.dinner;
+  if (!d) return null;
+  const startMin = startTargetMinutes();
+  let earliest = null;
+  let latest = null;
+  if (d.timeMode === 'range') {
+    const e = parseClock(d.rangeStart);
+    const l = parseClock(d.rangeEnd);
+    if (e != null && l != null) {
+      earliest = e;
+      latest = l < startMin ? l + 1440 : l;
+      if (earliest > latest) return null; // inverted range — no usable window
+    }
+  } else if (d.targetTime) {
+    let t = parseClock(d.targetTime);
+    if (t != null) {
+      if (t < startMin) t += 1440;
+      earliest = t - 30;
+      latest = t;
+    }
+  }
+  if (earliest == null) return null;
+  return {
+    earliestMin: earliest,
+    latestMin: latest,
+    departureMin: departureMinutes(),
+    dwellPerStop: d.dwellPerStop,
+  };
+}
+
+// Forward simulation of the CURRENT route order on the ACTIVE basis (v0.4.1):
+// depart the start at its target + dwell, add travel per leg (OSRM road times
+// when the Drive basis has a matrix for this exact node set, else crow), dwell
+// per stop (+ the dinner dwell at dinner), and check the dinner arrival
+// against the window. Returns { sim, road } or null when there is nothing to
 // simulate (no reservation, no route, dinner stop missing).
 function simulateCurrent() {
   if (!state.dinner) return null;
@@ -322,18 +424,14 @@ function simulateCurrent() {
     const hit = cachedMatrixFor(nodes);
     if (hit && hit.durations) matrix = hit.durations;
   }
-  const startMin = crawlStartMinutes;
-  const targetMin = parseClock(d.targetTime);
-  // A target at or behind the start time means the next day — bar crawls run
-  // late; the deadline is never relaxed, only read across midnight.
-  const targetEff = targetMin != null && targetMin <= startMin ? targetMin + 1440 : targetMin;
   const sim = simulateRoute(nodes, nodes.map((_, i) => i), {
     matrix,
     dwellPerStop: d.dwellPerStop,
     dwellDinner: d.dwellDinner,
     dinnerIndex: pinned,
-    startMinutes: startMin,
-    targetMinutes: targetEff,
+    startMinutes: startTargetMinutes(),
+    dwellStart: startDwellMinutes(),
+    window: dinnerWindow(),
   });
   return { sim, road: !!matrix };
 }
@@ -487,6 +585,13 @@ function onPanelClick(e) {
       pickStart = false;
       render();
       break;
+    case 'dinner-time-mode':
+      // v0.4.1: fixed reservation time vs free dinner within a user range.
+      if (!state.dinner) break;
+      state.dinner.timeMode = mode === 'range' ? 'range' : 'fixed';
+      save();
+      render();
+      break;
     case 'remove-dinner':
       pickDinner = false;
       dinnerFormOpen = false;
@@ -558,11 +663,13 @@ function afterCrawlAction() {
 // The only user-triggered solve. Crow: straight-line NN+2-opt circuit,
 // synchronous. Drive: OSRM road times (cached per node-set); ANY failure falls
 // back to crow with a visible hint — planning never blocks on the network.
-// The depot (and a hand-picked dinner point) join the matrix as extra
-// coordinates; over the 100-node cap getRoadMatrix refuses → crow fallback.
-// The dinner stop keeps its user-given position (pinned); the other stops are
-// woven around it. With no resolvable start the route stays an open path
-// (degraded mode — the start card says so).
+// The depot joins the matrix as an extra coordinate; over the 100-node cap
+// getRoadMatrix refuses → crow fallback. v0.4.1: the dinner stop joins the
+// optimisation as a FREE node — when a time window is set, solveCircuit
+// searches for tours whose dinner arrival lands inside it (preferring
+// feasible tours; otherwise it returns the closest and the simulation flags
+// INFEASIBLE with a reason). With no resolvable start the route stays an open
+// path (degraded mode — the start card says so; no window applies).
 async function solveRoute() {
   const nodes = circuitNodes();
   if (nodes.length < 2 || solving) return;
@@ -572,14 +679,16 @@ async function solveRoute() {
   let basis = state.solveBasis;
   let order = null;
   const hasStart = !!startNode();
-  const pinned = dinnerNodeIndex(nodes);
-  const seed = nodes.map((_, i) => i); // the user's current order honours the pin
+  const win = dinnerWindow();
+  const windowOpts = win ? { ...win, dinnerIndex: dinnerNodeIndex(nodes) } : undefined;
+  const seed = nodes.map((_, i) => i); // the user's current order
   if (basis === 'drive' && hasStart) {
     const res = await getRoadMatrix(nodes);
     if (res.ok) {
       order = solveCircuit(nodes, {
         durationMatrix: res.durations,
-        pinnedIndex: pinned >= 0 ? pinned : undefined,
+        // The window check must use the SAME road times the cycle cost does.
+        window: windowOpts ? { ...windowOpts, matrix: res.durations } : undefined,
         seed,
       });
     } else {
@@ -590,7 +699,7 @@ async function solveRoute() {
   }
   if (!order) {
     order = hasStart
-      ? solveCircuit(nodes, { pinnedIndex: pinned >= 0 ? pinned : undefined, seed })
+      ? solveCircuit(nodes, { window: windowOpts, seed })
       : planRoute(nodes); // no start: open path (v0.3 behaviour)
   }
   state.routeIds = order.slice(hasStart ? 1 : 0).map((i) => nodes[i].id);
@@ -689,7 +798,11 @@ async function doFindPubs() {
     const nodes = [];
     const s = startNode();
     if (s) nodes.push(s);
-    const pubNodes = [...pois];
+    // v0.4.1 pool exclusion: a found pub serving as the start is already the
+    // depot node — it must not also join as a regular stop. A dinner POI stays
+    // in the node set (the optimiser places it as the free, constrained node).
+    const startPub = startPoiId();
+    const pubNodes = pois.filter((p) => p.id !== startPub);
     if (state.dinner && !state.dinner.poiId && state.dinner.point) {
       pubNodes.push({ id: DINNER_ID, name: 'Dinner', lat: state.dinner.point.lat, lng: state.dinner.point.lng, synthetic: true });
     }
@@ -697,9 +810,9 @@ async function doFindPubs() {
     const hasStart = !!s;
     let order;
     if (nodes.length >= 2 && hasStart) {
-      const pinned = dinnerNodeIndex(nodes);
+      const win = dinnerWindow();
       order = solveCircuit(nodes, {
-        pinnedIndex: pinned >= 0 ? pinned : undefined,
+        window: win ? { ...win, dinnerIndex: dinnerNodeIndex(nodes) } : undefined,
         seed: nodes.map((_, i) => i),
       });
     } else {
@@ -884,8 +997,9 @@ function renderPlanner() {
         if (state.routeIds.includes(pub.id)) {
           if (isStarred(pub.id)) flashHint('Un-star to remove this stop first.');
           else removeFromRoute(pub.id);
-        } else {
-          addPubToRoute(pub.id);
+        } else if (!addPubToRoute(pub.id)) {
+          // Pool exclusion (v0.4.1): the start pub serves its role only.
+          if (isRoleLocked(pub.id)) flashHint('That pub is the start point — one pub, one role.');
         }
         save();
         render();
@@ -904,6 +1018,16 @@ function pubRow(pub) {
   const starred = isStarred(pub.id);
   const name = esc(pub.name || `Unnamed ${pub.amenity || 'pub'}`);
   const hours = pub.openingHours ? `<span class="hrs">${esc(pub.openingHours)}</span>` : '';
+  // Pool exclusion (v0.4.1): a found pub serving as the START leaves the
+  // visitable pool — no Add button until the role is removed. (The dinner pub
+  // stays in the route as the dinner stop, so it keeps its Remove button.)
+  if (startPoiId() === pub.id) {
+    return `<div class="pub-row">
+      <span class="pub-name">${starred ? '<span class="star-ic" title="Must visit">★</span> ' : ''}${name}</span>
+      <span class="badge" title="This pub is the start point — it leaves the visitable pool until you reset the start">start</span>
+      ${hours}
+    </div>`;
+  }
   return `<div class="pub-row">
     <span class="pub-name">${starred ? '<span class="star-ic" title="Must visit">★</span> ' : ''}${name}</span>
     <span class="badge">${pub.amenity === 'bar' ? 'bar' : 'pub'}</span>
@@ -983,23 +1107,50 @@ function renderRouteList(route) {
 // ---- start point + dinner reservation cards (v0.4) -------------------------
 
 function renderStartCard() {
-  const el = $('#start-card');
+  // Static shells live in index.html; this fills them (inputs survive
+  // re-renders, so an open dropdown / mid-typed time is not clobbered).
   const explicit = !!state.startPoint;
   const resolved = startNode();
   const where = explicit
-    ? 'Pinned on the map — the route starts and ends here.'
+    ? (startPoiId()
+      ? 'A found pub is the start — the route starts and ends there, and the pub leaves the visitable pool until you reset.'
+      : 'Pinned on the map — the route starts and ends here.')
     : resolved
       ? 'Following your current location.'
       : 'No location yet — share your location or set the start on the map. Until then the route stays an open path (no return leg).';
-  el.innerHTML = `
-    <h2>3 · Start point</h2>
-    <div class="hint" style="margin-top:0">${where}</div>
-    <div class="hint">The start point follows your current location until you set it on the map — after that it stays put until you reset it.</div>
-    ${pickStart ? '<div class="hint pick">Tap the map to drop the start point…</div>' : ''}
-    <div class="row">
-      <button class="btn small${pickStart ? ' primary' : ''}" type="button" data-action="pick-start">${pickStart ? 'Cancel' : (explicit ? 'Move start point' : 'Set start on map')}</button>
-      ${explicit ? '<button class="btn small ghost" type="button" data-action="clear-start" title="Reset: stop using the pinned start and follow your current location again">Use my current location</button>' : ''}
-    </div>`;
+  $('#start-where').textContent = where;
+  $('#start-pick-hint').hidden = !pickStart;
+
+  // Start-from-pub picker (v0.4.1): the found pubs. Role-locked dinner pub is
+  // offered but refused on change (one pub, one role) with a visible reason.
+  const sel = $('#start-poi');
+  const key = state.pois.map((p) => p.id).join(',') + '|' + (startPoiId() || '@none');
+  if (sel.dataset.key !== key) {
+    sel.innerHTML =
+      (!explicit ? '<option value="" selected>— follow my current location —</option>'
+        : startPoiId() ? ''
+        : '<option value="" selected>— map point / current location —</option>') +
+      state.pois
+        .map((p) => `<option value="${esc(p.id)}"${startPoiId() === p.id ? ' selected' : ''}>${esc(p.name || 'Unnamed pub')}</option>`)
+        .join('');
+    sel.dataset.key = key;
+  }
+  const pickBtn = $('#btn-pick-start');
+  pickBtn.classList.toggle('primary', pickStart);
+  pickBtn.textContent = pickStart ? 'Cancel' : (explicit ? 'Move start on map' : 'Set start on map');
+  $('#btn-clear-start').hidden = !explicit;
+
+  const plan = state.startPlan || { targetTime: null, dwell: DEFAULT_DWELL_START };
+  setInput($('#start-target-time'), plan.targetTime || formatClock(crawlStartMinutes));
+  setInput($('#start-dwell-slider'), String(plan.dwell));
+  setInput($('#start-dwell-num'), String(plan.dwell));
+
+  // Departure preview: target + dwell (the simulation departs then).
+  const hint = $('#start-sim-hint');
+  const dep = departureMinutes();
+  hint.textContent = plan.targetTime
+    ? `Departs at ${formatClock(dep)} (start by ${plan.targetTime}${plan.dwell ? ` + ${formatTime(plan.dwell)} at the start` : ''}).`
+    : 'No start time set — the crawl departs "now" (the time you loaded the page).';
 }
 
 // Only touch an input when it isn't focused — re-renders fire on every GPS
@@ -1047,16 +1198,32 @@ function renderDinnerCard() {
         ? ''
         : `Dinner point at ${d.point.lat.toFixed(4)}, ${d.point.lng.toFixed(4)} — not a pub; it joins the route as the dinner stop.`;
   if (!d) return; // picker-only state: nothing else to fill in yet
-  const isPoint = !d.poiId;
 
-  setInput($('#dinner-start-time'), d.startTime || formatClock(crawlStartMinutes));
+  // Time mode (v0.4.1): fixed reservation time vs free dinner within a range.
+  const range = d.timeMode === 'range';
+  document.querySelectorAll('[data-action="dinner-time-mode"]').forEach((b) => {
+    b.classList.toggle('active', (b.dataset.mode === 'range') === range);
+  });
+  $('#dinner-fixed-time').hidden = range;
+  $('#dinner-range-time').hidden = !range;
   setInput($('#dinner-target-time'), d.targetTime || '');
+  setInput($('#dinner-range-start'), d.rangeStart || '');
+  setInput($('#dinner-range-end'), d.rangeEnd || '');
+  const win = dinnerWindow();
+  $('#dinner-time-hint').textContent = range
+    ? (win
+      ? 'The optimiser picks the order and dinner’s position to land inside the window at minimum route cost. The chosen time becomes your reservation.'
+      : 'Set both bounds (earliest no later than latest) to enable the window.')
+    : (d.targetTime
+      ? 'Hard window: dinner must arrive within 30 min of the reservation — earlier or later is INFEASIBLE.'
+      : 'Set a reservation time to enable the window (arrival within 30 min of it, never later).');
+
   setInput($('#dwell-stop-slider'), String(d.dwellPerStop));
   setInput($('#dwell-stop-num'), String(d.dwellPerStop));
   setInput($('#dwell-dinner-slider'), String(d.dwellDinner));
   setInput($('#dwell-dinner-num'), String(d.dwellDinner));
 
-  // The forward simulation: projected dinner arrival vs the reservation.
+  // The forward simulation: projected dinner arrival vs the window.
   const out = $('#dinner-sim');
   const res = simulateCurrent();
   if (!res) {
@@ -1066,17 +1233,25 @@ function renderDinnerCard() {
   const { sim, road } = res;
   const total = sim.totalTravelMin + sim.totalDwellMin;
   let html = `<div class="sim-grid">
-    <div><span class="hint">Depart start</span><strong>${formatClock(crawlStartMinutes)}</strong></div>
+    <div><span class="hint">Depart start</span><strong>${formatClock(departureMinutes())}</strong></div>
     <div><span class="hint">Dinner arrival</span><strong>${sim.dinnerArrivalMin != null ? formatClock(sim.dinnerArrivalMin) : '—'}</strong></div>
-    ${d.targetTime ? `<div><span class="hint">Reservation</span><strong>${esc(d.targetTime)}</strong></div>` : ''}
+    ${!range && d.targetTime ? `<div><span class="hint">Reservation</span><strong>${esc(d.targetTime)}</strong></div>` : ''}
+    ${range && win && sim.dinnerArrivalMin != null ? `<div><span class="hint">Effective reservation</span><strong>${formatClock(sim.dinnerArrivalMin)}</strong></div>` : ''}
     <div><span class="hint">Back at start</span><strong>${formatClock(sim.endMin)}</strong></div>
   </div>`;
-  if (d.targetTime && sim.slackMin != null) {
-    html += sim.feasible
-      ? `<div class="sim-ok">On time — about ${formatTime(sim.slackMin)} to spare before the reservation.</div>`
-      : `<div class="sim-bad">INFEASIBLE — projected ${formatTime(-sim.slackMin)} LATE for the reservation. Move dinner earlier in the route, drop or shorten a stop, or re-book later. Starred stops are never dropped automatically, and the deadline is never relaxed.</div>`;
-  } else if (!d.targetTime) {
-    html += '<div class="hint">No reservation time set — set one to check the deadline.</div>';
+  if (win && sim.dinnerArrivalMin != null) {
+    const arr = sim.dinnerArrivalMin;
+    if (arr < win.earliestMin) {
+      html += `<div class="sim-bad">INFEASIBLE — projected ${formatTime(win.earliestMin - arr)} EARLY for the window (earliest ${formatClock(win.earliestMin)}). Move dinner later in the route, lengthen the time you spend before it, or widen the window. Starred stops are never dropped automatically.</div>`;
+    } else if (arr > win.latestMin) {
+      html += `<div class="sim-bad">INFEASIBLE — projected ${formatTime(arr - win.latestMin)} LATE for the window (latest ${formatClock(win.latestMin)}). Move dinner earlier in the route, drop or shorten a stop, or re-book later. Starred stops are never dropped automatically, and the window is never relaxed.</div>`;
+    } else if (range) {
+      html += `<div class="sim-ok">Feasible — dinner lands at ${formatClock(arr)}, inside your window (${d.rangeStart}–${d.rangeEnd}). Solve to let the optimiser lock this in at minimum route cost.</div>`;
+    } else {
+      html += `<div class="sim-ok">On time — about ${formatTime(sim.slackMin)} to spare before the reservation.</div>`;
+    }
+  } else if (!range && !d.targetTime) {
+    html += '<div class="hint">No reservation time set — set one to check the window.</div>';
   }
   html += `<div class="hint">Travel ${formatTime(sim.totalTravelMin)} + dwell ${formatTime(sim.totalDwellMin)} = <strong>${formatTime(total)}</strong> total · ${road ? 'OSRM road times' : 'straight-line crow estimates'}${sim.fallbackLegs ? ` · ${sim.fallbackLegs} leg${sim.fallbackLegs === 1 ? '' : 's'} fell back to straight-line` : ''}</div>`;
   out.innerHTML = html;

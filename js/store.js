@@ -2,8 +2,8 @@
 // `routeIds` is the single source of truth: the ordered route stops. The
 // planner and the crawl both read it; nothing re-solves behind the user's back.
 
-import { DEFAULT_DWELL_PER_STOP, DEFAULT_DWELL_DINNER } from './route.js';
-export { DEFAULT_DWELL_PER_STOP, DEFAULT_DWELL_DINNER };
+import { DEFAULT_DWELL_PER_STOP, DEFAULT_DWELL_DINNER, DEFAULT_DWELL_START } from './route.js';
+export { DEFAULT_DWELL_PER_STOP, DEFAULT_DWELL_DINNER, DEFAULT_DWELL_START };
 
 const STORAGE_KEY = 'tspiy.state.v1';
 
@@ -27,10 +27,16 @@ export const state = {
   manualPos: null,          // on-crawl: position set by tapping the map or snapping to a pub
                             // ({lat,lng,snapId?}); persisted, overrides GPS until "Use GPS"
   units: 'km',              // distance display units: 'km' | 'mi' (minutes are always minutes)
-  startPoint: null,         // {lat,lng} explicit start (depot). null → default: current location.
+  startPoint: null,         // explicit start (depot): {lat,lng,poiId:id|null}. null → default:
+                            // current location. poiId: a found pub serving as the start — it
+                            // leaves the visitable pool (v0.4.1) until the role is removed.
+  startPlan: null,          // start time constraint + dwell (v0.4.1):
+                            // {targetTime:'HH:MM'|null, dwell:minutes} — the start's target
+                            // time absorbs the old crawl-start-time input; the simulation
+                            // departs at targetTime + dwell.
   dinner: null,             // dinner reservation: {poiId:id|null, point:{lat,lng}|null,
-                            //   targetTime:'HH:MM'|null, startTime:'HH:MM'|null,
-                            //   dwellPerStop, dwellDinner}
+                            //   timeMode:'fixed'|'range', targetTime:'HH:MM'|null,
+                            //   rangeStart/rangeEnd:'HH:MM'|null, dwellPerStop, dwellDinner}
 };
 
 export function pubById(id) {
@@ -52,15 +58,38 @@ export function toggleStar(id) {
   markRouteStale();
 }
 
+// ---- role-locked pubs: pool exclusion (v0.4.1) -------------------------------
+
+// A found pub serving as the dinner spot or the start LEAVES THE VISITABLE
+// POOL: it only serves that role and is not also visited as a regular stop.
+// Removing the role returns it to the pool (available to add back). A starred
+// pub keeps its star through a role change — the star still protects it as a
+// regular stop once it's back in the pool; the roles themselves are never
+// star-protected (removeDinner/clearStart work on starred pubs).
+export function dinnerSpotId() {
+  return state.dinner ? (state.dinner.poiId || DINNER_ID) : null;
+}
+
+export function startPoiId() {
+  return state.startPoint && state.startPoint.poiId ? state.startPoint.poiId : null;
+}
+
+// Is `id` locked into the dinner/start role (and therefore out of the pool)?
+export function isRoleLocked(id) {
+  return id === dinnerSpotId() || id === startPoiId();
+}
+
 // ---- route mutations ---------------------------------------------------------
 
 export function markRouteStale() {
   state.routeSolved = false;
 }
 
-// Add a pub to the end of the route (planner dropdown / map click).
+// Add a pub to the end of the route (planner dropdown / map click). Refused
+// for role-locked pubs (pool exclusion): they serve as dinner/start instead.
 export function addPubToRoute(id) {
   if (state.routeIds.includes(id)) return false;
+  if (isRoleLocked(id)) return false;
   state.routeIds.push(id);
   markRouteStale();
   return true;
@@ -91,7 +120,7 @@ export function moveToFront(id) {
   return true;
 }
 
-// ---- start point & dinner reservation (v0.4) --------------------------------
+// ---- start point & dinner reservation (v0.4, constrained in v0.4.1) ---------
 
 // Is `id` the dinner stop? (hand-picked points route under DINNER_ID; a POI
 // dinner routes under its real pub id, recorded in state.dinner.poiId)
@@ -100,25 +129,50 @@ export function isDinnerStopId(id) {
   return id === DINNER_ID || (!!state.dinner.poiId && id === state.dinner.poiId);
 }
 
-// Set the explicit start point (depot). null → the default follows current
-// location; an explicit point never moves with the user.
-export function setStartPoint(lat, lng) {
-  state.startPoint = { lat, lng };
-  markRouteStale();
-}
-
-export function clearStartPoint() {
-  if (!state.startPoint) return false;
-  state.startPoint = null;
+// Set the explicit start point (depot). poiId: a found pub serving as the
+// start (it leaves the visitable pool AND the route — one pub, one role);
+// null for a map point / the GPS default. An explicit start never moves with
+// the user. Refused when the pub already serves as dinner (one pub, one
+// role) — the caller flashes why.
+export function setStartPoint(lat, lng, poiId = null) {
+  if (poiId && state.dinner && state.dinner.poiId === poiId) return false;
+  state.startPoint = { lat, lng, poiId: poiId || null };
+  if (poiId) {
+    // Pool exclusion: the pub is not also visited as a regular stop. A star
+    // does not block the role change — it stays on the pub for its future
+    // route membership (spec: a starred pub chosen as start counts via the role).
+    const i = state.routeIds.indexOf(poiId);
+    if (i >= 0) state.routeIds.splice(i, 1);
+  }
   markRouteStale();
   return true;
 }
 
-// Place the dinner reservation. poiId: a found pub, or null for a hand-picked
-// map point (kept in `point`, routed under DINNER_ID). Time/dwell settings
-// survive re-placing; a hand-picked dinner keeps its route slot when re-tapped
-// elsewhere, a POI dinner keeps its slot when already in the route.
+export function clearStartPoint() {
+  if (!state.startPoint) return false;
+  state.startPoint = null; // the pub (if any) returns to the pool
+  markRouteStale();
+  return true;
+}
+
+// Start time constraint + dwell (v0.4.1). targetTime: 'HH:MM' or null (the
+// crawl-start anchor — the simulation departs at targetTime + dwell). Like
+// v0.4's time edits, these do NOT mark the route stale: the simulation reports
+// feasibility, and Solve re-optimises against the window when asked.
+export function setStartPlan(patch) {
+  if (!state.startPlan) state.startPlan = { targetTime: null, dwell: DEFAULT_DWELL_START };
+  if (patch.targetTime !== undefined) state.startPlan.targetTime = patch.targetTime;
+  if (patch.dwell !== undefined) state.startPlan.dwell = patch.dwell;
+}
+
+// Place the dinner reservation. poiId: a found pub (it leaves the visitable
+// pool — v0.4.1), or null for a hand-picked map point (kept in `point`,
+// routed under DINNER_ID). Time/dwell settings survive re-placing; a hand-
+// picked dinner keeps its route slot when re-tapped elsewhere, a POI dinner
+// keeps its slot when already in the route. Refused when the pub already
+// serves as the start (one pub, one role).
 export function setDinner(poiId, point) {
+  if (poiId && state.startPoint && state.startPoint.poiId === poiId) return false;
   const prev = state.dinner;
   const newId = poiId || DINNER_ID;
   const oldId = prev ? (prev.poiId || DINNER_ID) : null;
@@ -129,17 +183,21 @@ export function setDinner(poiId, point) {
   state.dinner = {
     poiId: poiId || null,
     point: poiId ? null : (point || (prev && prev.point) || null),
+    timeMode: prev && prev.timeMode === 'range' ? 'range' : 'fixed',
     targetTime: prev ? prev.targetTime : null,
-    startTime: prev ? (prev.startTime || null) : null, // null → default: now
+    rangeStart: prev ? (prev.rangeStart || null) : null,
+    rangeEnd: prev ? (prev.rangeEnd || null) : null,
     dwellPerStop: prev && Number.isFinite(prev.dwellPerStop) ? prev.dwellPerStop : DEFAULT_DWELL_PER_STOP,
     dwellDinner: prev && Number.isFinite(prev.dwellDinner) ? prev.dwellDinner : DEFAULT_DWELL_DINNER,
   };
   if (!state.routeIds.includes(newId)) state.routeIds.push(newId);
   markRouteStale();
+  return true;
 }
 
 // Cancel the reservation and take the dinner stop out of the route. The dinner
-// point is NOT star-protected (spec v0.4), so this works even on a starred pub.
+// point is NOT star-protected (spec v0.4), so this works even on a starred pub;
+// the pub returns to the visitable pool (v0.4.1), star and all.
 export function removeDinner() {
   if (!state.dinner) return false;
   const id = state.dinner.poiId || DINNER_ID;
@@ -176,43 +234,71 @@ export function migratePersisted(data) {
   for (const dead of ['selectedIds', 'hiddenIds', 'dismissedIds', 'forcedNextId', 'travelMode', 'routeManual']) {
     delete data[dead];
   }
-  migrateV04(data);
+  migrateV041(data);
   return data;
 }
 
-// v0.4: start point + dinner reservation. Garbage or missing → null/defaults,
-// never a crash. A POI dinner whose pub is no longer known is dropped; a
-// surviving reservation is re-attached to the route if the stop went missing.
-function migrateV04(data) {
-  data.startPoint = validPoint(data.startPoint) ? point(data.startPoint) : null;
+// 'HH:MM' or null.
+function timeStr(v) {
+  return typeof v === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(v) ? v : null;
+}
+
+// v0.4.1: dinner joins the optimisation as a constrained free point; the start
+// gains a time constraint + dwell and can be a found pub. Garbage or missing →
+// null/defaults, never a crash. A POI dinner/start whose pub is no longer known
+// loses the role but keeps any point; a surviving reservation is re-attached to
+// the route if the stop went missing. The old crawl-start-time input
+// (dinner.startTime) is absorbed into startPlan.targetTime.
+function migrateV041(data) {
+  // -- start point (now with an optional poiId) --
+  const sp = data.startPoint;
+  let startPoi = null;
+  if (validPoint(sp)) {
+    startPoi = typeof sp.poiId === 'string' && sp.poiId ? sp.poiId : null;
+    const known = !startPoi || (Array.isArray(data.pois) && data.pois.some((p) => p && p.id === startPoi));
+    if (!known) startPoi = null;
+  }
+  // -- dinner (validated first: the legacy start time lives on it) --
   const d = data.dinner;
+  let legacyStart = null;
+  let dinnerPoi = null;
   if (d && typeof d === 'object' && !Array.isArray(d)) {
-    const poiId = typeof d.poiId === 'string' && d.poiId ? d.poiId : null;
+    dinnerPoi = typeof d.poiId === 'string' && d.poiId ? d.poiId : null;
     // NOTE: don't name this `point` — it would shadow the point() helper below.
     const pt = validPoint(d.point) ? point(d.point) : null;
-    const known = !poiId || (Array.isArray(data.pois) && data.pois.some((p) => p && p.id === poiId));
-    if ((poiId || pt) && known) {
+    const known = !dinnerPoi || (Array.isArray(data.pois) && data.pois.some((p) => p && p.id === dinnerPoi));
+    legacyStart = timeStr(d.startTime);
+    if ((dinnerPoi || pt) && known) {
       data.dinner = {
-        poiId,
+        poiId: dinnerPoi,
         point: pt,
-        targetTime: typeof d.targetTime === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(d.targetTime)
-          ? d.targetTime
-          : null,
-        startTime: typeof d.startTime === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(d.startTime)
-          ? d.startTime
-          : null,
+        timeMode: d.timeMode === 'range' ? 'range' : 'fixed',
+        targetTime: timeStr(d.targetTime),
+        rangeStart: timeStr(d.rangeStart),
+        rangeEnd: timeStr(d.rangeEnd),
         dwellPerStop: dwell(d.dwellPerStop, DEFAULT_DWELL_PER_STOP),
         dwellDinner: dwell(d.dwellDinner, DEFAULT_DWELL_DINNER),
       };
-      const id = poiId || DINNER_ID;
+      const id = dinnerPoi || DINNER_ID;
       if (!Array.isArray(data.routeIds)) data.routeIds = [];
       if (!data.routeIds.includes(id)) data.routeIds.push(id);
     } else {
       data.dinner = null;
+      dinnerPoi = null;
     }
   } else {
     data.dinner = null;
   }
+  // -- start plan: target time + dwell; legacy crawl-start time absorbed --
+  const sp2 = data.startPlan;
+  data.startPlan = {
+    targetTime: timeStr(sp2 && sp2.targetTime) || legacyStart,
+    dwell: dwell(sp2 && sp2.dwell, DEFAULT_DWELL_START),
+  };
+  // one pub, one role: if a stale save had the same pub as start AND dinner,
+  // the start keeps its point but loses the pub role.
+  if (startPoi && startPoi === dinnerPoi) startPoi = null;
+  data.startPoint = validPoint(sp) ? { lat: sp.lat, lng: sp.lng, poiId: startPoi } : null;
 }
 
 function validPoint(p) {
@@ -257,6 +343,7 @@ export function clearAll() {
     manualPos: null,
     units: 'km',
     startPoint: null,
+    startPlan: null,
     dinner: null,
   });
   try { localStorage.removeItem(STORAGE_KEY); } catch (e) { /* ignore */ }

@@ -14,6 +14,7 @@ import {
 import {
   state, migratePersisted, clearAll, toggleStar, removeFromRoute, addPubToRoute, moveToFront,
   setDinner, removeDinner, isDinnerStopId,
+  setStartPoint, clearStartPoint, setStartPlan, startPoiId, isRoleLocked,
 } from '../js/store.js';
 import { computeOncrawl, routeOrderFrom } from '../js/oncrawl.js';
 
@@ -481,7 +482,122 @@ ok('pinned node (dinner) keeps its position; a pin-violating seed is ignored', (
   assert.strictEqual(order2[3], 3);
 });
 
-console.log('simulateRoute (dwell-inclusive, v0.4):');
+console.log('solveCircuit (v0.4.1): dinner as a FREE node with an arrival window');
+// Brute force: best (min cycle length) among orders whose dinner arrival is
+// inside the window; also the minimum violation over ALL orders. Dinner is
+// inserted at every slot of every permutation of the non-dinner stops.
+function bruteWindow(nodes, m, dinnerIndex, win, dwell = 20) {
+  const n = nodes.length;
+  const rest = [];
+  for (let i = 1; i < n; i++) if (i !== dinnerIndex) rest.push(i);
+  let bestLen = Infinity;
+  let minViolation = Infinity;
+  const results = [];
+  const rec = (l, acc) => {
+    if (l === rest.length) {
+      const base = [0, ...acc];
+      for (let s = 1; s <= base.length; s++) {
+        const order = [...base.slice(0, s), dinnerIndex, ...base.slice(s)];
+        let t = win.departureMin;
+        for (let i = 1; i < order.length; i++) {
+          t += m[order[i - 1]][order[i]] / 60;
+          if (order[i] === dinnerIndex) break;
+          t += dwell;
+        }
+        const v = t < win.earliestMin ? win.earliestMin - t
+          : t > win.latestMin ? t - win.latestMin : 0;
+        let len = m[order[order.length - 1]][order[0]];
+        for (let i = 1; i < order.length; i++) len += m[order[i - 1]][order[i]];
+        results.push({ order, t, v, len });
+      }
+      return;
+    }
+    for (let i = l; i < rest.length; i++) {
+      [rest[l], rest[i]] = [rest[i], rest[l]];
+      rec(l + 1, [...acc, rest[l]]);
+      [rest[l], rest[i]] = [rest[i], rest[l]];
+    }
+  };
+  rec(0, []);
+  for (const r of results) {
+    if (r.v === 0 && r.len < bestLen) bestLen = r.len;
+    if (r.v < minViolation) minViolation = r.v;
+  }
+  return { bestLen, minViolation, results };
+}
+ok('window solve: dinner lands INSIDE the window; a non-binding window never distorts the tour', () => {
+  const m = [
+    [0, 93, 34, 23, 9, 24],
+    [51, 0, 8, 98, 63, 70],
+    [77, 37, 0, 74, 88, 53],
+    [75, 43, 50, 0, 74, 94],
+    [98, 48, 35, 79, 0, 27],
+    [76, 53, 35, 46, 2, 0],
+  ];
+  const nodes = m.map((_, i) => ({ lat: 0, lng: i }));
+  const seed = nodes.map((_, i) => i);
+  const unwindowed = solveCircuit(nodes, { durationMatrix: m, seed });
+  const unconLen = cycleLength(unwindowed, m);
+  // A window every possible arrival satisfies: same candidate logic must not
+  // produce anything LONGER than the unconstrained optimum.
+  const wide = solveCircuit(nodes, {
+    durationMatrix: m, seed,
+    window: { dinnerIndex: 3, earliestMin: 0, latestMin: 1e6, departureMin: 18 * 60, dwellPerStop: 20, matrix: m },
+  });
+  assert.ok(cycleLength(wide, m) <= unconLen + 1e-9, 'non-binding window must not lengthen the tour');
+  // A BINDING window: brute force says which orders are feasible and the best
+  // feasible length; the solver must find a feasible tour within 10% of it.
+  const bf = bruteWindow(nodes, m, 3, { earliestMin: 60, latestMin: 90, departureMin: 0, dwellPerStop: 20 });
+  assert.ok(bf.bestLen < Infinity, 'test setup: a feasible order must exist');
+  const win = solveCircuit(nodes, {
+    durationMatrix: m, seed,
+    window: { dinnerIndex: 3, earliestMin: 60, latestMin: 90, departureMin: 0, dwellPerStop: 20, matrix: m },
+  });
+  assert.deepStrictEqual([...win].sort((a, b) => a - b), [0, 1, 2, 3, 4, 5], 'valid permutation, depot first');
+  assert.strictEqual(win[0], 0, 'depot first');
+  // Dinner arrival for the returned order (legs + dwell, as the simulation does).
+  let t = 0;
+  let arr = null;
+  for (let i = 1; i < win.length; i++) {
+    t += m[win[i - 1]][win[i]] / 60;
+    if (win[i] === 3) { arr = t; break; }
+    t += 20;
+  }
+  assert.ok(arr >= 60 && arr <= 90, `dinner must land in the window, got ${arr}`);
+  assert.ok(cycleLength(win, m) <= bf.bestLen * 1.10 + 1e-9,
+    `windowed tour too far from the best feasible one: ${cycleLength(win, m)} vs ${bf.bestLen}`);
+});
+ok('infeasible window: returns a valid tour closest to the window (caller flags WHY)', () => {
+  const m = [
+    [0, 93, 34, 23, 9, 24],
+    [51, 0, 8, 98, 63, 70],
+    [77, 37, 0, 74, 88, 53],
+    [75, 43, 50, 0, 74, 94],
+    [98, 48, 35, 79, 0, 27],
+    [76, 53, 35, 46, 2, 0],
+  ];
+  const nodes = m.map((_, i) => ({ lat: 0, lng: i }));
+  // A window no order can reach: departure 0, dwell 20 → arrivals are coarse.
+  const win = { dinnerIndex: 3, earliestMin: 1e5, latestMin: 1e5 + 1, departureMin: 0, dwellPerStop: 20, matrix: m };
+  const order = solveCircuit(nodes, { durationMatrix: m, seed: nodes.map((_, i) => i), window: win });
+  assert.deepStrictEqual([...order].sort((a, b) => a - b), [0, 1, 2, 3, 4, 5], 'valid permutation');
+  assert.strictEqual(order[0], 0, 'depot first');
+  const bf = bruteWindow(nodes, m, 3, win);
+  // The returned tour's violation must be no worse than the brute-force best
+  // by more than the repair heuristic's slack — and definitely finite.
+  let t = 0;
+  let arr = null;
+  for (let i = 1; i < order.length; i++) {
+    t += m[order[i - 1]][order[i]] / 60;
+    if (order[i] === 3) { arr = t; break; }
+    t += 20;
+  }
+  const v = arr < win.earliestMin ? win.earliestMin - arr : arr - win.latestMin;
+  assert.ok(Number.isFinite(v), 'violation must be finite');
+  assert.ok(v <= bf.minViolation * 2 + 10, `closest-to-feasible too far off: ${v} vs best ${bf.minViolation}`);
+});
+
+console.log('simulateRoute (dwell-inclusive, windowed v0.4.1):');
 ok('arrivals, dwells, closing leg home, slack — all exact on a 10-min matrix', () => {
   const nodes = [
     { lat: 0, lng: 0 }, { lat: 0, lng: 1 }, { lat: 0, lng: 2 }, { lat: 0, lng: 3 },
@@ -495,7 +611,7 @@ ok('arrivals, dwells, closing leg home, slack — all exact on a 10-min matrix',
   ];
   const sim = simulateRoute(nodes, [0, 1, 2, 3], {
     matrix: m, dwellPerStop: 20, dwellDinner: 90, dinnerIndex: 3,
-    startMinutes: 18 * 60, targetMinutes: 21 * 60,
+    startMinutes: 18 * 60, window: { earliestMin: 18 * 60, latestMin: 21 * 60 },
   });
   // depart 18:00 → 18:10 (+20 dwell) → 18:40 (+20 dwell) → 19:10 dinner (+90)
   assert.deepStrictEqual(sim.arrivalsMin, [18 * 60 + 10, 18 * 60 + 40, 19 * 60 + 10]);
@@ -507,7 +623,23 @@ ok('arrivals, dwells, closing leg home, slack — all exact on a 10-min matrix',
   assert.strictEqual(sim.endMin, 21 * 60 + 10, 'back at the depot at 21:10');
   assert.strictEqual(sim.fallbackLegs, 0);
 });
-ok('hard deadline: late arrival is INFEASIBLE, never silently feasible', () => {
+ok('start dwell: the crawl departs at start target + dwell, and the dwell counts', () => {
+  const nodes = [{ lat: 0, lng: 0 }, { lat: 0, lng: 1 }, { lat: 0, lng: 2 }, { lat: 0, lng: 3 }];
+  const m = [
+    [0, 600, 1200, 1800], [600, 0, 600, 1200],
+    [1200, 600, 0, 600], [1800, 1200, 600, 0],
+  ];
+  // Start target 18:00 + 45 min dwell → depart 18:45 → dinner lands 19:55.
+  const sim = simulateRoute(nodes, [0, 1, 2, 3], {
+    matrix: m, dwellPerStop: 20, dwellDinner: 90, dinnerIndex: 3,
+    startMinutes: 18 * 60, dwellStart: 45,
+    window: { earliestMin: 19 * 60, latestMin: 20 * 60 },
+  });
+  assert.strictEqual(sim.dinnerArrivalMin, 19 * 60 + 55, 'depart 18:45, +70 min of travel/dwell');
+  assert.strictEqual(sim.totalDwellMin, 45 + 20 + 20 + 90, 'start dwell counts toward total');
+  assert.strictEqual(sim.feasible, true);
+});
+ok('hard window: late arrival is INFEASIBLE, never silently feasible', () => {
   const nodes = [{ lat: 0, lng: 0 }, { lat: 0, lng: 1 }, { lat: 0, lng: 2 }, { lat: 0, lng: 3 }];
   const m = [
     [0, 600, 1200, 1800], [600, 0, 600, 1200],
@@ -515,22 +647,35 @@ ok('hard deadline: late arrival is INFEASIBLE, never silently feasible', () => {
   ];
   const sim = simulateRoute(nodes, [0, 1, 2, 3], {
     matrix: m, dwellPerStop: 20, dwellDinner: 90, dinnerIndex: 3,
-    startMinutes: 18 * 60, targetMinutes: 19 * 60, // dinner lands 19:10
+    startMinutes: 18 * 60, window: { earliestMin: 18 * 60, latestMin: 19 * 60 }, // dinner lands 19:10
   });
   assert.strictEqual(sim.feasible, false);
   assert.strictEqual(sim.slackMin, -10, '10 min late');
 });
-ok('midnight wrap: a target behind the start is read as the next day', () => {
+ok('hard window: too-EARLY arrival is INFEASIBLE too (fixed-mode [T-30, T])', () => {
   const nodes = [{ lat: 0, lng: 0 }, { lat: 0, lng: 1 }, { lat: 0, lng: 2 }, { lat: 0, lng: 3 }];
   const m = [
     [0, 600, 1200, 1800], [600, 0, 600, 1200],
     [1200, 600, 0, 600], [1800, 1200, 600, 0],
   ];
-  // depart 23:00, dinner lands 00:10 next day; target 00:30 → on time.
-  // Without the wrap (target read as 00:30 SAME day) it would be infeasible.
+  // Dinner lands 19:10 but the window opens at 20:00 (e.g. T=20:30, T-30=20:00).
   const sim = simulateRoute(nodes, [0, 1, 2, 3], {
     matrix: m, dwellPerStop: 20, dwellDinner: 90, dinnerIndex: 3,
-    startMinutes: 23 * 60, targetMinutes: 30,
+    startMinutes: 18 * 60, window: { earliestMin: 20 * 60, latestMin: 20 * 60 + 30 },
+  });
+  assert.strictEqual(sim.feasible, false, 'arriving before the window opens is infeasible');
+});
+ok('midnight wrap: a latest bound behind the start is read as the next day', () => {
+  const nodes = [{ lat: 0, lng: 0 }, { lat: 0, lng: 1 }, { lat: 0, lng: 2 }, { lat: 0, lng: 3 }];
+  const m = [
+    [0, 600, 1200, 1800], [600, 0, 600, 1200],
+    [1200, 600, 0, 600], [1800, 1200, 600, 0],
+  ];
+  // depart 23:00, dinner lands 00:10 next day; latest 00:30 → on time.
+  // Without the wrap (latest read as 00:30 SAME day) it would be infeasible.
+  const sim = simulateRoute(nodes, [0, 1, 2, 3], {
+    matrix: m, dwellPerStop: 20, dwellDinner: 90, dinnerIndex: 3,
+    startMinutes: 23 * 60, window: { earliestMin: 0, latestMin: 30 },
   });
   assert.strictEqual(sim.dinnerArrivalMin, 24 * 60 + 10);
   assert.strictEqual(sim.feasible, true);
@@ -541,21 +686,43 @@ ok('unroutable matrix cells fall back to crow and are counted', () => {
   const m = [[0, null, 600], [null, 0, 600], [600, 600, 0]];
   const sim = simulateRoute(nodes, [0, 1, 2], {
     matrix: m, dwellPerStop: 20, dwellDinner: 90, dinnerIndex: 2,
-    startMinutes: 0, targetMinutes: null,
+    startMinutes: 0, window: null,
   });
   assert.strictEqual(sim.fallbackLegs, 1, 'the null 0→1 leg fell back');
   const crowMin = (haversine(nodes[0], nodes[1]) / 5) * 60; // walking 5 km/h
   assert.ok(Math.abs(sim.arrivalsMin[0] - crowMin) < 1, `got ${sim.arrivalsMin[0]} want ~${crowMin}`);
-  assert.strictEqual(sim.feasible, true, 'no target set → never infeasible');
+  assert.strictEqual(sim.feasible, true, 'no window set → never infeasible');
 });
 
-console.log('store.js: v0.4 start point + dinner migration');
-ok('startPoint: valid kept, garbage → null', () => {
+console.log('store.js: v0.4.1 start point (with pub role) + dinner + start plan migration');
+ok('startPoint: valid kept (with poiId), garbage → null', () => {
   assert.deepStrictEqual(migratePersisted({ startPoint: { lat: 51.5, lng: -0.1 } }).startPoint,
-    { lat: 51.5, lng: -0.1 });
+    { lat: 51.5, lng: -0.1, poiId: null });
+  assert.deepStrictEqual(
+    migratePersisted({ pois: [{ id: 'a', lat: 0, lng: 0 }], startPoint: { lat: 51.5, lng: -0.1, poiId: 'a' } }).startPoint,
+    { lat: 51.5, lng: -0.1, poiId: 'a' }, 'a known pub role survives');
+  assert.strictEqual(
+    migratePersisted({ pois: [], startPoint: { lat: 51.5, lng: -0.1, poiId: 'zzz' } }).startPoint.poiId,
+    null, 'an unknown pub role is dropped, the point stays');
   assert.strictEqual(migratePersisted({ startPoint: { lat: 999, lng: 0 } }).startPoint, null);
   assert.strictEqual(migratePersisted({ startPoint: 'here' }).startPoint, null);
   assert.strictEqual(migratePersisted({}).startPoint, null);
+});
+ok('startPlan: legacy crawl-start time (dinner.startTime) is absorbed; dwell validated', () => {
+  const out = migratePersisted({ routeIds: [], dinner: { poiId: null, point: { lat: 1, lng: 1 }, startTime: '19:30' } });
+  assert.strictEqual(out.startPlan.targetTime, '19:30', 'legacy start time moves to the start plan');
+  assert.strictEqual(out.startPlan.dwell, 0);
+  const bad = migratePersisted({ routeIds: [], startPlan: { targetTime: 'noon', dwell: -5 } });
+  assert.strictEqual(bad.startPlan.targetTime, null);
+  assert.strictEqual(bad.startPlan.dwell, 0);
+  // A saved startPlan target wins over a legacy dinner.startTime.
+  const both = migratePersisted({
+    routeIds: [],
+    startPlan: { targetTime: '20:00', dwell: 15 },
+    dinner: { poiId: null, point: { lat: 1, lng: 1 }, startTime: '19:30' },
+  });
+  assert.strictEqual(both.startPlan.targetTime, '20:00');
+  assert.strictEqual(both.startPlan.dwell, 15);
 });
 ok('dinner: POI reservation survives, unknown pub dropped, stop re-attached to the route', () => {
   const out = migratePersisted({
@@ -565,6 +732,7 @@ ok('dinner: POI reservation survives, unknown pub dropped, stop re-attached to t
   });
   assert.strictEqual(out.dinner.poiId, 'a');
   assert.strictEqual(out.dinner.targetTime, '20:00');
+  assert.strictEqual(out.dinner.timeMode, 'fixed', 'missing mode → fixed');
   assert.strictEqual(out.dinner.dwellPerStop, 25);
   assert.strictEqual(out.dinner.dwellDinner, 120);
   assert.deepStrictEqual(out.routeIds, ['a'], 'dinner stop re-attached');
@@ -580,20 +748,29 @@ ok('dinner: garbage fields → defaults; hand-picked point kept; time strings va
     },
   });
   assert.strictEqual(out.dinner.targetTime, null);
-  assert.strictEqual(out.dinner.startTime, null);
+  assert.strictEqual(out.startPlan.targetTime, null, 'garbage legacy start time → null');
   assert.strictEqual(out.dinner.dwellPerStop, 20, 'out-of-range dwell → default');
   assert.strictEqual(out.dinner.dwellDinner, 90);
   assert.deepStrictEqual(out.dinner.point, { lat: 51.5, lng: -0.1 });
   assert.deepStrictEqual(out.routeIds, ['@dinner']);
   assert.strictEqual(migratePersisted({ routeIds: [], dinner: 'garbage' }).dinner, null);
+  // range mode + range bounds survive migration
+  const ranged = migratePersisted({
+    routeIds: [],
+    dinner: { poiId: null, point: { lat: 1, lng: 1 }, timeMode: 'range', rangeStart: '20:00', rangeEnd: '22:30' },
+  });
+  assert.strictEqual(ranged.dinner.timeMode, 'range');
+  assert.strictEqual(ranged.dinner.rangeStart, '20:00');
+  assert.strictEqual(ranged.dinner.rangeEnd, '22:30');
 });
 ok('setDinner adds/moves the stop; removeDinner cancels even on a starred pub', () => {
   clearAll();
   state.pois = [{ id: 'a', lat: 0, lng: 0 }, { id: 'b', lat: 1, lng: 1 }];
-  setDinner('a', null);
+  assert.strictEqual(setDinner('a', null), true, 'success must return true (callers test it)');
   assert.deepStrictEqual(state.routeIds, ['a']);
   assert.strictEqual(state.dinner.dwellPerStop, 20, 'defaults');
   assert.strictEqual(state.dinner.dwellDinner, 90);
+  assert.strictEqual(setDinner('b', null), true, 'switching spot also returns true');
   setDinner('b', null); // switching spot: old stop out, new in
   assert.deepStrictEqual(state.routeIds, ['b']);
   assert.ok(isDinnerStopId('b') && !isDinnerStopId('a'));
@@ -620,6 +797,66 @@ ok('setDinner adds/moves the stop; removeDinner cancels even on a starred pub', 
   removeFromRoute('a');
   assert.strictEqual(state.dinner, null);
   assert.deepStrictEqual(state.routeIds, []);
+});
+
+console.log('store.js: v0.4.1 pool exclusion + one pub, one role + start plan');
+ok('start pub leaves the visitable pool; removing the role returns it', () => {
+  clearAll();
+  state.pois = [{ id: 'a', lat: 0, lng: 0 }, { id: 'b', lat: 1, lng: 1 }];
+  addPubToRoute('a');
+  addPubToRoute('b');
+  assert.strictEqual(setStartPoint(0, 0, 'a'), true);
+  assert.deepStrictEqual(state.routeIds, ['b'], 'the start pub left the route');
+  assert.strictEqual(startPoiId(), 'a');
+  assert.ok(isRoleLocked('a') && !isRoleLocked('b'));
+  assert.strictEqual(addPubToRoute('a'), false, 'role-locked pub cannot rejoin the pool');
+  assert.strictEqual(clearStartPoint(), true);
+  assert.strictEqual(startPoiId(), null);
+  assert.strictEqual(addPubToRoute('a'), true, 'removing the role returns it to the pool');
+});
+ok('one pub, one role: start and dinner refuse each other', () => {
+  clearAll();
+  state.pois = [{ id: 'a', lat: 0, lng: 0 }];
+  setDinner('a', null);
+  assert.strictEqual(setStartPoint(0, 0, 'a'), false, 'the dinner pub cannot become the start');
+  assert.strictEqual(state.startPoint, null);
+  clearAll();
+  state.pois = [{ id: 'a', lat: 0, lng: 0 }];
+  setStartPoint(0, 0, 'a');
+  assert.strictEqual(setDinner('a', null), false, 'the start pub cannot become dinner');
+  assert.strictEqual(state.dinner, null);
+});
+ok('a starred pub serves via its role; the star survives and protects it again', () => {
+  clearAll();
+  state.pois = [{ id: 'a', lat: 0, lng: 0 }];
+  state.starredIds = ['a'];
+  addPubToRoute('a');
+  setDinner('a', null); // the star does not block the role change
+  assert.deepStrictEqual(state.routeIds, ['a'], 'starred pub serves as dinner via its role');
+  assert.ok(state.starredIds.includes('a'), 'the star survives the role change');
+  removeDinner();
+  assert.ok(state.starredIds.includes('a'));
+  assert.strictEqual(addPubToRoute('a'), true, 'back in the pool');
+  assert.strictEqual(removeFromRoute('a'), false, 'and the star protects it again');
+});
+ok('setDinner keeps time settings across re-placing; start plan patches partially', () => {
+  clearAll();
+  state.pois = [{ id: 'a', lat: 0, lng: 0 }, { id: 'b', lat: 1, lng: 1 }];
+  setDinner('a', null);
+  state.dinner.timeMode = 'range';
+  state.dinner.targetTime = '20:00';
+  state.dinner.rangeStart = '19:30';
+  state.dinner.rangeEnd = '22:00';
+  setDinner('b', null); // re-place the spot: time/dwell settings survive
+  assert.strictEqual(state.dinner.timeMode, 'range');
+  assert.strictEqual(state.dinner.targetTime, '20:00');
+  assert.strictEqual(state.dinner.rangeStart, '19:30');
+  assert.strictEqual(state.dinner.rangeEnd, '22:00');
+  setStartPlan({ targetTime: '18:00', dwell: 30 });
+  assert.deepStrictEqual(state.startPlan, { targetTime: '18:00', dwell: 30 });
+  setStartPlan({ dwell: 0 });
+  assert.strictEqual(state.startPlan.targetTime, '18:00', 'patches are partial');
+  assert.strictEqual(state.startPlan.dwell, 0);
 });
 
 console.log('oncrawl.js: display re-rooting (bug A) + dinner pseudo-stop');
