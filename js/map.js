@@ -197,50 +197,88 @@ function pubIcon(num, cls) {
 /**
  * Render pub markers.
  * opts: { routeIds:[], visitedIds:[], starredIds:[], highlightNextId,
- *         dinnerId, onClick(pub) }
+ *         dinnerId, startId, onClick(pub), onRoleAction(pub, role) }
  * Starred pubs get a red marker (number badge kept) and win over every other
  * class; out-of-route pubs stay dim by default. The pub whose id matches
- * `dinnerId` gets the distinctive "D" reservation marker instead (no click
- * toggle — the reservation is managed from the dinner card).
+ * `dinnerId` gets the distinctive "D" reservation marker (no candidacy
+ * toggle — the reservation is managed from the dinner card). Every popup
+ * carries the v0.4.3 role buttons (▶️ start / 🍽️ dinner), dispatched through
+ * onRoleAction — the same role-assignment path as the list pickers.
  */
 export function renderPois(pois, opts = {}) {
   layers.pois.clearLayers();
-  const { routeIds = [], visitedIds = [], starredIds = [], highlightNextId = null, dinnerId = null, onClick } = opts;
+  const {
+    routeIds = [], visitedIds = [], starredIds = [], highlightNextId = null,
+    dinnerId = null, startId = null, onClick, onRoleAction,
+  } = opts;
   const routeIndex = new Map(routeIds.map((id, i) => [id, i + 1]));
   const visited = new Set(visitedIds);
   const starred = new Set(starredIds);
   for (const pub of pois) {
-    if (dinnerId && pub.id === dinnerId) {
-      const marker = L.marker([pub.lat, pub.lng], {
+    const isDinner = !!(dinnerId && pub.id === dinnerId);
+    const isStart = !!(startId && pub.id === startId);
+    let marker;
+    if (isDinner) {
+      marker = L.marker([pub.lat, pub.lng], {
         icon: specialIcon('D', 'dinner'),
         zIndexOffset: 1100,
       });
       marker.bindTooltip('Dinner reservation');
-      if (onClick) marker.on('click', () => onClick(pub));
-      marker.addTo(layers.pois);
-      continue;
+    } else {
+      const num = routeIndex.get(pub.id);
+      let cls = '';
+      if (starred.has(pub.id)) cls = 'starred';
+      else if (num != null) cls = 'on-route';
+      else if (visited.has(pub.id)) cls = 'visited';
+      marker = L.marker([pub.lat, pub.lng], {
+        icon: pubIcon(num, cls),
+        zIndexOffset: num != null ? 1000 : 0,
+      });
     }
-    const num = routeIndex.get(pub.id);
-    let cls = '';
-    if (starred.has(pub.id)) cls = 'starred';
-    else if (num != null) cls = 'on-route';
-    else if (visited.has(pub.id)) cls = 'visited';
-    markerFor(pub, num, cls, onClick);
+    marker.bindPopup(pubPopupHtml(pub, { isStart, isDinner }));
+    bindRoleButtons(marker, pub, onRoleAction);
+    if (onClick) marker.on('click', () => onClick(pub));
+    marker.addTo(layers.pois);
   }
 }
 
-function markerFor(pub, num, cls, onClick) {
-  const marker = L.marker([pub.lat, pub.lng], {
-    icon: pubIcon(num, cls),
-    zIndexOffset: num != null ? 1000 : 0,
-  });
+/**
+ * Pub popup HTML: name, amenity badge, opening hours — plus the v0.4.3 role
+ * buttons: ▶️ set/clear as start, 🍽️ set/clear as dinner. A pure string
+ * builder so tests can assert the markup without Leaflet. A role the pub
+ * already holds shows active (aria-pressed); tapping it clears the role.
+ */
+export function pubPopupHtml(pub, { isStart = false, isDinner = false } = {}) {
   const label = pub.name || 'Unnamed ' + (pub.amenity || 'pub');
-  let popup = `<strong>${escapeHtml(label)}</strong>`;
-  if (pub.amenity) popup += `<br><span class="popup-badge">${pub.amenity}</span>`;
-  if (pub.openingHours) popup += `<br><span class="popup-hours">${escapeHtml(pub.openingHours)}</span>`;
-  marker.bindPopup(popup);
-  marker.on('click', () => { if (onClick) onClick(pub); });
-  marker.addTo(layers.pois);
+  let html = `<strong>${escapeHtml(label)}</strong>`;
+  if (pub.amenity) html += `<br><span class="popup-badge">${escapeHtml(pub.amenity)}</span>`;
+  if (pub.openingHours) html += `<br><span class="popup-hours">${escapeHtml(pub.openingHours)}</span>`;
+  const btn = (role, emoji, held, title) =>
+    `<button type="button" class="popup-role-btn${held ? ' is-active' : ''}" data-role="${role}"` +
+    ` title="${title}" aria-label="${title}" aria-pressed="${held}">${emoji}</button>`;
+  return html + '<div class="popup-roles">'
+    + btn('start', '▶️', isStart, isStart ? 'Clear start point' : 'Set as start point')
+    + btn('dinner', '🍽️', isDinner, isDinner ? 'Clear dinner reservation' : 'Set as dinner reservation')
+    + '</div>';
+}
+
+// Wire the popup's role buttons (v0.4.3). The popup DOM only exists after the
+// first open, so bind on popupopen; the flag keeps re-opens from stacking
+// duplicate listeners on the same element. stopPropagation keeps the tap off
+// the map beneath (map clicks drive place-mode / draft drawing).
+function bindRoleButtons(marker, pub, onRoleAction) {
+  marker.on('popupopen', () => {
+    const el = marker.getPopup().getElement();
+    if (!el || el.dataset.rolesBound) return;
+    el.dataset.rolesBound = '1';
+    el.querySelectorAll('[data-role]').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (onRoleAction) onRoleAction(pub, btn.dataset.role);
+      });
+    });
+  });
 }
 
 function escapeHtml(s) {

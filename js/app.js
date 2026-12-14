@@ -189,6 +189,27 @@ $('#dinner-poi').addEventListener('change', (e) => {
   save();
   render();
 });
+// v0.4.3: the map popup's role buttons (▶️ / 🍽️ — wired in map.js) take the
+// SAME role-assignment path as the list pickers above: same guards, same
+// flash feedback, same pool exclusion. A role the pub already holds acts as
+// clear (toggle off), matching the star toggle pattern.
+function popupRoleAction(pub, role) {
+  if (role === 'start') {
+    if (startPoiId() === pub.id) {
+      clearStartPoint();
+    } else if (!setStartPoint(pub.lat, pub.lng, pub.id)) {
+      flashHint('That pub is already the dinner spot — one pub, one role.');
+    }
+  } else if (role === 'dinner') {
+    if (isDinnerStopId(pub.id)) {
+      removeDinner();
+    } else if (!setDinner(pub.id, null)) {
+      flashHint('That pub is already the start point — one pub, one role.');
+    }
+  }
+  save();
+  render();
+}
 $('#dinner-target-time').addEventListener('change', (e) => {
   if (!state.dinner) return;
   state.dinner.targetTime = e.target.value || null;
@@ -1078,12 +1099,17 @@ function renderPlanner() {
   // map markers — ALL found POIs; out-of-tour stay dimmed
   const routeIds = route.map((p) => p.id);
   const dinnerId = state.dinner ? (state.dinner.poiId || DINNER_ID) : null;
-  const key = `planner|${routeIds.join(',')}|${state.starredIds.join(',')}|${state.pois.length}|${dinnerId || ''}`;
+  const startId = startPoiId();
+  // startId/dinnerId in the key: the popup's active role buttons must refresh
+  // when a role is set or cleared (v0.4.3).
+  const key = `planner|${routeIds.join(',')}|${state.starredIds.join(',')}|${state.pois.length}|${dinnerId || ''}|${startId || ''}`;
   if (key !== markerKey) {
     renderPois(state.pois, {
       routeIds,
       starredIds: state.starredIds,
       dinnerId,
+      startId,
+      onRoleAction: popupRoleAction,
       onClick: (pub) => {
         // Marker click toggles CANDIDACY (v0.4.2 OP planner): tap a candidate
         // to exclude it from the next Plan tour, tap an excluded pub to
@@ -1658,14 +1684,20 @@ function renderOncrawl() {
   // map — ALL found POIs in both modes; out-of-route dimmed, nothing hidden.
   // Marker numbers follow the re-rooted display order (bug A).
   const routeIds = displayRoute.map((p) => p.id);
-  const key = `oncrawl|${routeIds.join(',')}|${state.visitedIds.join(',')}|${state.starredIds.join(',')}|${vm.nextHop?.id || ''}`;
+  const dinnerId = state.dinner ? (state.dinner.poiId || DINNER_ID) : null;
+  const startId = startPoiId();
+  // dinnerId/startId in the key: the popup's active role buttons + the D
+  // marker must refresh when a role is set or cleared from the popup (v0.4.3).
+  const key = `oncrawl|${routeIds.join(',')}|${state.visitedIds.join(',')}|${state.starredIds.join(',')}|${vm.nextHop?.id || ''}|${dinnerId || ''}|${startId || ''}`;
   if (key !== markerKey) {
     renderPois(state.pois, {
       routeIds,
       visitedIds: state.visitedIds,
       starredIds: state.starredIds,
       highlightNextId: vm.nextHop?.id || null,
-      dinnerId: state.dinner ? (state.dinner.poiId || DINNER_ID) : null,
+      dinnerId,
+      startId,
+      onRoleAction: popupRoleAction,
       onClick: (pub) => {
         if (placeMode) {
           setPositionManual(pub.lat, pub.lng, pub.id); // snap position to the pub

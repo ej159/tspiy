@@ -17,6 +17,7 @@ import {
   setStartPoint, clearStartPoint, setStartPlan, startPoiId, isRoleLocked,
 } from '../js/store.js';
 import { computeOncrawl, routeOrderFrom, dinnerSlack } from '../js/oncrawl.js';
+import { pubPopupHtml } from '../js/map.js'; // pure popup builder — node-safe (no top-level Leaflet use)
 
 let passed = 0;
 function ok(name, fn) {
@@ -869,6 +870,70 @@ ok('setEndTime: valid HH:MM kept, garbage → null (midnight default), no stale 
   setEndTime('');
   assert.strictEqual(state.endTime, null);
   assert.strictEqual(state.routeSolved, true, 'time edits never mark the tour stale');
+});
+
+console.log('map.js: v0.4.3 pub popup role buttons (▶️ start / 🍽️ dinner)');
+
+const POPUP_PUB = { id: 'pp', lat: 51.5, lng: -0.1, name: 'The Popup', amenity: 'public_house' };
+
+ok('popup markup carries the ▶️/🍽️ role buttons', () => {
+  const html = pubPopupHtml(POPUP_PUB, {});
+  assert.match(html, /data-role="start"[^>]*>▶️<\/button>/);
+  assert.match(html, /data-role="dinner"[^>]*>🍽️<\/button>/);
+  assert.ok(!html.includes('is-active'), 'no role held → no active button');
+  assert.ok(html.includes('The Popup'), 'the pub name leads the popup');
+});
+
+ok('popup markup reflects held roles: active + acts as clear', () => {
+  const html = pubPopupHtml(POPUP_PUB, { isStart: true, isDinner: true });
+  const startBtn = html.match(/<button[^>]*data-role="start"[^>]*>/)[0];
+  const dinnerBtn = html.match(/<button[^>]*data-role="dinner"[^>]*>/)[0];
+  assert.ok(startBtn.includes('is-active') && startBtn.includes('aria-pressed="true"'));
+  assert.ok(dinnerBtn.includes('is-active') && dinnerBtn.includes('aria-pressed="true"'));
+  assert.ok(startBtn.includes('Clear start point'), 'held role → the button clears it');
+});
+
+ok('popup role path == list-picker path: set start from the pub id, toggle off', () => {
+  clearAll();
+  state.pois = [{ id: 'a', lat: 51.5, lng: -0.1 }, { id: 'b', lat: 51.51, lng: -0.1 }];
+  state.routeIds = ['a', 'b'];
+  state.routeSolved = true;
+  const a = state.pois[0];
+  // The popup button (app.js popupRoleAction) calls exactly this — the same
+  // invocation the #start-poi list picker makes.
+  assert.strictEqual(setStartPoint(a.lat, a.lng, a.id), true);
+  assert.strictEqual(startPoiId(), 'a');
+  assert.deepStrictEqual(state.routeIds, ['b'], 'pool exclusion, same as the picker');
+  assert.strictEqual(state.routeSolved, false, 'the tour went stale, same as the picker');
+  // Held role: the popup takes the clear branch (toggle off).
+  assert.strictEqual(clearStartPoint(), true);
+  assert.strictEqual(startPoiId(), null);
+  assert.ok(!isRoleLocked('a'), 'removing the role returns the pub to the pool');
+});
+
+ok('popup 🍽️ on the start pub is refused; 🍽️ on the dinner pub toggles off', () => {
+  clearAll();
+  state.pois = [{ id: 'a', lat: 0, lng: 0 }, { id: 'b', lat: 1, lng: 1 }];
+  setStartPoint(0, 0, 'a');
+  // popupRoleAction's dinner branch: setDinner(pub.id, null) — refused by the
+  // one-pub-one-role guard, dinner untouched.
+  assert.strictEqual(setDinner('a', null), false);
+  assert.strictEqual(state.dinner, null);
+  assert.strictEqual(setDinner('b', null), true);
+  assert.ok(isDinnerStopId('b'));
+  // Held role: the popup takes the clear branch.
+  assert.strictEqual(removeDinner(), true);
+  assert.strictEqual(state.dinner, null);
+  assert.ok(!isRoleLocked('b'), 'the dinner pub returns to the pool');
+});
+
+ok('starred pub set from the popup keeps its star (v0.4.1 locked)', () => {
+  clearAll();
+  state.pois = [{ id: 'a', lat: 0, lng: 0 }];
+  toggleStar('a');
+  assert.strictEqual(setStartPoint(0, 0, 'a'), true, 'the star does not block the role');
+  assert.ok(state.starredIds.includes('a'), 'the star survives the role change');
+  assert.strictEqual(startPoiId(), 'a', 'the pub serves via its role');
 });
 
 console.log('oncrawl.js: display re-rooting (bug A) + dinner pseudo-stop');

@@ -13,6 +13,12 @@ re-solves behind your back.
 No build step: vanilla ES modules + [Leaflet 1.9.4](https://leafletjs.com/) from a
 pinned CDN. Installable as a PWA.
 
+## v0.4.3: set start/dinner from the map popup
+
+Tap a found pub's popup and press **▶️** to make it the start point or **🍽️**
+to make it the dinner reservation — the same role-assignment path as the list
+pickers (one pub, one role; a held role shows active and taps to clear).
+
 ## v0.4.2: orienteering tour planner
 
 The planner now **selects** the night, not just orders it. **Plan tour** picks
