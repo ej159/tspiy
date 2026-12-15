@@ -309,6 +309,13 @@ main {
 .stop-tag { font-size: 12px; color: var(--muted); }
 .next-name .route-num { display: inline-flex; vertical-align: -4px; margin-right: 6px; }
 .stop-dur { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; flex: 0 0 auto; }
+/* v0.4.9 item 4: the MEASURED travel time between two consecutive visited
+   stops (next check-in − previous check-out) — a quiet separator row, only
+   shown when both timestamps exist. */
+.travel-sep {
+  color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums;
+  padding: 2px 0 2px 26px; opacity: 0.85;
+}
 
 /* v0.4.8: the location box — ONE state at a time: green Current Location
    XOR blue Selected Location. The check-in row carries the live dwell timer;
@@ -341,7 +348,8 @@ main {
 .hint.warn { color: var(--amber); }
 
 /* v0.4.8: crawl settings — the minimal surface (a <details> in the route
-   card): GPS auto check-in, stay-alarm minutes, default planned dwell. */
+   card): GPS auto check-in, stay-alarm minutes. (v0.4.9: the "planned dwell"
+   input is gone — the check-in countdown reads the start card's Per stop.) */
 #crawl-settings { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 6px; }
 #crawl-settings summary { cursor: pointer; color: var(--muted); font-size: 13px; }
 #crawl-settings .switch-row { display: flex; align-items: center; gap: 8px; margin: 8px 0 2px; font-size: 13px; }

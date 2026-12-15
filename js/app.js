@@ -8,9 +8,9 @@
 import {
   state, save, load, clearAll, pubById,
   isStarred, toggleStar, includePub, excludePub, moveToFront, markRouteStale,
-  DINNER_ID, START_ID, DEFAULT_DWELL_START, DEFAULT_DWELL_PER_STOP, DEFAULT_DWELL_DINNER,
+  DINNER_ID, START_ID, DEFAULT_DWELL_START, DEFAULT_DWELL_DINNER,
   setStartPoint, clearStartPoint, setStartPlan, setEndTime, setDinner, removeDinner,
-  isDinnerStopId, isRoleLocked, startPoiId,
+  isDinnerStopId, isRoleLocked, startPoiId, planFindMessage,
 } from './store.js';
 import { findPubs } from './overpass.js';
 import { planRoute, planTour, simulateRoute } from './route.js';
@@ -23,6 +23,7 @@ import {
 import {
   computeOncrawl, routeOrderFrom, skipPub, unskipPub, dinnerSlack,
   checkInStop, checkOutStop, unvisit, shouldAutoCheckin, travelAlarm,
+  stayTimerText, travelTimerText, travelBetweenLog,
 } from './oncrawl.js';
 import {
   initMap, setDraft, clearDraft, showArea, renderPois, renderRoute, renderSpecial,
@@ -233,15 +234,18 @@ $('#dinner-range-end').addEventListener('change', (e) => {
   save();
   renderDinnerCard();
 });
+// v0.4.9 item 2: "Per stop" — THE per-stop dwell. It lives at the bottom of
+// the start card now (one input, one source: state.dwellPerStop) and is BOTH
+// the plan's budget dwell AND the check-in countdown's planned time. The
+// dinner card no longer owns it (it was dinner-only, editable only with a
+// reservation — now always visible and always the same value everywhere).
 $('#dwell-stop-slider').addEventListener('input', (e) => {
-  if (!state.dinner) return;
-  state.dinner.dwellPerStop = Number(e.target.value);
+  state.dwellPerStop = Number(e.target.value);
   save();
-  renderDinnerCard();
+  renderStartCard();
 });
 $('#dwell-stop-num').addEventListener('change', (e) => {
-  if (!state.dinner) return;
-  state.dinner.dwellPerStop = clampDwell(Number(e.target.value));
+  state.dwellPerStop = clampDwell(Number(e.target.value));
   save();
   render();
 });
@@ -258,9 +262,10 @@ $('#dwell-dinner-num').addEventListener('change', (e) => {
   render();
 });
 
-// v0.4.8: crawl settings — the minimal surface (GPS auto check-in, stay
-// alarm threshold, default planned dwell). No framework: three controls,
-// clamped inline, persisted with the rest of the state.
+// v0.4.8: crawl settings — the minimal surface (GPS auto check-in, stay alarm
+// threshold). No framework: clamped inline, persisted with the rest of the
+// state. v0.4.9: the "Planned dwell" input is GONE from here — the check-in
+// countdown reads state.dwellPerStop (the start card's "Per stop" input).
 $('#set-autocheckin').addEventListener('change', (e) => {
   state.crawlSettings.autoCheckin = e.target.checked;
   save();
@@ -268,12 +273,6 @@ $('#set-autocheckin').addEventListener('change', (e) => {
 $('#set-stayalarm').addEventListener('change', (e) => {
   const n = Number(e.target.value);
   state.crawlSettings.stayAlarmMin = Number.isFinite(n) ? Math.min(60, Math.max(1, Math.round(n))) : 5;
-  save();
-  render();
-});
-$('#set-dwell').addEventListener('change', (e) => {
-  const n = Number(e.target.value);
-  state.crawlSettings.dwellMin = Number.isFinite(n) ? Math.min(600, Math.max(5, Math.round(n))) : 45;
   save();
   render();
 });
@@ -296,17 +295,27 @@ if ('serviceWorker' in navigator) {
 
 // v0.4.8: the dwell timer ticks live while a stay is open (countdown +
 // elapsed; the "drink up" alarm class flips when the threshold is crossed).
-// The LATE alarm is time-triggered too: with a manual (frozen) position
-// nothing else re-renders, so the tick fires ONE render when the travel
-// deadline crosses unmet (the flag stops per-second re-renders; any user
-// action re-renders anyway).
+// v0.4.9: the travel-leg timer ticks the same way while no stay is open
+// (elapsed since check-out + the planned-leg countdown). The LATE alarm is
+// time-triggered too: with a manual (frozen) position nothing else
+// re-renders, so the tick fires ONE render when the travel deadline crosses
+// unmet (the flag stops per-second re-renders; any user action re-renders
+// anyway).
 let alarmFiredFor = 0;
 setInterval(() => {
   const el = document.querySelector('#checkin-timer');
   if (el && state.checkIn) {
-    const t = checkinTimerText(Date.now());
+    const t = stayTimerText(state, Date.now());
     el.textContent = (t.alarm ? '🍻 ' : '') + t.txt;
     el.classList.toggle('warn', t.alarm);
+  }
+  const tel = document.querySelector('#travel-timer');
+  if (tel && !state.checkIn && state.travelDue) {
+    const t = travelTimerText(state, Date.now());
+    if (t) {
+      tel.textContent = t.txt;
+      tel.classList.toggle('warn', t.over);
+    }
   }
   const td = state.travelDue;
   const met = td && state.checkIn && state.checkIn.id === td.toId;
@@ -536,7 +545,7 @@ function dinnerWindow() {
     earliestMin: earliest,
     latestMin: latest,
     departureMin: departureMinutes(),
-    dwellPerStop: d.dwellPerStop,
+    dwellPerStop: state.dwellPerStop,
   };
 }
 
@@ -560,7 +569,7 @@ function simulateCurrent() {
   }
   const sim = simulateRoute(nodes, nodes.map((_, i) => i), {
     matrix,
-    dwellPerStop: d.dwellPerStop,
+    dwellPerStop: state.dwellPerStop,
     dwellDinner: d.dwellDinner,
     dinnerIndex: pinned,
     startMinutes: startTargetMinutes(),
@@ -647,6 +656,17 @@ function legStats(from, to, fromPub = null) {
     return { km, min: travelMinutes(km, 'driving'), label: 'straight-line · driving speed', mode: 'drive' };
   }
   return { km, min: travelMinutes(km, 'walking'), label: 'straight-line crow estimates', mode: 'walk' };
+}
+
+// v0.4.9 item 3: the drop suggestion's road-time source — the SAME cache the
+// rest of the app reads (legStats/routeStats): the solved set's matrix
+// projected onto the given stops, else a cached matrix for those stops
+// exactly. Null on the crow basis or when nothing is cached → the suggestion
+// stays crow (the banner says which estimate it quotes).
+function suggestionMatrixFor(pubs) {
+  if (state.solveBasis !== 'drive' || !pubs.length) return null;
+  const m = projectedMatrixFor(circuitNodes(), pubs) || cachedMatrixFor(pubs);
+  return m && m.durations ? m.durations : null;
 }
 
 // Drop route stops that fall outside the current area (after a redraw or a
@@ -850,8 +870,12 @@ function checkinTargetId() {
 // start the LATE clock for the next leg: when the planned travel time from
 // the checked-out stop to the next stop has passed unmet, the next-stop box
 // alarms (only when the leg time is known — crow or cached road times).
+// v0.4.9 item 4: travelDue also carries the leg itself (leftAt = the check-out
+// instant, min = the planned leg time), so the travel timer counts down to
+// the SAME deadline the alarm reads (one clock: at = leftAt + min).
 function doCheckOut() {
-  const closed = checkOutStop(state, Date.now());
+  const now = Date.now();
+  const closed = checkOutStop(state, now);
   if (!closed) return;
   const from = pubById(closed.id);
   const vm = computeOncrawl(state);
@@ -860,7 +884,7 @@ function doCheckOut() {
   if (from && hop) {
     const leg = legStats(from, hop, from);
     if (leg && Number.isFinite(leg.min) && leg.min > 0) {
-      state.travelDue = { toId: hop.id, at: Date.now() + leg.min * 60000 };
+      state.travelDue = { toId: hop.id, at: now + leg.min * 60000, leftAt: now, min: leg.min };
     }
   }
   save();
@@ -902,7 +926,7 @@ function planOptsFor(set, matrix) {
     // must be charged in the budget check (planTour's dinnerIndex).
     dinnerIndex: set.dinnerIdx >= 0 ? set.dinnerIdx : undefined,
     budget: { departureMin: departureMinutes(), endMin: endByMinutes() },
-    dwellPerStop: state.dinner ? state.dinner.dwellPerStop : DEFAULT_DWELL_PER_STOP,
+    dwellPerStop: state.dwellPerStop,
     dwellDinner: state.dinner ? state.dinner.dwellDinner : DEFAULT_DWELL_DINNER,
     window: win && set.dinnerIdx >= 0
       ? { ...win, dinnerIndex: set.dinnerIdx, matrix: matrix || undefined }
@@ -968,6 +992,10 @@ async function doPlanTour() {
     state.routeSolved = true;
     lastPlan = null;
   }
+  // v0.4.9 item 1: the Find-pubs status line is re-queried after EVERY plan
+  // attempt — a stale INFEASIBLE never survives a new one (success → "tour
+  // planned"; a new failure → the new reason).
+  findMessage = planFindMessage(state.pois.length, state.routeIds.length, lastPlan);
   save();
   render();
 }
@@ -1084,11 +1112,9 @@ async function doFindPubs() {
       state.routeSolved = true;
     }
     loading = false;
-    findMessage = pois.length
-      ? (lastPlan && !lastPlan.feasible
-        ? `${pois.length} pub${pois.length === 1 ? '' : 's'} found — the plan is INFEASIBLE, see the route card.`
-        : `${pois.length} pub${pois.length === 1 ? '' : 's'} found — tour planned (${state.routeIds.length} stops).`)
-      : 'No pubs found in that area. Try a bigger area.';
+    // v0.4.9 item 1: the SAME message source as doPlanTour — whatever the
+    // auto-plan just produced, the status line quotes it (never a stale one).
+    findMessage = planFindMessage(pois.length, state.routeIds.length, lastPlan);
     if (pois.length) fitPubs(pois);
     save();
   } catch (err) {
@@ -1382,7 +1408,10 @@ function renderPlanReport() {
       </details>`;
     }
   }
+  // v0.4.9 item 1: a clean success leaves nothing to report — hide the box
+  // instead of leaving an empty (or stale-looking) one behind.
   el.innerHTML = html;
+  el.hidden = !html;
 }
 
 function renderRouteSummary(route) {
@@ -1493,6 +1522,10 @@ function renderStartCard() {
   setInput($('#end-time'), state.endTime || '00:00');
   setInput($('#start-dwell-slider'), String(plan.dwell));
   setInput($('#start-dwell-num'), String(plan.dwell));
+  // v0.4.9 item 2: the "Per stop" input lives at the bottom of this card —
+  // THE per-stop dwell (the plan's budget dwell AND the check-in countdown).
+  setInput($('#dwell-stop-slider'), String(state.dwellPerStop));
+  setInput($('#dwell-stop-num'), String(state.dwellPerStop));
 
   // Departure preview: target + dwell (the simulation departs then); the
   // finish-by shows the wrapped absolute bound the tour must beat.
@@ -1569,8 +1602,8 @@ function renderDinnerCard() {
       ? 'Hard window: dinner must arrive within 30 min of the reservation — earlier or later is INFEASIBLE.'
       : 'Set a reservation time to enable the window (arrival within 30 min of it, never later).');
 
-  setInput($('#dwell-stop-slider'), String(d.dwellPerStop));
-  setInput($('#dwell-stop-num'), String(d.dwellPerStop));
+  // v0.4.9 item 2: the "Per stop" dwell input moved to the start card — the
+  // dinner card keeps only the dinner dwell.
   setInput($('#dwell-dinner-slider'), String(d.dwellDinner));
   setInput($('#dwell-dinner-num'), String(d.dwellDinner));
 
@@ -1646,7 +1679,7 @@ function dinnerLiveStatus(vm) {
     for (const p of vm.routePubs) {
       t += legStats(prev, p, prevPub).min;
       if (p.id === dinnerId) { etaMin = t; break; }
-      t += d.dwellPerStop;
+      t += state.dwellPerStop;
       prev = p;
       prevPub = pubById(p.id) || null; // a hand-picked dinner point is not a POI
     }
@@ -1684,7 +1717,9 @@ function renderDinnerStatus(vm) {
 }
 
 function renderOncrawl() {
-  const vm = computeOncrawl(state);
+  // v0.4.9 item 3: the drop suggestion may quote road times when the Drive
+  // basis has a cached matrix for the remaining stops (see suggestionMatrixFor).
+  const vm = computeOncrawl(state, { durationsFor: suggestionMatrixFor });
 
   // v0.4.8 item 5: GPS auto check-in (setting, default ON) — within ~40 m of
   // the next stop checks you in (the dwell timer starts). Setting OFF → the
@@ -1751,13 +1786,23 @@ function renderOncrawl() {
     return null;
   };
   const prev = vm.stops.filter((s) => s.done);
+  // v0.4.9 item 4: between consecutive visited stops, show the MEASURED travel
+  // time (next check-in − previous check-out) when both timestamps exist; no
+  // separator when either is missing (an open stay, a legacy visit) — never a
+  // guess. Pure helper travelBetweenLog keeps this honest.
+  const travelSep = (a, b) => {
+    const min = travelBetweenLog(state, a.pub.id, b.pub.id);
+    if (min == null) return '';
+    return `<div class="travel-sep" title="Measured travel between these stops">🚶 ${formatTime(min)} between</div>`;
+  };
   $('#prev-list').innerHTML = prev.length
-    ? prev.map((s) => {
+    ? prev.map((s, i) => {
         const stay = stayOf(s.pub.id);
         const dur = stay
           ? `<span class="stop-dur" title="Time at this stop">${formatTime((stay.out - stay.in) / 60000)}</span>`
           : '';
         return `
+    ${i > 0 ? travelSep(prev[i - 1], s) : ''}
     <div class="route-row crawl-stop done">
       <span class="route-num muted">${s.num}</span>
       ${s.dinner ? '<span class="d-badge" title="Dinner reservation">D</span>' : ''}
@@ -1781,7 +1826,6 @@ function renderOncrawl() {
   const acBox = $('#set-autocheckin');
   if (document.activeElement !== acBox) acBox.checked = state.crawlSettings.autoCheckin;
   setInput($('#set-stayalarm'), String(state.crawlSettings.stayAlarmMin));
-  setInput($('#set-dwell'), String(state.crawlSettings.dwellMin));
 
   // v0.4.2: live dinner status — late / too early / on track, with the slack.
   renderDinnerStatus(vm);
@@ -1872,13 +1916,16 @@ function renderOncrawl() {
       }).join('')
     : '<div class="hint">—</div>';
 
-  // drop suggestion (position-based crow logic, unchanged)
+  // v0.4.9 item 3: the drop suggestion — crow (straight-line) by default, or
+  // ROAD TIME when the Drive basis has a cached matrix for the remaining stops.
+  // The basis note quotes whichever estimate produced the number.
   const banner = $('#suggestion-banner');
   if (vm.suggestion && state.position) {
     const s = vm.suggestion;
-    const saveMin = travelMinutes(s.costKm, 'walking');
+    const drive = s.unit === 'min';
+    const saveMin = drive ? s.cost : travelMinutes(s.cost, 'walking');
     banner.innerHTML = `
-      <div>💡 Dropping <strong>${esc(s.pub.name || 'this pub')}</strong> could save about ${formatTime(saveMin)} <span class="hint">(straight-line estimate)</span>.</div>
+      <div>💡 Dropping <strong>${esc(s.pub.name || 'this pub')}</strong> could save about ${formatTime(saveMin)} <span class="hint">(${drive ? 'driving estimate' : 'straight-line estimate'})</span>.</div>
       <div class="row">
         <button class="btn small" type="button" data-action="remove-pub" data-id="${esc(s.pub.id)}">Drop it</button>
       </div>`;
@@ -2029,7 +2076,7 @@ function renderLocationBox(vm) {
   let timerHtml = '';
   if (c) {
     const since = formatClock((((c.at / 60000) % 1440) + 1440) % 1440);
-    const t = checkinTimerText(Date.now());
+    const t = stayTimerText(state, Date.now());
     timerHtml = `
       <div class="checkin-now">
         <div class="checkin-at">At ${esc(cPub ? (cPub.name || 'unnamed pub') : 'a stop')} since ${since}</div>
@@ -2037,7 +2084,15 @@ function renderLocationBox(vm) {
         <button class="btn small danger" type="button" data-action="check-out">Check-out</button>
       </div>`;
   } else {
-    timerHtml = `
+    // v0.4.9 item 4: the travel-leg timer — runs between check-out and the
+    // next check-in (elapsed since leaving + countdown of the planned leg).
+    // The 1 s tick updates #travel-timer in place; hidden for legacy saves
+    // without the leg time (the late alarm still works off `at` alone).
+    const tt = travelTimerText(state, Date.now());
+    const travelHtml = tt
+      ? `<div class="checkin-now"><div class="checkin-at">Travelling to ${esc(target ? (target.name || 'the next stop') : 'the next stop')}</div><div id="travel-timer" class="checkin-timer${tt.over ? ' warn' : ''}">${tt.txt}</div></div>`
+      : '';
+    timerHtml = travelHtml + `
       <div class="row">
         <button class="btn small primary" type="button" data-action="check-in" ${target ? `title="${esc('Check in at ' + (target.name || 'this stop'))}"` : 'disabled title="Move to a stop to check in"'}>Check-in</button>
         <button class="btn small" type="button" data-action="check-out" disabled>Check-out</button>
@@ -2049,33 +2104,6 @@ function renderLocationBox(vm) {
       <div class="hint">${source} · ${posStatus} ${gpsBack}</div>
       ${timerHtml}
     </div>`;
-}
-
-// v0.4.8: the live dwell text — elapsed since check-in plus a countdown of
-// the planned dwell, with the "drink up" alarm once the countdown has
-// stayAlarmMin minutes left (or is over). Pure-ish (reads state.crawlSettings)
-// so render and the 1 s tick share one source of truth.
-function checkinTimerText(now) {
-  const c = state.checkIn;
-  if (!c) return { txt: '', alarm: false };
-  const cs = state.crawlSettings;
-  const elapsedMs = Math.max(0, now - c.at);
-  const leftMs = cs.dwellMin * 60000 - elapsedMs;
-  const over = leftMs < 0;
-  const txt = `In ${fmtDur(elapsedMs)} · ${over
-    ? `${fmtDur(-leftMs)} over — time to leave`
-    : `${fmtDur(leftMs)} left of ${cs.dwellMin} min`}`;
-  return { txt, alarm: over || leftMs <= cs.stayAlarmMin * 60000 };
-}
-
-function fmtDur(ms) {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const sec = s % 60;
-  return h
-    ? `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`
-    : `${m}:${String(sec).padStart(2, '0')}`;
 }
 
 // GPS-drift fix: with GPS active, offer nearby pubs (within ~1 km) to snap

@@ -1,6 +1,6 @@
 {
   "name": "tspiy",
-  "version": "0.4.8",
+  "version": "0.4.9",
   "private": true,
   "description": "Bar crawl route planner + on-crawl navigator (Leaflet + Overpass, straight-line routing)",
   "type": "module",

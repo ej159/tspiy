@@ -13,6 +13,36 @@ re-solves behind your back.
 No build step: vanilla ES modules + [Leaflet 1.9.4](https://leafletjs.com/) from a
 pinned CDN. Installable as a PWA.
 
+## v0.4.9: one dwell source, road-time drop suggestion, travel-leg timer
+
+Four refinements to the on-crawl loop — no new machinery, the same plan and
+stay state, made honest and consistent.
+
+- **No stale INFEASIBLE.** The "Find pubs" status line is re-queried after
+  EVERY plan attempt (Find pubs' auto-plan AND Plan tour), so a failed plan's
+  "INFEASIBLE" verdict can never survive a new one: a success reads "tour
+  planned (n stops)", a new failure quotes the new reason. The plan-report box
+  hides itself when a clean success leaves nothing to report.
+- **One per-stop dwell.** The "Per stop" input moved to the bottom of the
+  **Start point** card and is now the ONLY dwell: the plan's budget dwell AND
+  the check-in countdown read the same number (`state.dwellPerStop`, default
+  20 min). The dinner card's separate per-stop slider and the Crawl settings'
+  "Planned dwell" (45 min) are gone — no second, conflicting dwell. Old saves
+  keep their value (migrated); the countdown's default moves 45 → 20 to match
+  the plan budget. The budget math itself is unchanged.
+- **Drop suggestion on road time.** The 💡 "Dropping X could save about …"
+  box solves the saving on the DRIVE matrix when the Drive basis has one cached
+  for the remaining stops (pub→pub road times; the free-position legs and any
+  garbage cell fall back to crow-at-driving-speed, as everywhere else). The
+  basis note quotes whichever estimate produced the number ("driving estimate"
+  / "straight-line estimate"); on Crow the box is unchanged.
+- **Travel-leg timer + measured travel.** After Check-out the green location
+  box shows a travel timer — elapsed since leaving + a countdown of the
+  planned leg, hitting zero exactly when the LATE alarm fires (one clock, no
+  drift). The previous-stops list gains a quiet "🚶 N min between" separator
+  between consecutive visited stops, measured from the log (next check-in −
+  previous check-out) — shown only when both timestamps exist, never guessed.
+
 ## v0.4.8: check-in/check-out, one location box, starred always in the tour
 
 The on-crawl pane's location box shows ONE state at a time — green **Current

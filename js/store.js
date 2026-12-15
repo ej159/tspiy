@@ -43,6 +43,10 @@ export const state = {
                             // {targetTime:'HH:MM'|null, dwell:minutes} — the start's target
                             // time absorbs the old crawl-start-time input; the simulation
                             // departs at targetTime + dwell.
+  dwellPerStop: DEFAULT_DWELL_PER_STOP, // v0.4.9: THE per-stop dwell — the start
+                            // card's "Per stop" input. ONE source for the plan's
+                            // budget dwell AND the check-in countdown (the old
+                            // crawlSettings.dwellMin is gone — no second dwell).
   endTime: null,            // v0.4.2: the "finish by" bound, 'HH:MM' or null (= midnight
                             // default). You must be able to DEPART the last pub by then (the
                             // walk home is untimed); a bound behind the start reads across midnight.
@@ -59,7 +63,8 @@ export const state = {
   crawlSettings: {          // v0.4.8: minimal crawl settings (no framework)
     autoCheckin: true,      // GPS within ~40 m of the next stop checks you in
     stayAlarmMin: 5,        // alarm when the dwell countdown has this long left
-    dwellMin: 45,           // default planned dwell for the countdown (min)
+    // v0.4.9: dwellMin is GONE — the check-in countdown reads state.dwellPerStop
+    // (the start card's "Per stop" input, the plan's budget dwell). One source.
   },
 };
 
@@ -234,7 +239,6 @@ export function setDinner(poiId, point) {
     targetTime: prev ? prev.targetTime : null,
     rangeStart: prev ? (prev.rangeStart || null) : null,
     rangeEnd: prev ? (prev.rangeEnd || null) : null,
-    dwellPerStop: prev && Number.isFinite(prev.dwellPerStop) ? prev.dwellPerStop : DEFAULT_DWELL_PER_STOP,
     dwellDinner: prev && Number.isFinite(prev.dwellDinner) ? prev.dwellDinner : DEFAULT_DWELL_DINNER,
   };
   if (!state.routeIds.includes(newId)) state.routeIds.push(newId);
@@ -284,6 +288,7 @@ export function migratePersisted(data) {
   migrateV041(data);
   migrateV042(data);
   migrateV048(data);
+  migrateV049(data);
   return data;
 }
 
@@ -385,6 +390,26 @@ function migrateV048(data) {
   };
 }
 
+// v0.4.9: ONE per-stop dwell — state.dwellPerStop (the start card's "Per
+// stop" input; the plan's budget dwell AND the check-in countdown). Old saves
+// kept the value on the dinner reservation (only when a dinner was set) or
+// nowhere; the countdown's crawlSettings.dwellMin is gone. Promote the old
+// value (validated), then retire both old homes. travelDue keeps its v0.4.8
+// {toId, at} shape — the v0.4.9 leg-time fields (leftAt/min) are additive and
+// simply absent on old saves (the late alarm works on `at`; the travel timer
+// hides until the next check-out).
+function migrateV049(data) {
+  const d = data.dinner;
+  // `dwell(null, def)` returns 0 (Number(null) is a valid in-range number), so
+  // "missing" must be `undefined`, not `null`, to reach the default.
+  const raw = data.dwellPerStop != null ? data.dwellPerStop : (d ? d.dwellPerStop : undefined);
+  data.dwellPerStop = dwell(raw, DEFAULT_DWELL_PER_STOP);
+  if (d) delete d.dwellPerStop;
+  if (data.crawlSettings && typeof data.crawlSettings === 'object') {
+    delete data.crawlSettings.dwellMin;
+  }
+}
+
 function validPoint(p) {
   return !!p && typeof p === 'object' && Number.isFinite(p.lat) && Number.isFinite(p.lng)
     && Math.abs(p.lat) <= 90 && Math.abs(p.lng) <= 180;
@@ -429,6 +454,7 @@ export function clearAll() {
     units: 'km',
     startPoint: null,
     startPlan: null,
+    dwellPerStop: DEFAULT_DWELL_PER_STOP, // v0.4.9: the start card's input resets with the wipe
     endTime: null,
     dinner: null,
     // v0.4.8: crawl progress goes with the wipe (check-ins, stay log, travel
@@ -438,4 +464,17 @@ export function clearAll() {
     travelDue: null,
   });
   try { localStorage.removeItem(STORAGE_KEY); } catch (e) { /* ignore */ }
+}
+
+// v0.4.9 item 1: the "Find pubs" status line — ONE source for the message,
+// re-queried after EVERY plan attempt (doFindPubs' auto-plan AND doPlanTour),
+// so a stale INFEASIBLE can never survive a new attempt: success (a route was
+// generated) → "tour planned"; a new failure → the new reason; no pubs → the
+// lookup hint. Pure — testable.
+export function planFindMessage(poiCount, routeCount, lastPlan) {
+  if (!poiCount) return 'No pubs found in that area. Try a bigger area.';
+  const n = `${poiCount} pub${poiCount === 1 ? '' : 's'} found`;
+  return lastPlan && !lastPlan.feasible
+    ? `${n} — the plan is INFEASIBLE, see the route card.`
+    : `${n} — tour planned (${routeCount} stop${routeCount === 1 ? '' : 's'}).`;
 }

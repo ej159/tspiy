@@ -88,6 +88,12 @@
             <span class="hint dwell-unit">min</span>
           </label>
           <div id="start-sim-hint" class="hint"></div>
+          <label class="slider-row">Per stop
+            <input type="range" id="dwell-stop-slider" min="0" max="120" step="5" value="20">
+            <input type="number" id="dwell-stop-num" class="dwell-num" min="0" max="600" step="5" value="20" aria-label="Minutes per stop">
+            <span class="hint dwell-unit">min</span>
+          </label>
+          <div class="hint">The per-stop dwell — every pub on the tour gets this much time, and the check-in countdown uses the same number. One input, one source.</div>
         </div>
 
         <div class="card" id="dinner-card">
@@ -130,11 +136,6 @@
               </label>
             </div>
             <div id="dinner-time-hint" class="hint"></div>
-            <label class="slider-row">Per stop
-              <input type="range" id="dwell-stop-slider" min="0" max="120" step="5" value="20">
-              <input type="number" id="dwell-stop-num" class="dwell-num" min="0" max="600" step="5" value="20" aria-label="Minutes per stop">
-              <span class="hint dwell-unit">min</span>
-            </label>
             <label class="slider-row">Dinner
               <input type="range" id="dwell-dinner-slider" min="0" max="300" step="10" value="90">
               <input type="number" id="dwell-dinner-num" class="dwell-num" min="0" max="600" step="10" value="90" aria-label="Minutes at dinner">
@@ -193,10 +194,6 @@
             <label class="slider-row">Stay alarm
               <input type="number" id="set-stayalarm" class="dwell-num" min="1" max="60" step="1" value="5" aria-label="Minutes before the end of the dwell at which the alarm fires">
               <span class="hint dwell-unit">min left</span>
-            </label>
-            <label class="slider-row">Planned dwell
-              <input type="number" id="set-dwell" class="dwell-num" min="5" max="600" step="5" value="45" aria-label="Default planned dwell per stop in minutes">
-              <span class="hint dwell-unit">min</span>
             </label>
           </details>
         </div>

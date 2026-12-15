@@ -84,6 +84,79 @@ export function travelAlarm(state, vm, now) {
   return now > due.at;
 }
 
+// v0.4.9 item 2: the live dwell text — elapsed since check-in plus a countdown
+// of the planned dwell, with the "drink up" alarm once the countdown has
+// stayAlarmMin minutes left (or is over). ONE dwell source: state.dwellPerStop
+// — the start card's "Per stop" input, which is also the plan's budget dwell
+// (crawlSettings.dwellMin is gone: no second, conflicting dwell). A 0 (or
+// missing) dwell means "no planned dwell": elapsed only, no countdown alarm.
+// Pure (reads state) so render and the 1 s tick share one source of truth.
+export function stayTimerText(state, now) {
+  const c = state.checkIn;
+  if (!c) return { txt: '', alarm: false };
+  const elapsedMs = Math.max(0, now - c.at);
+  const dwellMin = Number.isFinite(state.dwellPerStop) ? state.dwellPerStop : 0;
+  if (dwellMin <= 0) return { txt: `In ${fmtDur(elapsedMs)}`, alarm: false };
+  const leftMs = dwellMin * 60000 - elapsedMs;
+  const over = leftMs < 0;
+  const txt = `In ${fmtDur(elapsedMs)} · ${over
+    ? `${fmtDur(-leftMs)} over — time to leave`
+    : `${fmtDur(leftMs)} left of ${dwellMin} min`}`;
+  const alarmMin = state.crawlSettings && Number.isFinite(state.crawlSettings.stayAlarmMin)
+    ? state.crawlSettings.stayAlarmMin : 5;
+  return { txt, alarm: over || leftMs <= alarmMin * 60000 };
+}
+
+// v0.4.9 item 4: the travel-leg timer — the stay-timer pattern extended to the
+// leg: it runs from check-out at a stop to check-in at the next, showing
+// elapsed since leaving + a countdown of the PLANNED leg time. The countdown
+// reads travelDue.at — the SAME source the late alarm (travelAlarm) reads, so
+// the countdown hitting zero IS the alarm (one clock, no drift). Null when
+// there is no travel phase: an open stay (you are AT a stop), no check-out
+// yet, or a legacy travelDue without the leg time (the alarm still works on
+// `at` alone — only the timer hides).
+export function travelTimerText(state, now) {
+  const td = state.travelDue;
+  if (!td || state.checkIn) return null;
+  if (!Number.isFinite(td.leftAt) || !Number.isFinite(td.min) || td.min <= 0) return null;
+  const elapsedMs = Math.max(0, now - td.leftAt);
+  const leftMs = td.at - now;
+  const over = leftMs < 0;
+  const txt = `In ${fmtDur(elapsedMs)} · ${over
+    ? `${fmtDur(-leftMs)} over — check in when you arrive`
+    : `${fmtDur(leftMs)} left of ${Math.round(td.min)} min`}`;
+  return { txt, over };
+}
+
+// v0.4.9 item 4: the MEASURED travel time between two logged stops — check-in
+// at `toId` minus check-out at `fromId` (the last log entry for each id). Null
+// when either timestamp is missing (an open stay, a v0.4.7-era visit, an
+// un-visit gap) or the pair runs backwards — the previous-stops list shows no
+// time rather than guessing. Pure — testable.
+export function travelBetweenLog(state, fromId, toId) {
+  const last = (id) => {
+    for (let i = state.visitLog.length - 1; i >= 0; i--) {
+      if (state.visitLog[i].id === id) return state.visitLog[i];
+    }
+    return null;
+  };
+  const from = last(fromId);
+  const to = last(toId);
+  if (!from || !to || !Number.isFinite(from.out) || !Number.isFinite(to.in)) return null;
+  const min = (to.in - from.out) / 60000;
+  return min >= 0 ? min : null;
+}
+
+export function fmtDur(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  return h
+    ? `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`
+    : `${m}:${String(sec).padStart(2, '0')}`;
+}
+
 // v0.4.2: classify an estimated dinner arrival against the reservation
 // window. late = past the latest bound; early = before the earliest bound;
 // on = inside, with `minutes` of slack until the latest bound. The bounds are
@@ -108,8 +181,12 @@ export function routeOrderFrom(remaining, selectedId) {
   return [...remaining.slice(i), ...remaining.slice(0, i)];
 }
 
-// Build the view model for the on-crawl screen.
-export function computeOncrawl(state) {
+// Build the view model for the on-crawl screen. `opts` (all optional):
+// durationsFor(remainingPubs) → a pubs×pubs seconds matrix aligned to
+// `remainingPubs`, or null — when provided (and non-null) the drop suggestion
+// is solved on ROAD TIME instead of crow (v0.4.9 item 3); the caller (app.js)
+// owns the cache lookup, this stays pure.
+export function computeOncrawl(state, opts = {}) {
   const byId = new Map(state.pois.map((p) => [p.id, p]));
   const get = (id) => byId.get(id);
   // A hand-picked (non-POI) dinner point is a route member too: it rides
@@ -170,11 +247,15 @@ export function computeOncrawl(state) {
     .sort((a, b) => a.km - b.km)
     .slice(0, 6);
 
-  // Drop suggestion keeps its position-based (crow) logic: the pub whose
-  // removal saves the most detour from where you are.
-  const raw = suggestDrop(pos, remaining);
+  // Drop suggestion: the pub whose removal saves the most detour from where
+  // you are. Crow by default; when the caller hands a drive matrix for the
+  // remaining stops, the saving is solved on ROAD TIME instead (v0.4.9 item 3)
+  // — `unit` tells the banner which estimate it is quoting.
+  const durM = opts.durationsFor ? opts.durationsFor(remaining) : null;
+  const raw = suggestDrop(pos, remaining, durM);
+  const floor = raw && raw.unit === 'min' ? 1 : 0.4;
   const suggestion =
-    raw && raw.costKm > Math.max(0.4, raw.totalKm * 0.12) ? raw : null;
+    raw && raw.cost > Math.max(floor, raw.total * 0.12) ? raw : null;
 
   return { ...base, alternatives, suggestion };
 }

@@ -717,33 +717,70 @@ export function simulateRoute(nodes, order, opts = {}) {
 }
 
 // On-crawl: best order through `pubs` starting from `pos` (a {lat,lng} that is
-// NOT itself a stop). Returns { order (indices into pubs), length (km, incl.
-// pos -> first stop) }.
-export function planFromPosition(pos, pubs) {
-  if (pubs.length === 0) return { order: [], length: 0 };
-  if (pubs.length === 1) return { order: [0], length: haversine(pos, pubs[0]) };
+// NOT itself a stop). Returns { order (indices into pubs), length, unit }:
+// length is km (unit 'km') or road MINUTES (unit 'min') when `durations` — a
+// pubs×pubs seconds matrix aligned to `pubs` — is given. v0.4.9: the road-time
+// path fills pub→pub legs from the matrix (a null/garbage cell falls back to
+// the crow estimate at driving speed — the legStats fallback); `pos`'s own
+// legs stay the crow estimate at driving speed (the position is not in the
+// matrix, same as legStats' free-point leg).
+export function planFromPosition(pos, pubs, durations) {
+  if (pubs.length === 0) return { order: [], length: 0, unit: 'km' };
+  if (pubs.length === 1) return { order: [0], length: haversine(pos, pubs[0]), unit: 'km' };
   const all = [pos, ...pubs];
-  const m = distanceMatrix(all);
-  const order = solveTSP(all, { fixedStart: 0 });
+  const n = pubs.length;
+  const dur = Array.isArray(durations) && durations.length === n ? durations : null;
+  let m;
+  if (dur) {
+    m = Array.from({ length: n + 1 }, () => new Array(n + 1).fill(0));
+    for (let i = 0; i < n; i++) {
+      for (let j = 0; j < n; j++) {
+        if (i === j) continue;
+        const sec = dur[i] ? dur[i][j] : null;
+        m[1 + i][1 + j] = (typeof sec === 'number' && Number.isFinite(sec) && sec > 0)
+          ? sec / 60
+          : travelMinutes(haversine(pubs[i], pubs[j]), 'driving');
+      }
+    }
+    for (let j = 0; j < n; j++) {
+      const min = travelMinutes(haversine(pos, pubs[j]), 'driving');
+      m[0][1 + j] = min;
+      m[1 + j][0] = min;
+    }
+  } else {
+    m = distanceMatrix(all);
+  }
+  const order = solveTSP(all, dur ? { fixedStart: 0, durationMatrix: m } : { fixedStart: 0 });
   return {
     order: order.slice(1).map((i) => i - 1),
     length: tourLength(order, m),
+    unit: dur ? 'min' : 'km',
   };
 }
 
 // Suggestion helper: find the pub that costs the most detour — i.e. the one we
 // save the most by dropping. For each candidate we re-solve the route without
 // it; the difference from the full route is its marginal cost. Returns
-// { pub, index, costKm, totalKm } or null when there are < 2 pubs.
-export function suggestDrop(pos, pubs) {
+// { pub, index, cost, total, unit } or null when there are < 2 pubs: cost/total
+// are km (unit 'km') or road minutes (unit 'min') when `durations` is given.
+export function suggestDrop(pos, pubs, durations) {
   if (pubs.length < 2) return null;
-  const full = planFromPosition(pos, pubs);
+  const durOk = Array.isArray(durations) && durations.length === pubs.length;
+  const full = planFromPosition(pos, pubs, durOk ? durations : null);
   let best = null;
   for (let idx = 0; idx < pubs.length; idx++) {
-    const rest = pubs.filter((_, i) => i !== idx);
-    const wo = planFromPosition(pos, rest);
-    const costKm = Math.max(0, full.length - wo.length);
-    if (!best || costKm > best.costKm) best = { pub: pubs[idx], index: idx, costKm };
+    const keepIdx = [];
+    for (let i = 0; i < pubs.length; i++) if (i !== idx) keepIdx.push(i);
+    const rest = keepIdx.map((i) => pubs[i]);
+    // The dropped pub's row/column must leave the matrix with the pub.
+    const subM = durOk
+      ? keepIdx.map((a) => keepIdx.map((b) => (durations[a] ? durations[a][b] : null)))
+      : null;
+    const wo = planFromPosition(pos, rest, subM);
+    const cost = Math.max(0, full.length - wo.length);
+    if (!best || cost > best.cost) {
+      best = { pub: pubs[idx], index: idx, cost, total: full.length, unit: full.unit };
+    }
   }
-  return { ...best, totalKm: full.length };
+  return best;
 }
