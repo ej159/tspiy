@@ -21,6 +21,7 @@ import {
   computeOncrawl, routeOrderFrom, dinnerSlack,
   checkInStop, checkOutStop, unvisit, shouldAutoCheckin, travelAlarm,
   stayTimerText, travelTimerText, travelBetweenLog,
+  crawlButton, crawlStart, crawlArrive, crawlHitRoad, crawlFinish,
 } from '../js/oncrawl.js';
 import { pubPopupHtml } from '../js/map.js'; // pure popup builder — node-safe (no top-level Leaflet use)
 
@@ -362,7 +363,7 @@ ok('selection migrates to routeIds, dead keys dropped', () => {
   });
   assert.deepStrictEqual(out.routeIds, ['a', 'b']);
   assert.strictEqual(out.routeSolved, true, 'v0.1 auto-optimised -> counts as solved');
-  assert.strictEqual(out.solveBasis, 'crow');
+  assert.strictEqual(out.solveBasis, 'drive', 'v0.4.10: drive is the default basis');
   assert.deepStrictEqual(out.starredIds, []);
   for (const k of ['selectedIds', 'hiddenIds', 'dismissedIds', 'forcedNextId', 'travelMode', 'routeManual']) {
     assert.ok(!(k in out), k + ' should be gone');
@@ -373,13 +374,14 @@ ok('existing routeIds kept; hand-reordered route migrates as not-solved', () => 
   assert.deepStrictEqual(out.routeIds, ['b', 'a']);
   assert.strictEqual(out.routeSolved, false);
 });
-ok('units: defaults to km, mi preserved, garbage → km; clearAll resets', () => {
-  assert.strictEqual(migratePersisted({}).units, 'km');
+ok('units: defaults to mi (v0.4.10), km preserved, garbage → mi; clearAll resets', () => {
+  assert.strictEqual(migratePersisted({}).units, 'mi');
+  assert.strictEqual(migratePersisted({ units: 'km' }).units, 'km', 'a saved km is a user choice — kept');
   assert.strictEqual(migratePersisted({ units: 'mi' }).units, 'mi');
-  assert.strictEqual(migratePersisted({ units: 'furlongs' }).units, 'km');
-  state.units = 'mi';
+  assert.strictEqual(migratePersisted({ units: 'furlongs' }).units, 'mi');
+  state.units = 'km';
   clearAll();
-  assert.strictEqual(state.units, 'km');
+  assert.strictEqual(state.units, 'mi');
 });
 
 console.log('oncrawl.js: live view model');
@@ -538,6 +540,7 @@ function crawlState() {
     routeIds: ['a', 'b', 'c'],
     visitedIds: [], skippedIds: [],
     checkIn: null, visitLog: [], travelDue: null,
+    crawlPhase: 'start', // v0.4.10: the machine's position (a fresh crawl)
     dwellPerStop: 20,
     crawlSettings: { autoCheckin: true, stayAlarmMin: 5 },
     position: null,
@@ -605,12 +608,21 @@ ok('un-visit: leaves the log and returns to the route as not visited (v0.4.8)', 
   assert.strictEqual(computeOncrawl(st).nextHop.id, 'b', 'c is back in the route too');
 });
 
-ok('GPS auto check-in: within ~40 m of the next stop, setting-gated (v0.4.8)', () => {
+ok('GPS auto check-in: within ~40 m of the next stop, setting-gated (v0.4.8) + phase-gated (v0.4.10)', () => {
   const st = crawlState();
+  st.crawlPhase = 'travelling'; // the auto press IS "Arrived" — a Travelling→Drinking move
   st.position = { lat: 51.5 + 0.00009, lng: -0.1 }; // ~10 m north of a
   let vm = computeOncrawl(st);
   assert.strictEqual(vm.nextHop.id, 'a');
   assert.strictEqual(shouldAutoCheckin(st, vm), true, 'at the next stop → check in');
+  // v0.4.10: the phase gate — no auto press before Start, while Drinking or Done.
+  st.crawlPhase = 'start';
+  assert.strictEqual(shouldAutoCheckin(st, vm), false, 'crawl not begun → no auto Arrived');
+  st.crawlPhase = 'drinking';
+  assert.strictEqual(shouldAutoCheckin(st, vm), false, 'while drinking → no auto Arrived');
+  st.crawlPhase = 'done';
+  assert.strictEqual(shouldAutoCheckin(st, vm), false, 'finished → no auto Arrived');
+  st.crawlPhase = 'travelling';
   st.crawlSettings.autoCheckin = false;
   assert.strictEqual(shouldAutoCheckin(st, vm), false, 'setting off → manual only');
   st.crawlSettings.autoCheckin = true;
@@ -1700,12 +1712,16 @@ ok('on-crawl reads a planned tour: head is next, Go next re-fronts, pubs only co
 
 console.log('\nv0.4.9: stale-message clearing, one dwell source, road-time suggestion, travel timer');
 
-ok('item 1: the Find-pubs status line is re-queried after every plan — no stale INFEASIBLE', () => {
+ok('item 1: the Find-pubs status line is re-queried after every plan — no stale verdict', () => {
   const fail = { feasible: false };
-  assert.ok(planFindMessage(5, 0, fail).includes('INFEASIBLE'), 'a failed plan says so');
-  // A SUCCESS clears it: the same pub count now reads "tour planned", never the old verdict.
+  // v0.4.10: the status line never says INFEASIBLE — the verdict lives ONLY at
+  // the top of the Tour card; the line just points at the tour card.
+  const failMsg = planFindMessage(5, 0, fail);
+  assert.ok(!failMsg.includes('INFEASIBLE'), 'no verdict in the status line: ' + failMsg);
+  assert.ok(failMsg.includes('needs attention') && failMsg.includes('tour card'), failMsg);
+  // A SUCCESS clears it: the same pub count now reads "tour planned", never the old pointer.
   const msg = planFindMessage(5, 4, { feasible: true });
-  assert.ok(!msg.includes('INFEASIBLE'), 'success clears the stale INFEASIBLE: ' + msg);
+  assert.ok(!msg.includes('needs attention'), 'success clears the stale pointer: ' + msg);
   assert.ok(msg.includes('tour planned') && msg.includes('4 stops'), msg);
   // No pubs → the lookup hint, never a plan verdict.
   assert.ok(planFindMessage(0, 0, fail).includes('No pubs found'));
@@ -1838,6 +1854,131 @@ ok('item 4: measured travel = next.in − prev.out, null when a timestamp is mis
   // an open stay at b does NOT block measuring a→b (b.in is what matters).
   st.visitLog = [{ id: 'a', in: t0, out: t0 + 30 * MIN }, { id: 'b', in: t0 + 45 * MIN }];
   assert.strictEqual(travelBetweenLog(st, 'a', 'b'), 15, 'open stay at b still measures a→b');
+});
+
+console.log('\nv0.4.10: the four-state crawl machine, drive/miles defaults, INFEASIBLE gate');
+
+ok('machine: Start → Travelling → Drinking → Travelling → … → Finish! at the last stop', () => {
+  const st = crawlState();
+  const t0 = 1_000_000;
+  const MIN = 60000;
+  // Fresh crawl: the button is Start.
+  assert.strictEqual(st.crawlPhase, 'start');
+  assert.deepStrictEqual(crawlButton(st, computeOncrawl(st)), { label: 'Start', action: 'crawl-start' });
+  // Start → Travelling: the FIRST leg's timer arms (leg time 10 min).
+  assert.strictEqual(crawlStart(st, 'a', 10, t0), true);
+  assert.strictEqual(st.crawlPhase, 'travelling');
+  assert.deepStrictEqual(st.travelDue, { toId: 'a', at: t0 + 10 * MIN, leftAt: t0, min: 10 });
+  assert.deepStrictEqual(crawlButton(st, computeOncrawl(st)), { label: 'Arrived', action: 'crawl-arrive' });
+  // Arrived = check-in → Drinking: stay opens, timer runs, stop visited,
+  // numbering unchanged; the late alarm stands down (travelDue cleared).
+  const t1 = t0 + 7 * MIN;
+  assert.strictEqual(crawlArrive(st, 'a', t1), true);
+  assert.strictEqual(st.crawlPhase, 'drinking');
+  assert.deepStrictEqual(st.checkIn, { id: 'a', at: t1 });
+  assert.deepStrictEqual(st.visitedIds, ['a']);
+  assert.strictEqual(st.travelDue, null, 'arrival at the deadline stop clears the alarm');
+  assert.deepStrictEqual(crawlButton(st, computeOncrawl(st)), { label: 'Hit the Road', action: 'crawl-hitroad' });
+  // Hit the Road = check-out → Travelling: stay logged (30 min), next leg armed.
+  const t2 = t1 + 30 * MIN;
+  assert.strictEqual(crawlHitRoad(st, 'b', 15, t2), true);
+  assert.strictEqual(st.crawlPhase, 'travelling');
+  assert.strictEqual(st.checkIn, null);
+  assert.deepStrictEqual(st.visitLog, [{ id: 'a', in: t1, out: t2 }], 'the stay is logged with its duration');
+  assert.deepStrictEqual(st.travelDue, { toId: 'b', at: t2 + 15 * MIN, leftAt: t2, min: 15 });
+  // …and the cycle repeats to the LAST stop.
+  const t3 = t2 + 12 * MIN;
+  crawlArrive(st, 'b', t3);
+  const t4 = t3 + 20 * MIN;
+  crawlHitRoad(st, 'c', 25, t4);
+  const t5 = t4 + 22 * MIN;
+  crawlArrive(st, 'c', t5);
+  assert.strictEqual(st.crawlPhase, 'drinking');
+  assert.strictEqual(computeOncrawl(st).nextHop, null, 'nothing left to crawl to');
+  // Drinking at the LAST stop: Finish! — ONE press, terminal, stay logged.
+  assert.deepStrictEqual(crawlButton(st, computeOncrawl(st)), { label: 'Finish!', action: 'crawl-finish' });
+  const t6 = t5 + 40 * MIN;
+  assert.strictEqual(crawlFinish(st, t6), true);
+  assert.strictEqual(st.crawlPhase, 'done');
+  assert.strictEqual(st.checkIn, null, 'Finish! closes the last stay (duration logged)');
+  assert.deepStrictEqual(st.visitLog, [
+    { id: 'a', in: t1, out: t2 },
+    { id: 'b', in: t3, out: t4 },
+    { id: 'c', in: t5, out: t6 },
+  ]);
+  assert.strictEqual(crawlButton(st, computeOncrawl(st)), null, 'done is terminal — no button');
+  // Nothing moves a finished crawl.
+  assert.strictEqual(crawlStart(st, 'a', 10, t6), false);
+  assert.strictEqual(crawlArrive(st, 'a', t6), false);
+  assert.strictEqual(crawlHitRoad(st, 'a', 10, t6), false);
+  assert.strictEqual(crawlFinish(st, t6), false);
+});
+
+ok('machine: wrong-phase moves are refused; no-leg-time starts still work', () => {
+  const st = crawlState();
+  const t0 = 1_000_000;
+  // Arrived before Start, Hit the Road before Travelling, Finish before any move.
+  assert.strictEqual(crawlArrive(st, 'a', t0), false);
+  assert.strictEqual(crawlHitRoad(st, 'a', 10, t0), false);
+  assert.strictEqual(crawlFinish(st, t0), false);
+  assert.strictEqual(st.crawlPhase, 'start', 'nothing moved');
+  // Start with no leg time (no position / unknown leg): no timer, no alarm —
+  // the crawl still begins.
+  assert.strictEqual(crawlStart(st, 'a', null, t0), true);
+  assert.strictEqual(st.crawlPhase, 'travelling');
+  assert.strictEqual(st.travelDue, null);
+  // Start with no stop to crawl to: refused (the UI shows "Plan a tour first").
+  const empty = crawlState();
+  empty.routeIds = [];
+  assert.strictEqual(crawlStart(empty, null, 10, t0), false);
+  assert.strictEqual(empty.crawlPhase, 'start');
+  assert.strictEqual(crawlButton(empty, computeOncrawl(empty)), null, 'no route → no button');
+});
+
+ok('machine: Travelling with nowhere to go (everything skipped en route) offers Finish!', () => {
+  const st = crawlState();
+  const t0 = 1_000_000;
+  crawlStart(st, 'a', 10, t0);
+  st.skippedIds = ['a', 'b', 'c']; // the last stop got skipped mid-leg
+  const vm = computeOncrawl(st);
+  assert.strictEqual(vm.nextHop, null);
+  assert.deepStrictEqual(crawlButton(st, vm), { label: 'Finish!', action: 'crawl-finish' });
+  assert.strictEqual(crawlFinish(st, t0 + 1000), true, 'ends cleanly — no open stay to close');
+  assert.strictEqual(st.crawlPhase, 'done');
+  assert.strictEqual(st.checkIn, null);
+  assert.strictEqual(st.travelDue, null, 'a finished crawl leaves no deadline to alarm on');
+});
+
+ok('machine: persistence across a simulated reload — the phase survives (migrateV0410)', () => {
+  // A v0.4.10 save JSON-round-trips through load(): the phase is left untouched.
+  const st = crawlState();
+  crawlStart(st, 'a', 10, 1_000_000);
+  crawlArrive(st, 'a', 2_000_000);
+  const saved = JSON.parse(JSON.stringify(st));
+  const back = migratePersisted(saved);
+  assert.strictEqual(back.crawlPhase, 'drinking', 'mid-crawl reload lands in Drinking');
+  assert.deepStrictEqual(back.checkIn, { id: 'a', at: 2_000_000 });
+  // A DONE crawl survives too (legacy saves never had done — only v0.4.10+ does).
+  const done = crawlState();
+  done.crawlPhase = 'done';
+  assert.strictEqual(migratePersisted(JSON.parse(JSON.stringify(done))).crawlPhase, 'done');
+  // Legacy (v0.4.8/9) saves WITHOUT crawlPhase: derived from the stay state.
+  assert.strictEqual(migratePersisted({ checkIn: { id: 'a', at: 1 }, travelDue: null, visitedIds: ['a'] }).crawlPhase, 'drinking');
+  assert.strictEqual(migratePersisted({ checkIn: null, travelDue: { toId: 'b', at: 2 }, visitedIds: ['a'] }).crawlPhase, 'travelling');
+  assert.strictEqual(migratePersisted({ checkIn: null, travelDue: null, visitedIds: ['a'] }).crawlPhase, 'travelling');
+  assert.strictEqual(migratePersisted({ checkIn: null, travelDue: null, visitedIds: [] }).crawlPhase, 'start');
+  // Garbage phase re-derives (never trusted).
+  assert.strictEqual(migratePersisted({ crawlPhase: 'banana', checkIn: null, travelDue: null, visitedIds: [] }).crawlPhase, 'start');
+});
+
+ok('clearAll resets the machine to Start (and drive/miles with it)', () => {
+  state.crawlPhase = 'drinking';
+  state.solveBasis = 'crow';
+  state.units = 'km';
+  clearAll();
+  assert.strictEqual(state.crawlPhase, 'start');
+  assert.strictEqual(state.solveBasis, 'drive');
+  assert.strictEqual(state.units, 'mi');
 });
 
 console.log('\n' + passed + ' checks passed' + (process.exitCode ? ' (with failures)' : ''));

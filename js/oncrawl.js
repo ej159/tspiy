@@ -60,11 +60,96 @@ export function unvisit(state, id) {
   if (state.checkIn && state.checkIn.id === id) state.checkIn = null;
 }
 
+// v0.4.10 item 4: the four-state crawl machine — ONE big button (rendered in
+// the green Current-location box) moves the crawl through Start → Travelling →
+// Drinking → (Travelling … Drinking) → Done. The stays themselves are still
+// checkInStop/checkOutStop (the v0.4.8/9 timers are unchanged); the machine
+// adds the phase and arms the travel leg. Pure state mutations — app.js
+// supplies the next-hop id and the planned leg time (legStats), so the whole
+// cycle is testable without a DOM.
+
+// What the one big button says for the current phase, or null when the box
+// shows no button: 'done' (terminal), or a phase with no next stop to move to
+// (an empty route, or everything left skipped). A Drinking crawl with no next
+// hop is AT its last stop → "Finish!"; a Travelling crawl with nowhere to go
+// (the last stop got skipped en route) also offers "Finish!" rather than a dead
+// "Arrived".
+export function crawlButton(state, vm) {
+  switch (state.crawlPhase) {
+    case 'start':
+      return vm && vm.nextHop ? { label: 'Start', action: 'crawl-start' } : null;
+    case 'travelling':
+      return vm && vm.nextHop
+        ? { label: 'Arrived', action: 'crawl-arrive' }
+        : { label: 'Finish!', action: 'crawl-finish' };
+    case 'drinking':
+      if (!vm) return null;
+      return vm.nextHop
+        ? { label: 'Hit the Road', action: 'crawl-hitroad' }
+        : { label: 'Finish!', action: 'crawl-finish' };
+    default:
+      return null; // 'done' — terminal
+  }
+}
+
+// Start → Travelling: begin the crawl toward the first stop. legMin = the
+// first leg's planned time — arms the travel timer + late alarm when finite and
+// > 0; a null/0 leg means no timer (Start still works without a position).
+export function crawlStart(state, hopId, legMin, now) {
+  if (state.crawlPhase !== 'start' || !hopId) return false;
+  state.crawlPhase = 'travelling';
+  state.travelDue = legMin > 0
+    ? { toId: hopId, at: now + legMin * 60000, leftAt: now, min: legMin }
+    : null;
+  return true;
+}
+
+// Travelling → Drinking: arriving IS the check-in — the stay opens, the stop is
+// marked visited, the stay timer starts (checkInStop clears travelDue when it
+// names this stop, so the late alarm stands down).
+export function crawlArrive(state, hopId, now) {
+  if (state.crawlPhase !== 'travelling' || !hopId) return false;
+  checkInStop(state, hopId, now);
+  state.crawlPhase = 'drinking';
+  return true;
+}
+
+// Drinking → Travelling: leaving IS the check-out — the stay closes and is
+// logged with its duration, the travel timer arms for the next leg. legMin =
+// the next leg's planned time (null/0 → no timer, no alarm until one is known).
+export function crawlHitRoad(state, hopId, legMin, now) {
+  if (state.crawlPhase !== 'drinking') return false;
+  const closed = checkOutStop(state, now);
+  if (!closed) return false;
+  state.crawlPhase = 'travelling';
+  state.travelDue = hopId && legMin > 0
+    ? { toId: hopId, at: now + legMin * 60000, leftAt: now, min: legMin }
+    : null;
+  return true;
+}
+
+// → Done (terminal): "Finish!" — ONE press, no arm (the paused v0.5(f) two-step
+// arm stays unbuilt). Closes an open stay (Drinking at the last stop) so its
+// duration is logged; from the Travelling-with-nowhere-to-go edge there is no
+// open stay, so it just ends the crawl. End crawl / Clear all start a new one.
+export function crawlFinish(state, now) {
+  if (state.crawlPhase !== 'drinking' && state.crawlPhase !== 'travelling') return false;
+  checkOutStop(state, now); // no-op when there is no open stay
+  // The crawl is over — no deadline may keep alarming (the Travelling-with-
+  // nowhere-to-go edge can still carry a travelDue from the last leg).
+  state.travelDue = null;
+  state.crawlPhase = 'done';
+  return true;
+}
+
 // GPS auto check-in (v0.4.8, setting default ON): within ~40 m of the NEXT
-// stop checks you in (the timer starts). Off → manual Check-in only. False
+// stop checks you in (the timer starts). Off → manual only. v0.4.10: the auto
+// press IS "Arrived", a Travelling→Drinking move — so it only fires while the
+// crawl is Travelling (never before Start, never while Drinking/Done). False
 // when already checked in at that stop. Pure — testable without a DOM.
 export function shouldAutoCheckin(state, vm) {
   if (!state.crawlSettings.autoCheckin) return false;
+  if (state.crawlPhase !== 'travelling') return false; // only "Arrived" auto-presses
   const hop = vm && vm.nextHop;
   const pos = state.position;
   if (!hop || !pos) return false;

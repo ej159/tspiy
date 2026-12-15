@@ -332,6 +332,9 @@ main {
 .checkin-at { font-weight: 600; }
 .checkin-timer { font-variant-numeric: tabular-nums; color: var(--muted); }
 .checkin-timer.warn { color: var(--amber); font-weight: 700; }
+/* v0.4.10 item 4: the ONE big crawl button (Start / Arrived / Hit the Road /
+   Finish!) — yellow (.btn.primary), full width of the location box. */
+.crawl-btn { width: 100%; padding: 12px 14px; font-size: 16px; }
 
 /* v0.4.8: the LATE alarm (travel time passed, not checked in) and the
    plan-changed hint — amber like the dinner "too early" status. */

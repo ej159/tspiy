@@ -5,13 +5,51 @@ Pick an area on a map, find the pubs/bars inside it, get an efficient
 dinner reservation), then run the night live with "on the crawl" mode.
 
 The route (`routeIds`) is the single source of truth. **Find pubs** fills the
-candidate pool and plans it once (straight-line); **Plan tour** is the
+candidate pool and plans it once (drive-first, crow fallback); **Plan tour** is the
 orienteering planner — it selects the most pubs that fit your night and orders
 them. Toggling Plan ↔ On the crawl draws the identical line — the crawl never
 re-solves behind your back.
 
 No build step: vanilla ES modules + [Leaflet 1.9.4](https://leafletjs.com/) from a
 pinned CDN. Installable as a PWA.
+
+## v0.4.10: one big crawl button, drive by default, the INFEASIBLE verdict has ONE home
+
+- **No stale INFEASIBLE — root cause fixed.** The verdict was being re-derived
+  in TWO places: the gated plan report (card 5) AND the dinner card's live
+  simulation (card 4), which re-ran on every render — before any plan had ever
+  run, and again after every reload. The dinner card now only PROJECTS ("about
+  12 min EARLY for the window — Plan tour checks the window", quiet amber notes,
+  never a verdict). The INFEASIBLE verdict lives in exactly ONE place — the top
+  of the **5 · Tour** card — and appears only when the most recent plan attempt
+  genuinely failed: never before an attempt, never after a later success, never
+  spontaneously after a reload or Clear all (the report is transient; the Find
+  status line points at the tour card instead of quoting a verdict).
+- **Drive is the default kind of distance.** The Plan-basis default is Drive
+  (crow is the visible fallback when road times can't be fetched), Find's
+  automatic plan now uses the same drive-first solver as Plan tour, and the
+  tour list's leg distances follow the active basis (road distance from the
+  cached OSRM matrix when there is one) — the same treatment the v0.4.9 drop
+  suggestion already had. A saved Crow choice is kept.
+- **Miles are the default.** The distance-unit default is now mi; a saved km
+  choice survives (migrated), Clear all resets to mi.
+- **On-crawl pane order.** The location box now sits directly under the route
+  header, ABOVE the next-stop box: header → location → next stop → (near you)
+  → previous stops → suggestion → skipped.
+- **The crawl is ONE big yellow button.** In the green Current-location box,
+  one button drives the whole night: **Start** (begins the crawl, arms the
+  first leg's travel timer) → **Arrived** (= check-in: the stay opens, the
+  timer runs, the stop is visited; numbering unchanged) → **Hit the Road**
+  (= check-out: the stay closes and is logged, the next leg's timer + late
+  alarm arm) → … → **Finish!** at the last stop (one press, terminal). The
+  separate Check-in/Check-out buttons and the next-stop box's Arrived button
+  are gone. GPS auto check-in SURVIVES — it IS the Arrived press, and fires
+  only while Travelling (never before Start, never while Drinking/Done); the
+  setting still toggles it and the manual button is always there. The geo
+  Navigate link, both timers and the stay log are unchanged. The phase is
+  persisted: a mid-crawl reload lands you back in the right state (old
+  v0.4.8/9 saves are migrated from their stay state). No route yet? The box
+  says "Plan a tour first" instead of offering a dead button.
 
 ## v0.4.9: one dwell source, road-time drop suggestion, travel-leg timer
 

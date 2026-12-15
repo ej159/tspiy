@@ -28,14 +28,15 @@ export const state = {
                             // re-includes them.
   starredIds: [],           // "must visit" pubs — mandatory in every planned tour
   routeSolved: false,       // routeIds is the result of the last Plan tour (else: stale)
-  solveBasis: 'crow',       // what the plan used: 'crow' (straight-line) | 'drive' (OSRM road times)
+  solveBasis: 'drive',      // v0.4.10: DRIVE is the default kind of distance — 'drive' (OSRM road
+                            // times, crow fallback when unavailable) | 'crow' (straight-line)
   visitedIds: [],           // on-crawl: reached
   skippedIds: [],           // on-crawl: "not now" pool (stay in routeIds, re-addable)
   position: null,           // {lat,lng,accuracy,manual?} (transient)
   positionError: null,      // transient
   manualPos: null,          // on-crawl: position set by tapping the map or snapping to a pub
                             // ({lat,lng,snapId?}); persisted, overrides GPS until "Use GPS"
-  units: 'km',              // distance display units: 'km' | 'mi' (minutes are always minutes)
+  units: 'mi',              // v0.4.10: miles are the default — 'km' | 'mi' (minutes are always minutes)
   startPoint: null,         // explicit start (depot): {lat,lng,poiId:id|null}. null → default:
                             // current location. poiId: a found pub serving as the start — it
                             // leaves the visitable pool (v0.4.1) until the role is removed.
@@ -60,6 +61,13 @@ export const state = {
   checkIn: null,
   visitLog: [],
   travelDue: null,
+  // v0.4.10 item 4: the four-state crawl machine. ONE big button (in the green
+  // Current-location box) moves the crawl: 'start' --Start--> 'travelling'
+  // --Arrived--> 'drinking' --Hit the Road--> 'travelling' … --Finish! (last
+  // stop)--> 'done' (terminal). The stays are still checkInStop/checkOutStop;
+  // the phase is the machine's position in the cycle. Persisted (a mid-crawl
+  // reload restores it); derived from the v0.4.8/9 fields on old saves.
+  crawlPhase: 'start',
   crawlSettings: {          // v0.4.8: minimal crawl settings (no framework)
     autoCheckin: true,      // GPS within ~40 m of the next stop checks you in
     stayAlarmMin: 5,        // alarm when the dwell countdown has this long left
@@ -279,8 +287,10 @@ export function migratePersisted(data) {
   if (typeof data.routeSolved !== 'boolean') {
     data.routeSolved = !data.routeManual && data.routeIds.length > 0;
   }
-  data.solveBasis = data.solveBasis === 'drive' ? 'drive' : 'crow';
-  data.units = data.units === 'mi' ? 'mi' : 'km';
+  // v0.4.10: Drive and miles are the DEFAULTS — a saved 'crow'/'km' is a user
+  // choice and is kept; missing/garbage falls to the new default.
+  data.solveBasis = data.solveBasis === 'crow' ? 'crow' : 'drive';
+  data.units = data.units === 'km' ? 'km' : 'mi';
   if (!Array.isArray(data.starredIds)) data.starredIds = [];
   for (const dead of ['selectedIds', 'hiddenIds', 'dismissedIds', 'forcedNextId', 'travelMode', 'routeManual']) {
     delete data[dead];
@@ -289,6 +299,7 @@ export function migratePersisted(data) {
   migrateV042(data);
   migrateV048(data);
   migrateV049(data);
+  migrateV0410(data);
   return data;
 }
 
@@ -410,6 +421,23 @@ function migrateV049(data) {
   }
 }
 
+// v0.4.10 item 4: the four-state crawl machine. Old saves predate crawlPhase —
+// derive it from the v0.4.8/9 stay state so a mid-crawl reload lands in the
+// right phase: an open stay is Drinking; a travel deadline (or any visited stop
+// with neither an open stay nor a deadline — between stops, leg time unknown)
+// is Travelling; otherwise the crawl has not begun. A save that already carries
+// a valid phase (re-saved by v0.4.10+) is left untouched.
+function migrateV0410(data) {
+  const p = data.crawlPhase;
+  if (p === 'start' || p === 'travelling' || p === 'drinking' || p === 'done') return;
+  data.crawlPhase = data.checkIn
+    ? 'drinking'
+    : data.travelDue
+      ? 'travelling'
+      : (Array.isArray(data.visitedIds) && data.visitedIds.length) ? 'travelling'
+        : 'start';
+}
+
 function validPoint(p) {
   return !!p && typeof p === 'object' && Number.isFinite(p.lat) && Number.isFinite(p.lng)
     && Math.abs(p.lat) <= 90 && Math.abs(p.lng) <= 180;
@@ -447,11 +475,11 @@ export function clearAll() {
     excludedIds: [],
     starredIds: [],
     routeSolved: false,
-    solveBasis: 'crow',
+    solveBasis: 'drive', // v0.4.10: drive is the default kind of distance
     visitedIds: [],
     skippedIds: [],
     manualPos: null,
-    units: 'km',
+    units: 'mi', // v0.4.10: miles are the default
     startPoint: null,
     startPlan: null,
     dwellPerStop: DEFAULT_DWELL_PER_STOP, // v0.4.9: the start card's input resets with the wipe
@@ -462,19 +490,21 @@ export function clearAll() {
     checkIn: null,
     visitLog: [],
     travelDue: null,
+    crawlPhase: 'start', // v0.4.10: the crawl machine resets with the wipe
   });
   try { localStorage.removeItem(STORAGE_KEY); } catch (e) { /* ignore */ }
 }
 
 // v0.4.9 item 1: the "Find pubs" status line — ONE source for the message,
 // re-queried after EVERY plan attempt (doFindPubs' auto-plan AND doPlanTour),
-// so a stale INFEASIBLE can never survive a new attempt: success (a route was
-// generated) → "tour planned"; a new failure → the new reason; no pubs → the
-// lookup hint. Pure — testable.
+// so a stale verdict can never survive a new attempt: success (a route was
+// generated) → "tour planned"; a failed attempt → points at the tour card
+// (the INFEASIBLE verdict itself lives ONLY at the top of the Tour card, v0.4.10);
+// no pubs → the lookup hint. Pure — testable.
 export function planFindMessage(poiCount, routeCount, lastPlan) {
   if (!poiCount) return 'No pubs found in that area. Try a bigger area.';
   const n = `${poiCount} pub${poiCount === 1 ? '' : 's'} found`;
   return lastPlan && !lastPlan.feasible
-    ? `${n} — the plan is INFEASIBLE, see the route card.`
+    ? `${n} — the latest plan needs attention, see the tour card.`
     : `${n} — tour planned (${routeCount} stop${routeCount === 1 ? '' : 's'}).`;
 }

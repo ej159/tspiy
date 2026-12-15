@@ -148,17 +148,20 @@
 
         <div class="card">
           <h2>5 · Tour</h2>
+          <!-- v0.4.10: the plan verdict (INFEASIBLE / drops) lives HERE, at the
+               TOP of the Tour card, and only after a real plan attempt — the
+               one gated source (app.js renderPlanReport). -->
+          <div id="plan-report" hidden></div>
           <div id="route-summary" class="route-summary"></div>
           <div id="route-list" class="route-list"></div>
-          <div id="plan-report" hidden></div>
           <div class="row spread solve-row">
             <div class="segmented" role="group" aria-label="Plan basis">
-              <button class="seg-btn active" type="button" data-action="basis" data-mode="crow">Crow</button>
-              <button class="seg-btn" type="button" data-action="basis" data-mode="drive">Drive</button>
+              <button class="seg-btn" type="button" data-action="basis" data-mode="crow">Crow</button>
+              <button class="seg-btn active" type="button" data-action="basis" data-mode="drive">Drive</button>
             </div>
             <div class="segmented" role="group" aria-label="Distance units">
-              <button class="seg-btn active" type="button" data-action="units" data-mode="km">km</button>
-              <button class="seg-btn" type="button" data-action="units" data-mode="mi">mi</button>
+              <button class="seg-btn" type="button" data-action="units" data-mode="km">km</button>
+              <button class="seg-btn active" type="button" data-action="units" data-mode="mi">mi</button>
             </div>
             <button class="btn solve" type="button" data-action="plan" id="btn-plan">Plan tour</button>
           </div>
@@ -172,12 +175,12 @@
 
       <!-- ============ ON THE CRAWL ============ -->
       <!-- Always-visible boxes, top to bottom: route header + stats (+ stale
-           hint + crawl settings) → next stop (Arrived / Skip / Remove,
-           alternatives + route-from-here inside) → LOCATION BOX — one state
-           at a time: green Current Location (Check-in/Check-out + dwell
-           timer) XOR blue Selected Location (browse ‹ › + Move position
-           here) → (near you) → previous stops (durations + un-visit) →
-           drop suggestion → skipped. -->
+           hint + crawl settings) → LOCATION BOX — one state at a time: green
+           Current Location (the ONE big crawl button + dwell timer) XOR blue
+           Selected Location (browse ‹ › + Move position here) → next stop
+           (Skip / Remove, alternatives + route-from-here inside) → (near you)
+           → previous stops (durations + un-visit) → drop suggestion → skipped.
+           v0.4.10 item 3: the location box moved ABOVE the next-stop box. -->
       <div id="oncrawl-view" hidden>
         <div class="card">
           <div class="row spread">
@@ -198,6 +201,8 @@
           </details>
         </div>
 
+        <div class="card loc-box" id="loc-box"></div>
+
         <div class="card next-card" id="next-hop-card">
           <div id="next-hop-body"></div>
           <div id="alt-wrap" hidden>
@@ -210,8 +215,6 @@
             <div id="route-from-list"></div>
           </details>
         </div>
-
-        <div class="card loc-box" id="loc-box"></div>
 
         <div class="card" id="nearby-card" hidden>
           <h2>Near you</h2>
