@@ -1,4 +1,5 @@
-// geo.js — distance, time, formatting and geolocation helpers (straight-line model).
+// geo.js — distance, time and formatting helpers (straight-line model).
+// v0.4.11: the geolocation watch is GONE with GPS — this file is pure math/formatting.
 
 export const R_EARTH_KM = 6371;
 
@@ -94,31 +95,6 @@ export function geoHref(lat, lng, name) {
   const label = encodeURIComponent(name == null ? '' : String(name))
     .replace(/\(/g, '%28').replace(/\)/g, '%29');
   return `geo:${coords}?q=${coords}(${label})`;
-}
-
-// Watch the device position. Returns the watchId (or null if unsupported).
-export function watchPosition(onUpdate, onError) {
-  if (!('geolocation' in navigator)) {
-    if (onError) onError('Geolocation is not supported by this browser.');
-    return null;
-  }
-  return navigator.geolocation.watchPosition(
-    (pos) =>
-      onUpdate({
-        lat: pos.coords.latitude,
-        lng: pos.coords.longitude,
-        accuracy: pos.coords.accuracy,
-        at: pos.timestamp,
-      }),
-    (err) => { if (onError) onError(err.message); },
-    { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 }
-  );
-}
-
-export function stopPosition(watchId) {
-  if (watchId != null && 'geolocation' in navigator) {
-    navigator.geolocation.clearWatch(watchId);
-  }
 }
 
 // Approximate a circle (centre {lat,lng}, radius metres) as a closed polygon

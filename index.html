@@ -70,9 +70,9 @@
               <select id="start-poi" class="input" aria-label="Start from a found pub"></select>
             </label>
             <button class="btn tiny" type="button" data-action="pick-start" id="btn-pick-start" style="align-self:flex-end;margin-bottom:2px">Set start on map</button>
-            <button class="btn tiny ghost" type="button" data-action="clear-start" id="btn-clear-start" hidden title="Reset: stop using the pinned start and follow your current location again">Use my current location</button>
+            <button class="btn tiny ghost" type="button" data-action="clear-start" id="btn-clear-start" hidden title="Reset: drop the pinned start (the route becomes an open path, stop 1 is the route's first stop)">Clear start point</button>
           </div>
-          <div class="hint">The start follows your current location until you set it — pick a found pub or place a point on the map. An explicit start never moves with you. A found pub used as the start leaves the visitable pool until you reset it.</div>
+          <div class="hint">Pick a found pub or place a point on the map to close the circuit. A found pub used as the start leaves the visitable pool until you reset it. With no start set the route stays an open path (no depot, no return leg) and the crawl’s stop 1 is the route’s first stop.</div>
           <div class="row time-row">
             <label class="field">Start by
               <input type="time" id="start-target-time" class="input" aria-label="Start by time">
@@ -81,7 +81,7 @@
               <input type="time" id="end-time" class="input" aria-label="Finish by time, default midnight">
             </label>
           </div>
-          <div class="hint">You must be able to <strong>depart the last pub</strong> by <strong>Finish by</strong> (default midnight; a time behind the start is read as the next day) — travel + every dwell, dinner included, counted up to that point. The walk back to the start is untimed (but minimised). Plan tour fits as many candidate pubs as it can into [start, finish-by].</div>
+          <div class="hint">You must be able to <strong>depart the last pub</strong> by <strong>Finish by</strong> (default midnight; a time behind the start is read as the next day) — travel + every dwell, dinner included, counted up to that point. The walk back to the start is untimed (but minimised). <strong>TSP</strong> visits EVERY pub and fails when the budget can’t fit them all (then the best tour that fits is shown instead); <strong>OP</strong> selects the max-count subset that fits.</div>
           <label class="slider-row">Time at the start
             <input type="range" id="start-dwell-slider" min="0" max="120" step="5" value="0">
             <input type="number" id="start-dwell-num" class="dwell-num" min="0" max="600" step="5" value="0" aria-label="Minutes at the start before departure">
@@ -155,6 +155,10 @@
           <div id="route-summary" class="route-summary"></div>
           <div id="route-list" class="route-list"></div>
           <div class="row spread solve-row">
+            <div class="segmented" role="group" aria-label="Solver">
+              <button class="seg-btn active" type="button" data-action="solver" data-mode="tsp" title="Full tour — visit every pub">TSP</button>
+              <button class="seg-btn" type="button" data-action="solver" data-mode="op" title="Orienteering — the best tour that fits">OP</button>
+            </div>
             <div class="segmented" role="group" aria-label="Plan basis">
               <button class="seg-btn" type="button" data-action="basis" data-mode="crow">Crow</button>
               <button class="seg-btn active" type="button" data-action="basis" data-mode="drive">Drive</button>
@@ -176,11 +180,12 @@
       <!-- ============ ON THE CRAWL ============ -->
       <!-- Always-visible boxes, top to bottom: route header + stats (+ stale
            hint + crawl settings) → LOCATION BOX — one state at a time: green
-           Current Location (the ONE big crawl button + dwell timer) XOR blue
-           Selected Location (browse ‹ › + Move position here) → next stop
-           (Skip / Remove, alternatives + route-from-here inside) → (near you)
-           → previous stops (durations + un-visit) → drop suggestion → skipped.
-           v0.4.10 item 3: the location box moved ABOVE the next-stop box. -->
+           Current Location (the current tour stop + the ONE big crawl button +
+           dwell timer) XOR blue Selected Location (browse ‹ ›) → next stop
+           (Skip / Remove, alternatives + route-from-here inside) → previous
+           stops (durations + un-visit) → drop suggestion → skipped.
+           v0.4.10 item 3: the location box moved ABOVE the next-stop box.
+           v0.4.11: GPS gone — the current location IS the current tour stop. -->
       <div id="oncrawl-view" hidden>
         <div class="card">
           <div class="row spread">
@@ -193,7 +198,6 @@
           <div id="dinner-status" hidden></div>
           <details id="crawl-settings">
             <summary>Crawl settings ▾</summary>
-            <label class="switch-row"><input type="checkbox" id="set-autocheckin"> GPS auto check-in (within ~40&nbsp;m of the next stop)</label>
             <label class="slider-row">Stay alarm
               <input type="number" id="set-stayalarm" class="dwell-num" min="1" max="60" step="1" value="5" aria-label="Minutes before the end of the dwell at which the alarm fires">
               <span class="hint dwell-unit">min left</span>
@@ -214,11 +218,6 @@
             <summary>Route from here ▾</summary>
             <div id="route-from-list"></div>
           </details>
-        </div>
-
-        <div class="card" id="nearby-card" hidden>
-          <h2>Near you</h2>
-          <div id="nearby-list" class="alt-list"></div>
         </div>
 
         <div class="card" id="prev-card">

@@ -5,6 +5,8 @@
 // start→finish-by budget and writes the tour into routeIds. v0.4.10: Drive is
 // the default kind of distance — both the Plan tour button and Find's
 // automatic plan try the OSRM road matrix first and fall back to crow.
+// v0.4.11: the TSP full-tour planner is the DEFAULT solver (OP one tap away);
+// GPS/position is gone — the current tour stop IS the location.
 
 import {
   state, save, load, clearAll, pubById,
@@ -14,23 +16,21 @@ import {
   isDinnerStopId, isRoleLocked, startPoiId, planFindMessage,
 } from './store.js';
 import { findPubs } from './overpass.js';
-import { planRoute, planTour, simulateRoute } from './route.js';
+import { planRoute, planTour, planFullTour, simulateRoute } from './route.js';
 import { getRoadMatrix, cachedMatrixFor, projectedMatrixFor } from './matrix.js';
 import {
   haversine, travelMinutes, formatDistance, formatTime, formatClock, parseClock,
-  wrapPastMidnight, circleToPolygon, watchPosition, stopPosition, pointInPolygon,
-  geoHref,
+  wrapPastMidnight, circleToPolygon, pointInPolygon, geoHref,
 } from './geo.js';
 import {
   computeOncrawl, routeOrderFrom, skipPub, unskipPub, dinnerSlack,
-  unvisit, shouldAutoCheckin, travelAlarm,
+  unvisit, travelAlarm,
   stayTimerText, travelTimerText, travelBetweenLog,
   crawlButton, crawlStart, crawlArrive, crawlHitRoad, crawlFinish,
 } from './oncrawl.js';
 import {
   initMap, setDraft, clearDraft, showArea, renderPois, renderRoute, renderSpecial,
-  renderPosition, renderSelection, addLocateControl, removeLocateControl,
-  fitArea, fitPubs, flyToPosition,
+  renderSelection, fitArea, fitPubs,
 } from './map.js';
 
 const $ = (s) => document.querySelector(s);
@@ -42,14 +42,11 @@ let draftCenter = null;     // {lat,lng} while drawing a radius
 let draftRadius = 500;      // metres
 let loading = false;
 let findMessage = '';
-let watchId = null;
-let locateControl = null;
 let markerKey = '';         // skip marker re-render when nothing changed
 let pubFilter = '';         // search-bar filter for the pub dropdown (transient)
 let clearArmed = false;     // "clear all": first click arms, second click confirms
 let clearArmTimer = null;
 let flashTimer = null;
-let unvisitGuard = null;    // v0.4.8: a just-unvisited stop isn't auto re-checked-in while you stand at it
 let pickStart = false;      // planner: next map tap sets the start point
 let pickDinner = false;     // planner: next map tap sets a hand-picked dinner point
 let dinnerFormOpen = false; // planner: dinner card shows the picker even with no reservation yet
@@ -58,8 +55,9 @@ let matrixHint = null;      // visible "road times unavailable — using crow" h
 let selectedPoiId = null;   // on-crawl: pub picked for the Location card
 let crawlStartMinutes = nowMinutes(); // crawl start time (default: now, editable)
 let lastPlan = null;        // v0.4.2: the last Plan tour's report (transient):
-                            // { droppedIds, reason, violation, feasible } — what
-                            // was dropped and why a plan is infeasible. Not
+                            // { droppedIds, reason, violation, feasible, fellBack } —
+                            // what was dropped, why a plan is infeasible, and whether
+                            // the TSP full tour fell back to OP (v0.4.11). Not
                             // persisted: re-planning regenerates it.
 
 function nowMinutes() {
@@ -264,14 +262,11 @@ $('#dwell-dinner-num').addEventListener('change', (e) => {
   render();
 });
 
-// v0.4.8: crawl settings — the minimal surface (GPS auto check-in, stay alarm
-// threshold). No framework: clamped inline, persisted with the rest of the
-// state. v0.4.9: the "Planned dwell" input is GONE from here — the check-in
-// countdown reads state.dwellPerStop (the start card's "Per stop" input).
-$('#set-autocheckin').addEventListener('change', (e) => {
-  state.crawlSettings.autoCheckin = e.target.checked;
-  save();
-});
+// v0.4.8: crawl settings — the minimal surface (stay alarm threshold). No
+// framework: clamped inline, persisted with the rest of the state. v0.4.9:
+// the "Planned dwell" input is GONE from here — the check-in countdown reads
+// state.dwellPerStop (the start card's "Per stop" input). v0.4.11: GPS auto
+// check-in is GONE with GPS — the manual big button is the only way in.
 $('#set-stayalarm').addEventListener('change', (e) => {
   const n = Number(e.target.value);
   state.crawlSettings.stayAlarmMin = Number.isFinite(n) ? Math.min(60, Math.max(1, Math.round(n))) : 5;
@@ -279,14 +274,6 @@ $('#set-stayalarm').addEventListener('change', (e) => {
   render();
 });
 
-// The GPS watch runs in BOTH modes: the default start point follows the
-// current location (an explicitly-set start point never moves with the user).
-if (state.manualPos) {
-  state.position = { ...state.manualPos, accuracy: 0, manual: true };
-  ensureLocate();
-} else {
-  startWatch();
-}
 render();
 
 if ('serviceWorker' in navigator) {
@@ -299,10 +286,9 @@ if ('serviceWorker' in navigator) {
 // elapsed; the "drink up" alarm class flips when the threshold is crossed).
 // v0.4.9: the travel-leg timer ticks the same way while no stay is open
 // (elapsed since check-out + the planned-leg countdown). The LATE alarm is
-// time-triggered too: with a manual (frozen) position nothing else
-// re-renders, so the tick fires ONE render when the travel deadline crosses
-// unmet (the flag stops per-second re-renders; any user action re-renders
-// anyway).
+// time-triggered too, so the tick fires ONE render when the travel deadline
+// crosses unmet (the flag stops per-second re-renders; any user action
+// re-renders anyway).
 let alarmFiredFor = 0;
 setInterval(() => {
   const el = document.querySelector('#checkin-timer');
@@ -341,65 +327,14 @@ function setMode(mode) {
     return;
   }
   state.mode = mode;
-  if (mode === 'oncrawl') {
-    if (state.manualPos) {
-      // A manually patched position overrides GPS until the user opts back in.
-      state.position = { ...state.manualPos, accuracy: 0, manual: true };
-      ensureLocate();
-    } else {
-      startWatch();
-    }
-  } else {
-    // Planner: the GPS watch keeps running (the default start point follows
-    // your location); only the on-crawl UI state goes away.
-    if (!state.manualPos) startWatch();
+  if (mode !== 'oncrawl') {
+    // Planner: only the on-crawl UI state goes away (v0.4.11: no GPS watch —
+    // there is no position to follow any more).
     selectedPoiId = null;
-    removeLocateControl(locateControl);
-    locateControl = null;
     renderRoute([]);
-    renderPosition(null);
   }
   save();
   render();
-}
-
-function startWatch() {
-  if (watchId == null) {
-    watchId = watchPosition(
-      (pos) => { state.position = pos; render(); },
-      (msg) => { state.positionError = msg; render(); }
-    );
-    if (watchId == null) state.positionError = 'Geolocation is not supported by this browser.';
-  }
-  ensureLocate();
-}
-
-function ensureLocate() {
-  // The locate control is an on-crawl affordance; the planner watches GPS for
-  // the default start point but doesn't show the control.
-  if (state.mode !== 'oncrawl') return;
-  if (!locateControl) {
-    locateControl = addLocateControl(() => flyToPosition(state.position));
-  }
-}
-
-// Patch the position by hand (snap): stops GPS, persists the spot so a reload
-// mid-crawl keeps it. snapId records a "snapped to pub" fix. This is what
-// "Move position here" and "Arrived" use (v0.4.8: the only manual position
-// path left — "Set on map" is gone, the position comes from GPS or a snap).
-function setPositionManual(lat, lng, snapId = null) {
-  state.position = { lat, lng, accuracy: 0, manual: true };
-  state.manualPos = { lat, lng, snapId };
-  state.positionError = null;
-  stopWatch();
-  ensureLocate();
-  save();
-  render();
-}
-
-function stopWatch() {
-  stopPosition(watchId);
-  watchId = null;
 }
 
 // ---- planner route -------------------------------------------------------
@@ -416,11 +351,11 @@ function routeStops() {
   }).filter(Boolean);
 }
 
-// The resolved start (depot) as a matrix node, or null when nothing is known:
-// an explicitly-set start point wins; otherwise the default follows the
-// current location (GPS or manual). An explicit start never moves with the user.
+// The resolved start (depot) as a matrix node, or null when no start is set.
+// v0.4.11: GPS is gone — there is no "follow my current location" default any
+// more; null → degraded open-path mode (no depot, no budget, no S/F rows).
 function startNode() {
-  const pt = state.startPoint || state.position;
+  const pt = state.startPoint;
   return pt ? { id: START_ID, name: 'Start', lat: pt.lat, lng: pt.lng } : null;
 }
 
@@ -634,20 +569,23 @@ function routeStats(stops, opts = {}) {
   return { km, min: travelMinutes(km, 'walking'), label: 'straight-line crow estimates', road: false };
 }
 
-// Distance/time for ONE leg (your position → a pub, or pub → pub).
-// Drive basis: road times from the cached matrix when BOTH ends are POIs
-// (position snapped to a pub, or any two route stops — the matrix covers the
-// depot too). From a free GPS/manual point that one leg stays straight-line,
-// computed at driving speed, and labelled as such. Crow basis: straight-line
-// walking. The mode follows the ACTIVE basis whether or not the route is
-// solved yet (bug B: it used to fall through to "walking" when unsolved).
+// Distance/time for ONE leg (pub → pub; v0.4.11: from the CURRENT TOUR STOP —
+// no GPS). Drive basis: road times from the cached matrix when BOTH ends are
+// route members. The start pub is the one exception that needs a swap: the
+// depot node (START_ID) carries its coords in the matrix, so a leg FROM the
+// start pub resolves through the depot node and still gets road times.
+// From any point outside the matrix the leg stays straight-line at driving
+// speed and is labelled as such. Crow basis: straight-line walking. The mode
+// follows the ACTIVE basis whether or not the route is solved yet (bug B: it
+// used to fall through to "walking" when unsolved).
 // Returns { km, min, label, mode }.
 function legStats(from, to, fromPub = null) {
   const km = haversine(from, to);
   if (state.solveBasis === 'drive') {
-    if (fromPub && to && to.id) {
-      const m = projectedMatrixFor(circuitNodes(), [fromPub, to]) ||
-        cachedMatrixFor([fromPub, to]);
+    const fp = fromPub && startPoiId() && fromPub.id === startPoiId() ? startNode() : fromPub;
+    if (fp && to && to.id) {
+      const m = projectedMatrixFor(circuitNodes(), [fp, to]) ||
+        cachedMatrixFor([fp, to]);
       const sec = m && m.durations && m.durations[0] ? m.durations[0][1] : null;
       const meters = m && m.distances && m.distances[0] ? m.distances[0][1] : null;
       if (typeof sec === 'number' && Number.isFinite(sec) &&
@@ -771,62 +709,35 @@ function onPanelClick(e) {
       save();
       render();
       break;
-    case 'snap': {
-      const pub = pubById(id);
-      if (pub) setPositionManual(pub.lat, pub.lng, pub.id);
-      break;
-    }
-    // v0.4.8: "Use GPS" is gone from the box as a standing control — but a
-    // snap STOPS the GPS watch, so this recovery (shown only while the
-    // position is manual) is the only way back to GPS. Without it, one snap
-    // would freeze the position forever and break auto check-in at every
-    // later stop.
-    case 'use-gps':
-      state.manualPos = null;
-      state.position = null;
-      state.positionError = null;
-      startWatch();
-      save();
-      render();
-      break;
-    // v0.4.10 item 4: the four-state crawl machine — ONE big button in the
-    // green Current-location box moves the crawl: Start (crawl not begun) →
-    // Travelling (the first leg's travel timer arms) → Arrived = check-in
-    // (Drinking: stay opens, timer runs) → Hit the Road = check-out
-    // (Travelling: stay logged, next leg armed) … Finish! at the LAST stop
-    // (terminal). The stays are still checkInStop/checkOutStop (timers
-    // unchanged); the phase is the machine's position. GPS auto check-in IS
-    // the "Arrived" move and fires only while Travelling (gated in
-    // shouldAutoCheckin). The old Check-in/Check-out/Arrived buttons are gone.
+    // v0.4.10 item 4, v0.4.11 item 3: the four-state crawl machine — ONE big
+    // button in the green Current-location box moves the crawl: Start =
+    // check-in AT stop 1 (the start pub IS stop 1 — no travel leg; degraded
+    // mode: the route's first stop) → Drinking → Hit the Road = check-out
+    // (Travelling: stay logged, next leg armed) → Arrived = check-in
+    // (Drinking) … Finish! at the LAST stop (terminal). The stays are still
+    // checkInStop/checkOutStop (timers unchanged); the phase is the machine's
+    // position. v0.4.11: GPS auto check-in is gone — the button is the only way.
     case 'crawl-start': {
       const vm = computeOncrawl(state);
-      const hop = vm.nextHop;
-      if (!hop) { flashHint('Plan a tour first — there is no stop to crawl to yet.'); break; }
-      // First leg: from the current location (or the start point) to stop 1.
-      const from = state.position || startNode();
-      const fromPub = state.manualPos && state.manualPos.snapId
-        ? pubById(state.manualPos.snapId)
-        : from && from.id === START_ID ? from : null;
-      const leg = from ? legStats(from, hop, fromPub) : null;
-      const min = leg && Number.isFinite(leg.min) && leg.min > 0 ? leg.min : null;
-      if (crawlStart(state, hop.id, min, Date.now())) { save(); render(); }
+      const stop1 = vm.startStop || vm.nextHop;
+      if (!stop1) { flashHint('Plan a tour first — there is no stop to crawl to yet.'); break; }
+      if (crawlStart(state, stop1.id, Date.now())) { save(); render(); }
       break;
     }
     case 'crawl-arrive': {
       const vm = computeOncrawl(state);
       const hop = vm.nextHop;
       if (!hop) { flashHint('Nowhere to arrive — every remaining stop is skipped.'); break; }
-      // Arrived IS the check-in (stay opens, timer starts). The position is
-      // NOT moved — GPS / snap / selection manage it (Navigate: geo link).
-      if (crawlArrive(state, hop.id, Date.now())) { unvisitGuard = null; save(); render(); }
+      // Arrived IS the check-in (stay opens, timer starts).
+      if (crawlArrive(state, hop.id, Date.now())) { save(); render(); }
       break;
     }
     case 'crawl-hitroad': {
       // Leaving IS the check-out: the stay closes and is logged, the next
       // leg's travel timer + late alarm arm (leg time known → crow/road).
-      const openId = state.checkIn ? state.checkIn.id : null;
-      const from = openId ? pubById(openId) : null;
+      // vm.here IS the open stay's pub (it resolves the pseudo-stops too).
       const vm = computeOncrawl(state);
+      const from = vm.here;
       const hop = vm.nextHop;
       const leg = from && hop ? legStats(from, hop, from) : null;
       const min = leg && Number.isFinite(leg.min) && leg.min > 0 ? leg.min : null;
@@ -849,6 +760,15 @@ function onPanelClick(e) {
       save();
       render();
       break;
+    // v0.4.11 item 2: the solver toggle — 'tsp' (visit ALL pool points, the
+    // default) | 'op' (orienteering: the best tour that fits). Switching
+    // after a plan leaves the old tour on screen — stale until Plan tour.
+    case 'solver':
+      state.solver = mode === 'op' ? 'op' : 'tsp';
+      markRouteStale();
+      save();
+      render();
+      break;
     case 'units':
       state.units = mode === 'mi' ? 'mi' : 'km';
       save();
@@ -862,12 +782,10 @@ function onPanelClick(e) {
     case 'force-next': moveToFront(id); save(); render(); break; // progression, not an edit
     case 'unskip': unskipPub(state, id); afterCrawlAction(); break;
     // v0.4.8 item 7: un-visit a previous stop (mistake correction) — it
-    // leaves the log and returns to the route as not visited.
-    // v0.4.8 item 7: un-visit a previous stop (mistake correction) — it
-    // leaves the log and returns to the route as not visited. The guard
-    // stops the auto check-in from instantly re-visiting the stop you are
-    // still standing at (which would make the ✕ look broken).
-    case 'unvisit': unvisitGuard = id; unvisit(state, id); save(); render(); break;
+    // leaves the log and returns to the route as not visited. v0.4.11:
+    // un-visiting the open stay also moves the machine (un-visit stop 1 →
+    // back to Start; any other open stay → Travelling — see oncrawl.unvisit).
+    case 'unvisit': unvisit(state, id); save(); render(); break;
     case 'end-crawl': endCrawl(); break;
     case 'clear-all':
       if (!clearArmed) {
@@ -935,10 +853,11 @@ function planOptsFor(set, matrix) {
 // Write a plan result into the state: routeIds BECOMES the planned tour;
 // lastPlan records the drops / infeasibility for the route card. A 'no-time'
 // result (finish-by at/before the start) plans nothing — the current tour is
-// kept and the card says why.
-function applyPlan(set, result, basis) {
+// kept and the card says why. `fellBack`: the TSP full tour couldn't fit and
+// the OP planner's result is what's shown (v0.4.11 item 2).
+function applyPlan(set, result, basis, fellBack = false) {
   if (result.reason === 'no-time') {
-    lastPlan = { droppedIds: [], reason: 'no-time', violation: 0, feasible: false };
+    lastPlan = { droppedIds: [], reason: 'no-time', violation: 0, feasible: false, fellBack: false };
     return;
   }
   state.routeIds = result.order.slice(1).map((i) => set.nodes[i].id); // depot leads → drop it
@@ -949,32 +868,52 @@ function applyPlan(set, result, basis) {
     reason: result.reason,
     violation: result.violation,
     feasible: result.feasible,
+    fellBack,
   };
+}
+
+// v0.4.11 item 2: the SELECTED solver. 'tsp' (default) plans the FULL tour —
+// every pool point, depot pinned — and fails ('budget') when the
+// [departure, finish-by] bound can't fit them all; on that failure the OP
+// planner runs AUTOMATICALLY and its result (the best tour that fits + the
+// dropped list) is shown with a notice (fellBack). 'op' is the original
+// behaviour, unchanged. 'no-time' (finish-by at/before the start) is shared:
+// nothing is planned either way. The dinner window is SOFT for TSP: dinner
+// stays in the tour, the violation is reported (the card warns how far off).
+function runSelectedSolver(set, matrix) {
+  const opts = planOptsFor(set, matrix);
+  if (state.solver === 'tsp') {
+    const full = planFullTour(set.nodes, opts);
+    if (full.feasible || full.reason !== 'budget') return { result: full, fellBack: false };
+    return { result: planTour(set.nodes, opts), fellBack: true };
+  }
+  return { result: planTour(set.nodes, opts), fellBack: false };
 }
 
 // v0.4.10 item 1: Drive is the default kind of distance. ONE solver path for
 // the Plan tour button AND Find's automatic plan: on the Drive basis, try the
 // OSRM road matrix (cached per node-set; the depot joins it as an extra
-// coordinate, over the 100-node cap it refuses → crow) and fall back to crow
-// with a visible hint whenever it can't be fetched — planning never blocks on
-// the network. Returns { result, basis }; result is null only when there is no
+// coordinate, over the 100-node cap it refuses → crow — the cap is shared by
+// BOTH solvers) and fall back to crow with a visible hint whenever it can't
+// be fetched — planning never blocks on the network. Returns
+// { result, fellBack, basis }; result is null only when there is no
 // resolvable start (the caller then does the degraded open path — v0.4.1: no
 // depot, no budget, no selection).
 async function solveSet(set) {
   let basis = state.solveBasis;
-  let result = null;
+  let out = null;
   if (basis === 'drive' && startNode()) {
     const res = await getRoadMatrix(set.nodes);
     if (res.ok) {
-      result = planTour(set.nodes, planOptsFor(set, res.durations));
+      out = runSelectedSolver(set, res.durations);
     } else {
       console.info('OSRM fallback:', res.reason);
       basis = 'crow';
       matrixHint = 'road times unavailable — using crow';
     }
   }
-  if (!result && startNode()) result = planTour(set.nodes, planOptsFor(set, null));
-  return { result, basis };
+  if (!out && startNode()) out = runSelectedSolver(set, null);
+  return out ? { ...out, basis } : { result: null, fellBack: false, basis };
 }
 
 // The only user-triggered plan. Crow: straight-line greedy insertion +
@@ -988,10 +927,10 @@ async function doPlanTour() {
   solving = true;
   matrixHint = null;
   render();
-  const { result, basis } = await solveSet(set);
+  const { result, fellBack, basis } = await solveSet(set);
   solving = false;
   if (result) {
-    applyPlan(set, result, basis);
+    applyPlan(set, result, basis, fellBack);
   } else {
     // Degraded open path (v0.4.1): no depot, no budget, no selection.
     state.routeIds = planRoute(set.nodes).map((i) => set.nodes[i].id);
@@ -1110,14 +1049,14 @@ async function doFindPubs() {
       // fallback (with a visible hint). The solve is async now: hold the
       // solving flag so "Plan tour" can't race it.
       solving = true;
-      const { result, basis } = await solveSet(set);
+      const { result, fellBack, basis } = await solveSet(set);
       solving = false;
       if (result.reason === 'no-time') {
         // Degenerate budget (finish-by at/before the start): no auto-plan —
         // the route card explains it when Plan tour is pressed.
         state.routeSolved = false;
       } else {
-        applyPlan(set, result, basis);
+        applyPlan(set, result, basis, fellBack);
       }
     } else {
       state.routeIds = planRoute(set.nodes).map((i) => set.nodes[i].id); // degraded open path
@@ -1146,10 +1085,6 @@ function endCrawl() {
   // a new crawl begins at Start (Clear all resets it too).
   selectedPoiId = null;
   state.mode = 'planner';
-  stopWatch();
-  state.position = null;
-  removeLocateControl(locateControl);
-  locateControl = null;
   save();
   render();
 }
@@ -1181,14 +1116,10 @@ function doClearAll() {
   dinnerFormOpen = false;
   crawlStartMinutes = nowMinutes();
   markerKey = '';
-  stopWatch();
-  removeLocateControl(locateControl);
-  locateControl = null;
   clearDraft();
   showArea(null);
   renderPois([]);
   renderRoute([]);
-  renderPosition(null);
   render();
 }
 
@@ -1280,16 +1211,23 @@ function renderPlanner() {
   renderPlanReport();
 
   // map markers — ALL found POIs; out-of-tour stay dimmed
-  const routeIds = route.map((p) => p.id);
   const dinnerId = state.dinner ? (state.dinner.poiId || DINNER_ID) : null;
   const startId = startPoiId();
+  // v0.4.11 item 4: route pubs wear their tour number (the 5·Tour list's
+  // numbering — 1..n) and the start pub carries 'S' (so the special S below
+  // is skipped — no overlap). Non-route pubs stay plain amber; visited
+  // darkens. Numbering lives until the tour is cleared.
+  const labels = new Map(route.map((p, i) => [p.id, String(i + 1)]));
+  if (startId) labels.set(startId, 'S');
   // startId/dinnerId in the key: the popup's active role buttons must refresh
-  // when a role is set or cleared (v0.4.3).
-  const key = `planner|${routeIds.join(',')}|${state.starredIds.join(',')}|${state.pois.length}|${dinnerId || ''}|${startId || ''}`;
+  // when a role is set or cleared (v0.4.3). v0.4.11: visitedIds joins the key
+  // — the visited darkening must refresh with it.
+  const key = `planner|${route.map((p) => p.id).join(',')}|${state.starredIds.join(',')}|${state.pois.length}|${state.visitedIds.join(',')}|${dinnerId || ''}|${startId || ''}`;
   if (key !== markerKey) {
     renderPois(state.pois, {
-      routeIds,
       starredIds: state.starredIds,
+      labels,
+      visitedIds: state.visitedIds,
       dinnerId,
       startId,
       onRoleAction: popupRoleAction,
@@ -1319,7 +1257,9 @@ function renderPlanner() {
   // connecting path waits for Plan tour (or the one-shot plan after Find).
   if (state.routeSolved) renderRoute(route, { start }); // circuit closes at the depot
   else renderRoute([]);
-  renderSpecial(start, state.dinner && !state.dinner.poiId ? state.dinner.point : null);
+  // v0.4.11: the start PUB's marker carries the 'S' — skip the special S to
+  // avoid the overlap; a map-point start keeps its special S.
+  renderSpecial(startId ? null : start, state.dinner && !state.dinner.poiId ? state.dinner.point : null);
   renderSelection(null); // no selection in the planner — clear any leftover ring/lines
 }
 
@@ -1363,6 +1303,10 @@ function renderPlanControls() {
   document.querySelectorAll('[data-action="units"]').forEach((b) => {
     b.classList.toggle('active', b.dataset.mode === state.units);
   });
+  // v0.4.11 item 2: the solver toggle sits with the basis/units controls.
+  document.querySelectorAll('[data-action="solver"]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.mode === state.solver);
+  });
   const btn = $('#btn-plan');
   const { nodes } = planningSet();
   const stale = !state.routeSolved && nodes.length >= 2;
@@ -1387,7 +1331,10 @@ function renderPlanControls() {
 // The plan report (v0.4.2): what the last Plan tour dropped and why, or why
 // the plan is INFEASIBLE — the OP planner may DROP non-mandatory candidates
 // that don't fit the [start, finish-by] budget; mandatory (starred + dinner)
-// are never dropped, they make the plan infeasible instead.
+// are never dropped, they make the plan infeasible instead. v0.4.11 item 2:
+// a TSP full-tour budget failure auto-falls-back to OP — the notice says so
+// (when OP found a tour that fits), and the TSP SOFT dinner (feasible but
+// outside the window) warns how far off it lands.
 function renderPlanReport() {
   const el = $('#plan-report');
   if (!el) return;
@@ -1395,6 +1342,11 @@ function renderPlanReport() {
   el.hidden = false;
   const endLabel = formatClock(endByMinutes());
   let html = '';
+  // v0.4.11: the TSP full tour couldn't fit and OP ran instead — only worth
+  // saying when OP actually found a tour (both failed → INFEASIBLE speaks).
+  if (lastPlan.fellBack && lastPlan.feasible) {
+    html += `<div class="sim-warn">Couldn't fit all pubs — showing the best tour that fits (the full-tour plan overruns ${endLabel}). The dropped pubs below stay candidates.</div>`;
+  }
   if (lastPlan.reason === 'no-time') {
     html += `<div class="sim-bad">INFEASIBLE — the finish-by time (${endLabel}) is at or before the start. Set a later finish-by (or an earlier start) and plan again.</div>`;
   } else if (lastPlan.reason === 'mandatory-overflow') {
@@ -1410,6 +1362,16 @@ function renderPlanReport() {
       ? (arr < win.earliestMin ? ' EARLY' : arr > win.latestMin ? ' LATE' : '')
       : '';
     html += `<div class="sim-bad">INFEASIBLE — no tour of the candidates fits the budget AND lands dinner inside its window${win ? ` (${formatClock(win.earliestMin)}–${formatClock(win.latestMin)})` : ''}${side ? `: the best tour arrives ${formatTime(v)} ${side}` : ''}. Move the dinner reservation, widen the window, or plan again with more time.</div>`;
+  }
+  // v0.4.11: the TSP SOFT dinner — feasible, but the arrival lands outside
+  // the window (only TSP can be feasible with a violation: an OP window miss
+  // is infeasible). Keep dinner, say how far off it lands.
+  if (lastPlan.feasible && lastPlan.violation > 0) {
+    const win = dinnerWindow();
+    const res = simulateCurrent();
+    const arr = res ? res.sim.dinnerArrivalMin : null;
+    const side = win && arr != null ? (arr < win.earliestMin ? 'before' : 'after') : 'outside';
+    html += `<div class="sim-warn">Dinner lands about ${formatTime(lastPlan.violation)} ${side} its window — kept anyway: the full-tour plan visits every pub. Move the reservation or widen the window to bring it back inside.</div>`;
   }
   if (lastPlan.droppedIds.length) {
     const names = lastPlan.droppedIds
@@ -1462,7 +1424,7 @@ function renderRouteList(route) {
     const startPub = startPoiId() ? pubById(startPoiId()) : null;
     const sName = startPub
       ? esc(startPub.name || 'Unnamed pub')
-      : state.startPoint ? 'Your start point' : 'Your location';
+      : 'Your start point';
     html += `<div class="route-row route-endpoint">
       <span class="route-num endpoint-s">S</span>
       <span class="route-name">${sName}</span>
@@ -1507,14 +1469,14 @@ function renderStartCard() {
   // Static shells live in index.html; this fills them (inputs survive
   // re-renders, so an open dropdown / mid-typed time is not clobbered).
   const explicit = !!state.startPoint;
-  const resolved = startNode();
+  // v0.4.11: no GPS — there is no "follow my current location" default. With
+  // no start set the route stays an open path (degraded); the crawl's stop 1
+  // is then the route's first stop.
   const where = explicit
     ? (startPoiId()
-      ? 'A found pub is the start — the route starts and ends there, and the pub leaves the visitable pool until you reset.'
-      : 'Pinned on the map — the route starts and ends here.')
-    : resolved
-      ? 'Following your current location.'
-      : 'No location yet — share your location or set the start on the map. Until then the route stays an open path (no return leg).';
+      ? 'A found pub is the start — stop 1 of the crawl, and the route starts and ends there. The pub leaves the visitable pool until you reset.'
+      : 'Pinned on the map — stop 1 of the crawl; the route starts and ends here.')
+    : 'No start set — the route stays an open path (no depot, no return leg) and the crawl’s stop 1 is the route’s first stop. Pick a pub or set the start on the map to close the circuit.';
   $('#start-where').textContent = where;
   $('#start-pick-hint').hidden = !pickStart;
 
@@ -1524,9 +1486,9 @@ function renderStartCard() {
   const key = state.pois.map((p) => p.id).join(',') + '|' + (startPoiId() || '@none');
   if (sel.dataset.key !== key) {
     sel.innerHTML =
-      (!explicit ? '<option value="" selected>— follow my current location —</option>'
+      (!explicit ? '<option value="" selected>— no start set —</option>'
         : startPoiId() ? ''
-        : '<option value="" selected>— map point / current location —</option>') +
+        : '<option value="" selected>— map point —</option>') +
       state.pois
         .map((p) => `<option value="${esc(p.id)}"${startPoiId() === p.id ? ' selected' : ''}>${esc(p.name || 'Unnamed pub')}</option>`)
         .join('');
@@ -1676,14 +1638,13 @@ function renderDinnerCard() {
 
 /**
  * Live dinner status for the on-crawl pane (v0.4.2): are we running late or
- * too early for dinner, and by how much? The ETA comes from the timeline the
- * pane already has: with a position, walk the REMAINING stops from where we
- * are (each stop before dinner adds its dwell); without one, fall back to the
- * planned timeline (simulateCurrent). Mode 1 compares against the hard window
- * [T−30, T]; mode 2 against the optimiser's picked time (when the plan knows
- * it) and the user's range. Returns null when there is nothing to say.
+ * too early for dinner, and by how much? v0.4.11: position-free — the ETA
+ * comes from the planned timeline (simulateCurrent). Mode 1 compares against
+ * the hard window [T−30, T]; mode 2 against the optimiser's picked time (when
+ * the plan knows it) and the user's range. Returns null when there is nothing
+ * to say.
  */
-function dinnerLiveStatus(vm) {
+function dinnerLiveStatus() {
   const d = state.dinner;
   if (!d) return null;
   const dinnerId = d.poiId || DINNER_ID;
@@ -1691,26 +1652,8 @@ function dinnerLiveStatus(vm) {
   if (!state.routeIds.includes(dinnerId)) return null; // dinner left the route
   const win = dinnerWindow();
   if (!win) return null; // no usable window → nothing to be late/early for
-  let etaMin = null;
-  if (state.position) {
-    // ETA from NOW along the remaining route, stopping AT dinner's arrival.
-    const snapPub = state.position.manual && state.manualPos && state.manualPos.snapId
-      ? pubById(state.manualPos.snapId)
-      : null;
-    let t = nowMinutes();
-    let prev = state.position;
-    let prevPub = snapPub;
-    for (const p of vm.routePubs) {
-      t += legStats(prev, p, prevPub).min;
-      if (p.id === dinnerId) { etaMin = t; break; }
-      t += state.dwellPerStop;
-      prev = p;
-      prevPub = pubById(p.id) || null; // a hand-picked dinner point is not a POI
-    }
-  } else {
-    const res = simulateCurrent();
-    if (res && res.sim.dinnerArrivalMin != null) etaMin = res.sim.dinnerArrivalMin;
-  }
+  const res = simulateCurrent();
+  const etaMin = res && res.sim.dinnerArrivalMin != null ? res.sim.dinnerArrivalMin : null;
   if (etaMin == null) return null; // dinner not reachable on the remaining route
   // Mode 2: the LATE bound is the optimiser's picked time when the plan knows
   // one inside the range; else the range end. The EARLY bound is always the
@@ -1726,7 +1669,7 @@ function dinnerLiveStatus(vm) {
 
 function renderDinnerStatus(vm) {
   const el = $('#dinner-status');
-  const info = dinnerLiveStatus(vm);
+  const info = dinnerLiveStatus();
   if (!info) { el.hidden = true; el.innerHTML = ''; return; }
   el.hidden = false;
   if (info.visited) { el.innerHTML = '<div class="sim-ok">Dinner — visited ✓</div>'; return; }
@@ -1745,27 +1688,6 @@ function renderOncrawl() {
   // basis has a cached matrix for the remaining stops (see suggestionMatrixFor).
   const vm = computeOncrawl(state, { durationsFor: suggestionMatrixFor });
 
-  // v0.4.8 item 5 / v0.4.10 item 4: GPS auto check-in (setting, default ON) —
-  // within ~40 m of the next stop the machine's "Arrived" move fires: the
-  // stay opens, the timer starts, the stop is marked visited (numbering
-  // unchanged). It only fires while the crawl is Travelling (gated in
-  // shouldAutoCheckin — never before Start, never while Drinking/Done).
-  // Setting OFF → the manual big button only.
-  // unvisitGuard: a just-unvisited stop is NOT auto re-checked-in while you
-  // still stand at it (the ✕ would look broken); the guard lifts once the
-  // position moves away, and an explicit Arrived clears it outright.
-  if (unvisitGuard) {
-    const gPub = pubById(unvisitGuard);
-    if (!gPub || !state.position || haversine(state.position, gPub) >= 0.04) {
-      unvisitGuard = null;
-    }
-  }
-  if (shouldAutoCheckin(state, vm) && vm.nextHop.id !== unvisitGuard) {
-    crawlArrive(state, vm.nextHop.id, Date.now());
-    save();
-    return render(); // recompute with the open stay
-  }
-
   // Display numbering re-roots at the selected pub (bug A): the selected pub
   // becomes stop 1 ("from here"), later stops count up, and earlier ones wrap
   // to the end (the route is a circuit). DISPLAY ONLY — the journey itself is
@@ -1777,8 +1699,12 @@ function renderOncrawl() {
   // v0.4.6: the header quotes the NUMBERED next stop (the route list below,
   // vm.stops) so "Stop x of n" matches the highlighted row even when a skip
   // or "Go next" makes visitedCount+1 drift from the list's numbering.
+  // v0.4.11 item 3: before Start the current location IS stop 1 (the start
+  // pub) — the header reads "Stop 1 of n" until the crawl moves on.
   const nextStop = vm.stops.find((s) => s.next);
-  const stopNo = nextStop ? nextStop.num : Math.min(vm.visitedCount + 1, vm.totalCount);
+  const stopNo = state.crawlPhase === 'start' && vm.startStop
+    ? 1
+    : nextStop ? nextStop.num : Math.min(vm.visitedCount + 1, vm.totalCount);
   $('#crawl-progress').textContent = vm.done
     ? (vm.totalCount ? `${vm.totalCount} of ${vm.totalCount} stops done` : 'No stops left')
     : `Stop ${stopNo} of ${vm.totalCount} · ${vm.routePubs.length} to go`;
@@ -1791,7 +1717,8 @@ function renderOncrawl() {
       : '<span class="hint">No stops in this route yet — add pubs in Plan mode.</span>';
   } else {
     // "To go" = the rest of the circuit: first remaining stop → … → depot.
-    // The leg from your position to the first stop is the next-stop box's job.
+    // The leg from the current tour stop to the next stop is the next-stop
+    // box's job.
     // Follows the ACTIVE basis: road times from cache when solved with Drive.
     const s = routeStats(vm.routePubs, { fromDepot: false });
     roadUsed = s.road;
@@ -1849,33 +1776,34 @@ function renderOncrawl() {
   if (crawlStale) staleHint.textContent = 'Plan changed — press Plan tour (Plan mode) to re-apply.';
 
   // v0.4.8: keep the crawl-settings controls in sync (never mid-typing).
-  const acBox = $('#set-autocheckin');
-  if (document.activeElement !== acBox) acBox.checked = state.crawlSettings.autoCheckin;
   setInput($('#set-stayalarm'), String(state.crawlSettings.stayAlarmMin));
 
   // v0.4.2: live dinner status — late / too early / on track, with the slack.
   renderDinnerStatus(vm);
 
   renderLocationBox(vm);
-  renderNearby();
 
   // Next stop box (orange): the next hop on top; alternatives and the
   // "Route from here" dropdown live INSIDE this box (static shells in
   // index.html, so the <details> open state survives re-renders).
+  // v0.4.11 item 5: gated on THE TOUR + the crawl phase — never on a
+  // position (GPS is gone; the old gate checked a leftover position flag,
+  // which is why this box said "once we know where you are" while the
+  // location box right above it showed the tour stop). Tour exists → the
+  // next stop ALWAYS appears; no tour → say to plan one.
   const body = $('#next-hop-body');
-  const snapPub = state.position && state.position.manual && state.manualPos && state.manualPos.snapId
-    ? pubById(state.manualPos.snapId)
-    : null;
-  if (!state.position) {
-    body.innerHTML = '<div class="hint">Next stop appears once we know where you are.</div>';
+  if (state.routeIds.length === 0) {
+    body.innerHTML = '<div class="hint">Plan a tour to see your next stop.</div>';
   } else if (vm.done) {
     body.innerHTML = '<div class="hint">No pubs left to visit.</div>';
   } else {
     const pub = vm.nextHop;
-    // Position → next stop: road times when Drive and both ends are POIs
-    // (position snapped to a pub); from a free GPS/manual point this one leg
-    // stays straight-line at driving speed — labelled either way.
-    const leg = legStats(state.position, pub, snapPub);
+    // v0.4.11: the leg runs from the CURRENT TOUR POSITION (vm.here — the
+    // open stay's pub, the last logged stay, the start stop, or the route's
+    // first stop), on the active basis. Shown only when `here` is not the
+    // next hop itself (the degraded no-start pre-Start edge).
+    const here = vm.here;
+    const leg = here && here.id !== pub.id ? legStats(here, pub, here) : null;
     // v0.4.2: "Navigate" hands the device's maps app the next stop's coords via
     // a geo: URI (latitude FIRST). The next stop is a found POI or a hand-picked
     // dinner point — both carry lat/lng; the link is omitted if coords aren't
@@ -1892,7 +1820,7 @@ function renderOncrawl() {
     body.innerHTML = `
       <div class="hint">Next stop</div>
       <div class="next-name">${nextNum ? `<span class="route-num">${nextNum}</span>` : ''}${starBtn(pub)} ${isDinnerStopId(pub.id) ? '<span class="d-badge" title="Dinner reservation">D</span> ' : ''}${esc(stopName)}</div>
-      <div class="next-meta">${formatDistance(leg.km, state.units)} · ${formatTime(leg.min)} ${leg.mode} <span class="hint">(${leg.label})</span></div>
+      ${leg ? `<div class="next-meta">${formatDistance(leg.km, state.units)} · ${formatTime(leg.min)} ${leg.mode} <span class="hint">(${leg.label})</span></div>` : ''}
       ${navHref ? `<div class="next-nav"><a class="btn small ghost" href="${navHref}" rel="noopener">📍 Navigate to ${esc(stopName)}</a></div>` : ''}
       ${late ? `<div class="loc-note warn">⏰ Travel time to ${esc(stopName)} has passed — check in when you arrive.</div>` : ''}
       <div class="row">
@@ -1901,9 +1829,12 @@ function renderOncrawl() {
       </div>`;
   }
 
-  // alternatives — inside the next-stop box. Times on the ACTIVE basis (bug
-  // B): road times from the cached matrix when both ends are route POIs under
-  // Drive, else the basis's straight-line estimate — same legStats the boxes use.
+  // alternatives — inside the next-stop box. v0.4.11: the list is the
+  // remaining route minus the next hop, in route order (position-free); each
+  // leg runs from the CURRENT TOUR POSITION (vm.here) on the ACTIVE basis —
+  // road times from the cached matrix when both ends are route members under
+  // Drive, else the basis's straight-line estimate (same legStats the boxes
+  // use).
   const altWrap = $('#alt-wrap');
   $('#alt-basis-hint').textContent = state.solveBasis === 'drive'
     ? 'Drive basis — OSRM road times where cached, else driving-speed estimates'
@@ -1913,12 +1844,12 @@ function renderOncrawl() {
   } else {
     altWrap.hidden = false;
     $('#alt-list').innerHTML = vm.alternatives.map((a) => {
-      const leg = legStats(state.position, a.pub, snapPub);
+      const leg = vm.here ? legStats(vm.here, a.pub, vm.here) : null;
       return `
       <div class="alt-row">
         ${starBtn(a.pub)}
         <span class="alt-name">${esc(a.pub.name || 'Unnamed pub')}</span>
-        <span class="alt-meta">${formatDistance(leg.km, state.units)} · ${formatTime(leg.min)} ${leg.mode === 'drive' ? 'drive' : 'walk'}</span>
+        ${leg ? `<span class="alt-meta">${formatDistance(leg.km, state.units)} · ${formatTime(leg.min)} ${leg.mode === 'drive' ? 'drive' : 'walk'}</span>` : ''}
         <button class="btn tiny" type="button" data-action="force-next" data-id="${esc(a.pub.id)}">Go next</button>
       </div>`;
     }).join('');
@@ -1943,9 +1874,11 @@ function renderOncrawl() {
 
   // v0.4.9 item 3: the drop suggestion — crow (straight-line) by default, or
   // ROAD TIME when the Drive basis has a cached matrix for the remaining stops.
-  // The basis note quotes whichever estimate produced the number.
+  // The basis note quotes whichever estimate produced the number. v0.4.11:
+  // gated on the suggestion alone — it is solved from the current tour
+  // position (vm.here), never from a GPS fix.
   const banner = $('#suggestion-banner');
-  if (vm.suggestion && state.position) {
+  if (vm.suggestion) {
     const s = vm.suggestion;
     const drive = s.unit === 'min';
     const saveMin = drive ? s.cost : travelMinutes(s.cost, 'walking');
@@ -1967,21 +1900,29 @@ function renderOncrawl() {
     `<button class="chip" type="button" data-action="unskip" data-id="${esc(p.id)}">↩ ${esc(p.name || 'unnamed')}</button>`
   ).join('');
 
-  // map — ALL found POIs in both modes; out-of-route dimmed, nothing hidden.
-  // Marker numbers follow the re-rooted display order (bug A).
-  const routeIds = displayRoute.map((p) => p.id);
+  // Map — ALL found POIs in both modes; out-of-route dimmed, nothing hidden.
+  // v0.4.11 item 4: route pubs wear their CRAWL-ORDER number — stop 1 (the
+  // start pub) shows 'S', the rest count up 2, 3, … (1..n in degraded mode) —
+  // over the FULL route order, stable (the display re-rooting above is the
+  // dropdown's business, not the map's). Visited keeps its number and
+  // darkens; non-route pubs stay plain amber; dinner keeps its D. Numbering
+  // lives until the tour is cleared.
+  const labels = new Map();
+  for (const s of vm.stops) {
+    labels.set(s.pub.id, s.pub.id === vm.startStop?.id ? 'S' : String(s.num));
+  }
   const dinnerId = state.dinner ? (state.dinner.poiId || DINNER_ID) : null;
   const startId = startPoiId();
   // dinnerId/startId in the key: the popup's active role buttons + the D
   // marker must refresh when a role is set or cleared from the popup (v0.4.3).
-  // visitedIds dropped from the key in v0.4.4: marker look no longer depends
-  // on the visited state (the on-crawl pane tracks progress instead).
-  const key = `oncrawl|${routeIds.join(',')}|${state.starredIds.join(',')}|${vm.nextHop?.id || ''}|${dinnerId || ''}|${startId || ''}`;
+  // v0.4.11: the stable route order, the start stop and visitedIds join the
+  // key — the numbers and the visited darkening must refresh with them.
+  const key = `oncrawl|${state.routeIds.join(',')}|${vm.startStop?.id || ''}|${state.visitedIds.join(',')}|${state.starredIds.join(',')}|${dinnerId || ''}|${startId || ''}`;
   if (key !== markerKey) {
     renderPois(state.pois, {
-      routeIds,
       starredIds: state.starredIds,
-      highlightNextId: vm.nextHop?.id || null,
+      labels,
+      visitedIds: state.visitedIds,
       dinnerId,
       startId,
       onRoleAction: popupRoleAction,
@@ -2013,42 +1954,37 @@ function renderOncrawl() {
     }
   }
   renderSelection(sel, selLines);
-  // The route line closes back to the depot in BOTH modes (v0.4); the dashed
-  // leg from your position to the first stop is an on-crawl-only extra.
-  renderRoute(vm.routePubs, { from: state.position, start: startNode() });
-  // Explicit S/D markers stay visible on-crawl (a GPS-following default start
-  // would just sit under the position dot — the position dot IS that marker).
-  renderSpecial(state.startPoint, state.dinner && !state.dinner.poiId ? state.dinner.point : null);
-  renderPosition(state.position);
+  // The route line closes back to the depot in BOTH modes (v0.4). v0.4.11:
+  // the dashed position→first-stop leg is gone with GPS.
+  renderRoute(vm.routePubs, { start: startNode() });
+  // Explicit S/D markers stay visible on-crawl. v0.4.11: when the start is a
+  // PUB its marker already carries the 'S' (item 4) — the special S is
+  // skipped to avoid the overlap; a map-point start keeps its special S.
+  renderSpecial(startId ? null : startNode(), state.dinner && !state.dinner.poiId ? state.dinner.point : null);
 }
 
-// v0.4.8 item 3: ONE location box, ONE state at a time — green "Current
-// Location" XOR blue "Selected Location". Selecting a pub (map tap, ‹ ›
-// browse, the Route-from-here dropdown) → blue; "Return to current location"
-// / clearing the selection → green; "Move position here" (snap) → green. A
-// selection inside the ~40 m auto check-in radius IS the current location, so
-// it gets cleared (the box stays green). Item 4: the "I'm here ✓" button is
-// gone — "Move position here" is the only move verb; Check-in/Check-out
-// (item 5) live in the green box.
+// v0.4.8 item 3, v0.4.11 item 1: ONE location box, ONE state at a time —
+// green "Current Location" XOR blue "Selected Location". The current location
+// IS the CURRENT TOUR STOP (vm.here) — there is no GPS any more. Selecting a
+// pub (map tap, ‹ › browse, the Route-from-here dropdown) → blue; "Return to
+// current location" / clearing the selection → green. A selection ON the
+// current tour stop's pub IS the current location, so it gets cleared (the
+// box stays green — the XOR holds).
 function renderLocationBox(vm) {
   const box = $('#loc-box');
-  const pos = state.position;
 
   let sel = selectedPoiId ? pubById(selectedPoiId) : null;
-  if (sel && pos && haversine(pos, sel) < 0.04) {
-    selectedPoiId = null; // inside the auto check-in radius: it's "here"
+  if (sel && vm.here && sel.id === vm.here.id) {
+    selectedPoiId = null; // it IS the current location: stay green
     sel = null;
   }
 
   // -- blue: speculating about a selected pub --
   if (sel) {
-    const snapPub = pos && pos.manual && state.manualPos && state.manualPos.snapId
-      ? pubById(state.manualPos.snapId)
-      : null;
-    const leg = pos ? legStats(pos, sel, snapPub) : null;
+    const leg = vm.here ? legStats(vm.here, sel, vm.here) : null;
     const meta = leg
-      ? `${formatDistance(leg.km, state.units)} · ${formatTime(leg.min)} ${leg.mode} from you <span class="hint">(${leg.label})</span>`
-      : 'Set your location first, then this shows the distance from you.';
+      ? `${formatDistance(leg.km, state.units)} · ${formatTime(leg.min)} ${leg.mode} from ${esc(vm.here.name || 'your current stop')} <span class="hint">(${leg.label})</span>`
+      : 'Plan a tour to measure from your current stop.';
     const idx = vm.stops.findIndex((s) => s.pub.id === sel.id);
     const stopNum = idx >= 0 ? vm.stops[idx].num : null;
     box.innerHTML = `
@@ -2059,7 +1995,6 @@ function renderLocationBox(vm) {
         <div class="loc-controls">
           <button class="btn small" type="button" data-action="browse-prev" ${idx > 0 ? '' : 'disabled'} aria-label="Previous stop">‹</button>
           <button class="btn small" type="button" data-action="browse-next" ${vm.stops.length && idx < vm.stops.length - 1 ? '' : 'disabled'} aria-label="Next stop">›</button>
-          <button class="btn small" type="button" data-action="snap" data-id="${esc(sel.id)}" title="Move my current location to this pub">Move position here</button>
           ${state.routeIds.includes(sel.id)
             ? `<button class="btn small danger" type="button" data-action="remove-pub" data-id="${esc(sel.id)}" ${isStarred(sel.id) ? 'disabled title="Un-star to remove"' : 'title="Exclude from candidacy and the tour"'}>Exclude</button>`
             : ''}
@@ -2069,98 +2004,56 @@ function renderLocationBox(vm) {
     return;
   }
 
-  // -- green: the current location (GPS, or snapped to a pub) --
-  let source;
-  if (!pos) {
-    source = state.positionError
-      ? `Location unavailable: ${esc(state.positionError)}`
-      : 'Waiting for your location…';
-  } else if (pos.manual) {
-    const snap = state.manualPos && state.manualPos.snapId ? pubById(state.manualPos.snapId) : null;
-    source = snap ? `Snapped to ${esc(snap.name || 'unnamed pub')}` : 'Set manually';
-  } else {
-    source = pos.accuracy != null ? `GPS · ±${Math.round(pos.accuracy)} m` : 'GPS';
-  }
-  const posStatus = pos && pos.manual
-    ? 'GPS is off'
-    : watchId != null
-      ? (state.positionError ? 'GPS not available' : 'Using GPS')
-      : pos
-        ? 'No GPS watch running'
-        : 'Waiting for your location…';
-  // The recovery button: only while the position is a snap (a snap stops the
-  // GPS watch; this is the only way back — see the use-gps dispatch case).
-  const gpsBack = pos && pos.manual
-    ? `<button class="btn tiny ghost" type="button" data-action="use-gps">Use GPS</button>`
-    : '';
-
-  const c = state.checkIn;
-  const cPub = c ? pubById(c.id) : null;
-  let timerHtml = '';
-  if (c) {
-    const since = formatClock((((c.at / 60000) % 1440) + 1440) % 1440);
+  // -- green: the current location = the current tour stop --
+  // v0.4.11: the source / posStatus / "Use GPS" recovery lines are gone —
+  // the tour itself is the position. One dwell source: the stay timer reads
+  // stayTimerText (state.dwellPerStop). The travel-leg timer reads
+  // travelTimerText (travelDue). Before Start the start pub is ALREADY the
+  // current location, but the stay timer does NOT open until Start (item 3).
+  const here = vm.here;
+  const hereName = esc(here ? (here.name || 'unnamed pub') : 'the first stop');
+  let headHtml = '';
+  if (state.crawlPhase === 'done') {
+    headHtml = `<div class="checkin-now"><div class="checkin-at">🍻 Crawl finished${vm.totalCount ? ` — ${vm.visitedCount} of ${vm.totalCount} stops visited` : ''}. End crawl or Clear all to start a new one.</div></div>`;
+  } else if (state.checkIn) {
+    const since = formatClock((((state.checkIn.at / 60000) % 1440) + 1440) % 1440);
     const t = stayTimerText(state, Date.now());
-    timerHtml = `
+    headHtml = `
       <div class="checkin-now">
-        <div class="checkin-at">At ${esc(cPub ? (cPub.name || 'unnamed pub') : 'a stop')} since ${since}</div>
+        <div class="checkin-at">At ${hereName} since ${since}</div>
         <div id="checkin-timer" class="checkin-timer${t.alarm ? ' warn' : ''}">${t.alarm ? '🍻 ' : ''}${t.txt}</div>
       </div>`;
+  } else if (state.crawlPhase === 'start') {
+    headHtml = `<div class="checkin-now"><div class="checkin-at">At ${hereName} — press Start to begin the crawl.</div></div>`;
   } else {
-    // v0.4.9 item 4: the travel-leg timer — runs between check-out and the
-    // next check-in (elapsed since leaving + countdown of the planned leg).
-    // The 1 s tick updates #travel-timer in place; hidden for legacy saves
-    // without the leg time (the late alarm still works off `at` alone).
+    // Travelling: the travel-leg timer — elapsed since leaving + countdown of
+    // the planned leg. Hidden for legacy saves without the leg time (the late
+    // alarm still works off `at` alone).
     const tt = travelTimerText(state, Date.now());
     const hop = vm.nextHop;
-    timerHtml = tt
-      ? `<div class="checkin-now"><div class="checkin-at">Travelling to ${esc(hop ? (hop.name || 'the next stop') : 'the next stop')}</div><div id="travel-timer" class="checkin-timer${tt.over ? ' warn' : ''}">${tt.txt}</div></div>`
-      : '';
+    if (tt) {
+      headHtml = `<div class="checkin-now"><div class="checkin-at">Travelling to ${esc(hop ? (hop.name || 'the next stop') : 'the next stop')}</div><div id="travel-timer" class="checkin-timer${tt.over ? ' warn' : ''}">${tt.txt}</div></div>`;
+    }
   }
-  // v0.4.10 item 4: the ONE big button (yellow, full width) in the green box —
-  // Start / Arrived / Hit the Road / Finish!, decided by the crawl phase
-  // (crawlButton). Terminal phase: a finished note (End crawl / Clear all
-  // remain the reset paths). No route at all: a "plan a tour first" hint
-  // instead of a dead button. The old Check-in/Check-out buttons are gone —
-  // the machine drives them.
+  // v0.4.10 item 4: the ONE big button (yellow, full width) — Start / Arrived
+  // / Hit the Road / Finish!, decided by the crawl phase (crawlButton). No
+  // route and no start at all: a "plan a tour first" hint instead of a dead
+  // button. Terminal phase: the finished note above is the whole story.
   const btn = crawlButton(state, vm);
   let buttonHtml;
-  if (state.crawlPhase === 'done') {
-    buttonHtml = `<div class="checkin-now"><div class="checkin-at">🍻 Crawl finished${vm.totalCount ? ` — ${vm.visitedCount} of ${vm.totalCount} stops visited` : ''}. End crawl or Clear all to start a new one.</div></div>`;
-  } else if (!btn) {
+  if (btn) {
+    buttonHtml = `<div class="checkin-now"><button class="btn primary crawl-btn" type="button" data-action="${btn.action}">${btn.label}</button></div>`;
+  } else if (state.crawlPhase !== 'done') {
     buttonHtml = `<div class="checkin-now"><span class="hint">Plan a tour first — the crawl needs at least one stop.</span></div>`;
   } else {
-    buttonHtml = `<div class="checkin-now"><button class="btn primary crawl-btn" type="button" data-action="${btn.action}">${btn.label}</button></div>`;
+    buttonHtml = '';
   }
   box.innerHTML = `
     <div class="loc-sect current">
       <div class="loc-title">Current location</div>
-      <div class="hint">${source} · ${posStatus} ${gpsBack}</div>
-      ${timerHtml}
+      ${headHtml}
       ${buttonHtml}
     </div>`;
-}
-
-// GPS-drift fix: with GPS active, offer nearby pubs (within ~1 km) to snap
-// the position onto.
-function renderNearby() {
-  const card = $('#nearby-card');
-  const list = $('#nearby-list');
-  let near = [];
-  if (watchId != null && state.position && !state.position.manual) {
-    near = state.pois
-      .map((p) => ({ pub: p, km: haversine(state.position, p) }))
-      .filter((x) => x.km < 1)
-      .sort((a, b) => a.km - b.km)
-      .slice(0, 6);
-  }
-  card.hidden = near.length === 0;
-  if (!near.length) { list.innerHTML = ''; return; }
-  list.innerHTML = near.map((x) => `
-    <div class="alt-row">
-      <span class="alt-name">${esc(x.pub.name || 'Unnamed ' + (x.pub.amenity || 'pub'))}</span>
-      <span class="alt-meta">${formatDistance(x.km, state.units)}</span>
-      <button class="btn tiny" type="button" data-action="snap" data-id="${esc(x.pub.id)}">Snap</button>
-    </div>`).join('');
 }
 
 // ---- helpers -------------------------------------------------------------

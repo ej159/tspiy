@@ -1,4 +1,6 @@
-// map.js — Leaflet wiring: tiles, area drawing, POI markers, route line, position.
+// map.js — Leaflet wiring: tiles, area drawing, POI markers, route line,
+// selection. v0.4.11: the position layer is GONE (GPS removed) — the
+// selection ring keeps the positionPane (it still needs to sit above markers).
 
 import { haversine } from './geo.js';
 
@@ -14,7 +16,7 @@ export function initMap(el, h) {
   handlers = h;
   map = L.map(el).setView([51.505, -0.09], 13);
   L.tileLayer(TILE_URL, { attribution: TILE_ATTR, maxZoom: 19 }).addTo(map);
-  // Position lives in its own pane above every marker (markerPane is 600).
+  // The selection ring lives in its own pane above every marker (markerPane is 600).
   map.createPane('positionPane');
   map.getPane('positionPane').style.zIndex = 650;
   layers.draft = L.layerGroup().addTo(map);
@@ -22,7 +24,6 @@ export function initMap(el, h) {
   layers.pois = L.layerGroup().addTo(map);
   layers.route = L.layerGroup().addTo(map);
   layers.special = L.layerGroup().addTo(map);
-  layers.position = L.layerGroup().addTo(map);
   layers.selection = L.layerGroup().addTo(map);
   map.on('click', (e) => {
     if (handlers.onMapClick) handlers.onMapClick(e.latlng);
@@ -185,12 +186,13 @@ export function showArea(area, opts = {}) {
 
 // ---- POI markers --------------------------------------------------------
 
-// v0.4.4: a plain amber dot — no number badge (the user's ask) and no
-// per-state text; the only state left is the star (red, via cls).
-function pubIcon(cls) {
+// v0.4.11 item 4: an amber dot carrying its ROUTE NUMBER when it is a route
+// member (stop 1 shows 'S'); plain amber otherwise. `cls` adds the state
+// classes: 'starred' (red) and 'visited' (the number stays, the dot DARKENS).
+function pubIcon(cls, label) {
   return L.divIcon({
     className: 'pub-marker' + (cls ? ' ' + cls : ''),
-    html: '<div class="pub-dot"></div>',
+    html: `<div class="pub-dot"></div>${label ? `<span class="pub-num">${escapeHtml(label)}</span>` : ''}`,
     iconSize: [26, 26],
     iconAnchor: [13, 13],
   });
@@ -198,13 +200,14 @@ function pubIcon(cls) {
 
 /**
  * Render pub markers.
- * opts: { routeIds:[], starredIds:[], highlightNextId,
+ * opts: { starredIds:[], labels:Map<id,string>|null, visitedIds:[string]|null,
  *         dinnerId, startId, onClick(pub), onRoleAction(pub, role) }
- * v0.4.4: every pub dot is amber — no numbers, and no colour change for
- * route/visited state (clicking no longer greys a pub out). The star stays
- * red; selection keeps its own cues (blue ring + lines + location card). The
- * pub whose id matches `dinnerId` gets the distinctive "D" reservation marker
- * (no candidacy toggle — the reservation is managed from the dinner card).
+ * v0.4.11 item 4 (supersedes v0.4.4's "no numbers" for route pubs): every pub
+ * named by `labels` wears its number ('S' for stop 1, 2, 3, … for the rest);
+ * visited pubs keep their number and DARKEN (`.visited`); non-route pubs stay
+ * plain amber. The star stays red. The pub whose id matches `dinnerId` keeps
+ * the distinctive "D" reservation marker (no candidacy toggle — the
+ * reservation is managed from the dinner card).
  * Every popup carries the v0.4.3 role buttons (▶️ start / 🍽️ dinner),
  * dispatched through onRoleAction — the same role-assignment path as the
  * list pickers.
@@ -212,10 +215,11 @@ function pubIcon(cls) {
 export function renderPois(pois, opts = {}) {
   layers.pois.clearLayers();
   const {
-    routeIds = [], starredIds = [], highlightNextId = null,
+    starredIds = [], labels = null, visitedIds = null,
     dinnerId = null, startId = null, onClick, onRoleAction,
   } = opts;
-  const routeIndex = new Map(routeIds.map((id, i) => [id, i + 1]));
+  const labelOf = labels instanceof Map ? labels : new Map(labels || []);
+  const visited = visitedIds instanceof Set ? visitedIds : new Set(visitedIds || []);
   const starred = new Set(starredIds);
   for (const pub of pois) {
     const isDinner = !!(dinnerId && pub.id === dinnerId);
@@ -228,13 +232,14 @@ export function renderPois(pois, opts = {}) {
       });
       marker.bindTooltip('Dinner reservation');
     } else {
-      // num now drives z-order only (route markers above the rest) — the
-      // number badge and the route/visited colour states are gone (v0.4.4).
-      const num = routeIndex.get(pub.id);
-      const cls = starred.has(pub.id) ? 'starred' : '';
+      // A numbered (route) marker sits above the plain dots; the number also
+      // carries the z-order the old routeIndex drove (v0.4.4).
+      const label = labelOf.get(pub.id) || null;
+      const cls = [starred.has(pub.id) ? 'starred' : '', visited.has(pub.id) ? 'visited' : '']
+        .filter(Boolean).join(' ');
       marker = L.marker([pub.lat, pub.lng], {
-        icon: pubIcon(cls),
-        zIndexOffset: num != null ? 1000 : 0,
+        icon: pubIcon(cls, label),
+        zIndexOffset: label ? 1000 : 0,
       });
     }
     marker.bindPopup(pubPopupHtml(pub, { isStart, isDinner, isStarred: starred.has(pub.id) }));
@@ -297,18 +302,12 @@ function escapeHtml(s) {
  * Draw the crawl route. `pubs`: [{lat,lng},...].
  * opts.start: the depot {lat,lng} — when given, the line is a CLOSED CIRCUIT:
  * start → pubs → … → back to start (v0.4). Without a start it stays an open
- * path. opts.from (optional) draws a dashed leg from the user's position to
- * the first stop.
+ * path. (v0.4.11: the dashed position→first-stop leg is gone with GPS.)
  */
 export function renderRoute(pubs, opts = {}) {
   layers.route.clearLayers();
   if (!pubs || pubs.length === 0) return;
-  const { from = null, start = null } = opts;
-  if (from) {
-    L.polyline([[from.lat, from.lng], [pubs[0].lat, pubs[0].lng]], {
-      color: '#f2a33c', weight: 3, dashArray: '4 8', opacity: 0.7,
-    }).addTo(layers.route);
-  }
+  const { start = null } = opts;
   if (start && pubs.length >= 1) {
     // Circuit: depot → stops → back to the depot.
     const pts = [[start.lat, start.lng], ...pubs.map((p) => [p.lat, p.lng]), [start.lat, start.lng]];
@@ -355,29 +354,6 @@ export function renderSpecial(start, dinnerPoint) {
       interactive: false,
     }).addTo(layers.special);
   }
-}
-
-// ---- user position ------------------------------------------------------
-
-// Green, larger, and on the positionPane (above every marker). BOTH layers are
-// non-interactive: otherwise they sit over the pub marker you're standing on
-// and swallow its taps (popup/click never fire). Taps must fall through.
-export function renderPosition(pos) {
-  layers.position.clearLayers();
-  if (!pos) return;
-  if (pos.accuracy && pos.accuracy < 300) {
-    L.circle([pos.lat, pos.lng], {
-      pane: 'positionPane',
-      radius: pos.accuracy, color: '#58c98a', weight: 1,
-      fillColor: '#58c98a', fillOpacity: 0.12,
-      interactive: false,
-    }).addTo(layers.position);
-  }
-  L.circleMarker([pos.lat, pos.lng], {
-    pane: 'positionPane',
-    radius: 9, color: '#fff', weight: 3, fillColor: '#58c98a', fill: true,
-    interactive: false,
-  }).addTo(layers.position);
 }
 
 // ---- selection visuals (on-crawl) ----------------------------------------
@@ -443,34 +419,6 @@ function drawSelection() {
   }).addTo(layers.selection);
 }
 
-// ---- locate control (L.Control.extend, per the 1.9.x control API) -------
-
-export function addLocateControl(onLocate) {
-  const Ctrl = L.Control.extend({
-    options: { position: 'bottomright' },
-    onAdd() {
-      const div = L.DomUtil.create('div', 'leaflet-bar locate-control');
-      const a = L.DomUtil.create('a', '', div);
-      a.href = '#';
-      a.title = 'Centre on my location';
-      a.innerHTML = '&#8982;'; // ⌖
-      L.DomEvent.on(a, 'click', (e) => {
-        L.DomEvent.preventDefault(e);
-        L.DomEvent.stopPropagation(e);
-        onLocate();
-      });
-      return div;
-    },
-  });
-  const ctrl = new Ctrl();
-  ctrl.addTo(map);
-  return ctrl;
-}
-
-export function removeLocateControl(ctrl) {
-  if (ctrl && map) map.removeControl(ctrl);
-}
-
 // ---- viewport helpers ---------------------------------------------------
 
 export function fitArea(area) {
@@ -489,9 +437,4 @@ export function fitPubs(pois) {
   if (!pois || pois.length === 0) return;
   const bounds = L.latLngBounds(pois.map((p) => [p.lat, p.lng]));
   map.fitBounds(bounds, { padding: [30, 30], maxZoom: 16 });
-}
-
-export function flyToPosition(pos) {
-  if (!pos) return;
-  map.flyTo([pos.lat, pos.lng], Math.max(map.getZoom(), 15), { duration: 0.6 });
 }

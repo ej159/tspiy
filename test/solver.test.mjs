@@ -7,6 +7,7 @@ import {
 import {
   distanceMatrix, planRoute, planFromPosition, suggestDrop, tourLength,
   prepMatrix, UNROUTABLE, solveCircuit, cycleLength, simulateRoute, planTour,
+  planFullTour,
 } from '../js/route.js';
 import {
   validateRoadResponse, pubSetKey, getRoadMatrix, MAX_STOPS,
@@ -19,7 +20,7 @@ import {
 } from '../js/store.js';
 import {
   computeOncrawl, routeOrderFrom, dinnerSlack,
-  checkInStop, checkOutStop, unvisit, shouldAutoCheckin, travelAlarm,
+  checkInStop, checkOutStop, unvisit, crawlStartStopId, travelAlarm,
   stayTimerText, travelTimerText, travelBetweenLog,
   crawlButton, crawlStart, crawlArrive, crawlHitRoad, crawlFinish,
 } from '../js/oncrawl.js';
@@ -395,7 +396,7 @@ ok('visitedCount only counts visited pubs still in the route', () => {
     routeIds: ['a', 'b', 'c'],
     visitedIds: ['a', 'ghost'], // 'a' visited; 'ghost' visited then removed from the route
     skippedIds: [],
-    position: null,
+    visitLog: [],
   };
   const vm = computeOncrawl(st);
   assert.strictEqual(vm.visitedCount, 1, 'a removed pub must not inflate the progress counter');
@@ -413,7 +414,7 @@ ok('vm.stops numbers every route member in crawl order', () => {
       { id: 'c', lat: 51.52, lng: -0.1 },
     ],
     routeIds: ['a', 'b', 'c'],
-    visitedIds: [], skippedIds: [], position: null,
+    visitedIds: [], skippedIds: [], visitLog: [],
   };
   const vm = computeOncrawl(st);
   assert.deepStrictEqual(vm.stops.map((s) => s.pub.id), ['a', 'b', 'c'],
@@ -432,7 +433,7 @@ ok('visiting walks the next flag down the list; the header number matches', () =
       { id: 'c', lat: 51.52, lng: -0.1 },
     ],
     routeIds: ['a', 'b', 'c'],
-    visitedIds: [], skippedIds: [], position: null,
+    visitedIds: [], skippedIds: [], visitLog: [],
   };
   st.visitedIds = ['a'];
   let vm = computeOncrawl(st);
@@ -479,7 +480,7 @@ ok('skipped stops keep their number; the dinner pseudo-stop is numbered', () => 
       { id: 'c', lat: 51.52, lng: -0.1 },
     ],
     routeIds: ['a', 'b', 'c'],
-    visitedIds: [], skippedIds: ['b'], position: null,
+    visitedIds: [], skippedIds: ['b'], visitLog: [],
   };
   const vm = computeOncrawl(st);
   assert.deepStrictEqual(vm.stops.map((s) => s.num), [1, 2, 3],
@@ -492,7 +493,7 @@ ok('skipped stops keep their number; the dinner pseudo-stop is numbered', () => 
     pois: [{ id: 'a', lat: 51.5, lng: -0.1 }],
     routeIds: ['@dinner', 'a'],
     dinner: { poiId: null, point: { lat: 51.51, lng: -0.11 } },
-    visitedIds: [], skippedIds: [], position: null,
+    visitedIds: [], skippedIds: [], visitLog: [],
   };
   const dvm = computeOncrawl(dst);
   assert.deepStrictEqual(dvm.stops.map((s) => s.num), [1, 2]);
@@ -513,7 +514,7 @@ ok('previous stops = actually visited stops, in crawl order (v0.4.7)', () => {
     // visited OUT of order (c then a), b skipped: the previous-stops list is
     // stops.filter(done) — actual visits in route order, not the plan order
     // and not the planned route.
-    visitedIds: ['c', 'a'], skippedIds: ['b'], position: null,
+    visitedIds: ['c', 'a'], skippedIds: ['b'], visitLog: [],
   };
   const vm = computeOncrawl(st);
   const prev = vm.stops.filter((s) => s.done);
@@ -527,7 +528,7 @@ ok('previous stops = actually visited stops, in crawl order (v0.4.7)', () => {
   assert.strictEqual(next.num, 4, 'the header quotes this number');
 });
 
-console.log('oncrawl.js + store.js: v0.4.8 check-in/check-out stays, un-visit, auto check-in, late alarm');
+console.log('oncrawl.js + store.js: v0.4.8 check-in/check-out stays, un-visit, late alarm');
 
 // A bare crawl state for the stay-machine tests (the pure functions take it).
 function crawlState() {
@@ -542,8 +543,7 @@ function crawlState() {
     checkIn: null, visitLog: [], travelDue: null,
     crawlPhase: 'start', // v0.4.10: the machine's position (a fresh crawl)
     dwellPerStop: 20,
-    crawlSettings: { autoCheckin: true, stayAlarmMin: 5 },
-    position: null,
+    crawlSettings: { stayAlarmMin: 5 }, // v0.4.11: autoCheckin retired with GPS
   };
 }
 
@@ -608,38 +608,6 @@ ok('un-visit: leaves the log and returns to the route as not visited (v0.4.8)', 
   assert.strictEqual(computeOncrawl(st).nextHop.id, 'b', 'c is back in the route too');
 });
 
-ok('GPS auto check-in: within ~40 m of the next stop, setting-gated (v0.4.8) + phase-gated (v0.4.10)', () => {
-  const st = crawlState();
-  st.crawlPhase = 'travelling'; // the auto press IS "Arrived" — a Travelling→Drinking move
-  st.position = { lat: 51.5 + 0.00009, lng: -0.1 }; // ~10 m north of a
-  let vm = computeOncrawl(st);
-  assert.strictEqual(vm.nextHop.id, 'a');
-  assert.strictEqual(shouldAutoCheckin(st, vm), true, 'at the next stop → check in');
-  // v0.4.10: the phase gate — no auto press before Start, while Drinking or Done.
-  st.crawlPhase = 'start';
-  assert.strictEqual(shouldAutoCheckin(st, vm), false, 'crawl not begun → no auto Arrived');
-  st.crawlPhase = 'drinking';
-  assert.strictEqual(shouldAutoCheckin(st, vm), false, 'while drinking → no auto Arrived');
-  st.crawlPhase = 'done';
-  assert.strictEqual(shouldAutoCheckin(st, vm), false, 'finished → no auto Arrived');
-  st.crawlPhase = 'travelling';
-  st.crawlSettings.autoCheckin = false;
-  assert.strictEqual(shouldAutoCheckin(st, vm), false, 'setting off → manual only');
-  st.crawlSettings.autoCheckin = true;
-  checkInStop(st, 'a', 5);
-  assert.strictEqual(shouldAutoCheckin(st, vm), false, 'already checked in → no re-check-in');
-  st.checkIn = null;
-  st.position = { lat: 52.0, lng: 0 }; // far away
-  assert.strictEqual(shouldAutoCheckin(st, vm), false);
-  st.position = null; // no fix → no
-  assert.strictEqual(shouldAutoCheckin(st, vm), false);
-  st.position = { lat: 51.5 + 0.00009, lng: -0.1 };
-  checkInStop(st, 'a', 10); // the check-in itself advances the crawl…
-  vm = computeOncrawl(st);
-  assert.strictEqual(vm.nextHop.id, 'b', '…a is visited, b is next');
-  assert.strictEqual(shouldAutoCheckin(st, vm), false, 'standing at a, b is not next-reached');
-});
-
 ok('late alarm: travel deadline passed unmet (v0.4.8)', () => {
   const st = crawlState();
   st.travelDue = { toId: 'a', at: 1000 };
@@ -692,8 +660,8 @@ ok('v0.4.8 migration: stay fields and crawl settings default sanely', () => {
   assert.deepStrictEqual(out.visitLog, []);
   assert.strictEqual(out.checkIn, null);
   assert.strictEqual(out.travelDue, null);
-  assert.deepStrictEqual(out.crawlSettings, { autoCheckin: true, stayAlarmMin: 5 },
-    'defaults: GPS auto check-in ON, 5 min alarm — dwellMin retired in v0.4.9');
+  assert.deepStrictEqual(out.crawlSettings, { stayAlarmMin: 5 },
+    'defaults: 5 min alarm — dwellMin retired in v0.4.9, autoCheckin retired in v0.4.11');
   assert.strictEqual(out.dwellPerStop, 20, 'v0.4.9: per-stop dwell defaults to 20 (top level)');
   const bad = migratePersisted({
     routeIds: ['a'],
@@ -705,10 +673,28 @@ ok('v0.4.8 migration: stay fields and crawl settings default sanely', () => {
   assert.deepStrictEqual(bad.visitLog, [{ id: 'b', in: 1, out: 2 }], 'malformed entries dropped');
   assert.strictEqual(bad.checkIn, null, 'garbage at → null');
   assert.strictEqual(bad.travelDue, null, 'garbage toId → null');
-  assert.strictEqual(bad.crawlSettings.autoCheckin, true, "a non-false value → default ON");
+  assert.strictEqual(bad.crawlSettings.autoCheckin, undefined, 'v0.4.11: the GPS setting is stripped');
   assert.strictEqual(bad.crawlSettings.stayAlarmMin, 5, 'negative → default');
   assert.strictEqual(bad.crawlSettings.dwellMin, undefined, 'v0.4.9: dwellMin retired');
   assert.strictEqual(bad.dwellPerStop, 20, 'and the countdown dwell lives top-level now');
+});
+
+ok('v0.4.11 migration: position fields stripped, solver defaults to tsp (a saved op kept)', () => {
+  const out = migratePersisted({
+    routeIds: ['a'],
+    position: { lat: 51.5, lng: -0.1 },
+    positionError: 'denied',
+    manualPos: { lat: 1, lng: 2 },
+    crawlSettings: { autoCheckin: false, stayAlarmMin: 7 },
+  });
+  assert.strictEqual(out.position, undefined, 'position is gone');
+  assert.strictEqual(out.positionError, undefined);
+  assert.strictEqual(out.manualPos, undefined);
+  assert.deepStrictEqual(out.crawlSettings, { stayAlarmMin: 7 },
+    'autoCheckin stripped with GPS, the stay alarm survives');
+  assert.strictEqual(out.solver, 'tsp', 'the full-tour planner is the default');
+  assert.strictEqual(migratePersisted({ solver: 'op' }).solver, 'op', 'a saved OP choice survives');
+  assert.strictEqual(migratePersisted({ solver: 'banana' }).solver, 'tsp', 'garbage → default');
 });
 
 ok('clear all: the start and the crawl progress go with it (v0.4.8 item 1)', () => {
@@ -1327,7 +1313,7 @@ ok('hand-picked dinner point rides the route as a pseudo-stop', () => {
     pois: [{ id: 'a', lat: 51.5, lng: -0.1 }],
     routeIds: ['@dinner', 'a'],
     dinner: { poiId: null, point: { lat: 51.51, lng: -0.11 } },
-    visitedIds: [], skippedIds: [], position: null,
+    visitedIds: [], skippedIds: [], visitLog: [],
   };
   const vm = computeOncrawl(st);
   assert.strictEqual(vm.totalCount, 2);
@@ -1789,12 +1775,16 @@ ok('item 3: computeOncrawl quotes road times when the caller hands a matrix', ()
     { id: 'D', lat: 0, lng: 0.003 },
   ];
   state.routeIds = ['A', 'B', 'D'];
-  state.position = { lat: 0, lng: 0 };
-  const dur = [[0, 60, 3600], [60, 0, 3600], [3600, 3600, 0]];
+  // v0.4.11: the suggestion is solved FROM THE CURRENT TOUR POSITION (vm.here),
+  // never a GPS fix. Progress past A (visited, no open stay) so the suggestion
+  // is not suppressed — pre-Start in degraded mode `here` IS the next hop.
+  state.visitedIds = ['A'];
+  // durationsFor hands a matrix aligned to the REMAINING stops [B, D].
+  const dur = [[0, 3600], [3600, 0]]; // B–D: an hour apart
   const vmDrive = computeOncrawl(state, { durationsFor: () => dur });
   assert.ok(vmDrive.suggestion, 'a suggestion is made on road time');
   assert.strictEqual(vmDrive.suggestion.unit, 'min');
-  assert.strictEqual(vmDrive.suggestion.pub.id, 'D');
+  assert.strictEqual(vmDrive.suggestion.pub.id, 'D', 'D costs the most detour from here');
   // No matrix → crow (km); on this tight geometry the detour is under the floor → null.
   const vmCrow = computeOncrawl(state, {});
   assert.ok(!vmCrow.suggestion || vmCrow.suggestion.unit === 'km', 'crow basis stays km');
@@ -1856,35 +1846,30 @@ ok('item 4: measured travel = next.in − prev.out, null when a timestamp is mis
   assert.strictEqual(travelBetweenLog(st, 'a', 'b'), 15, 'open stay at b still measures a→b');
 });
 
-console.log('\nv0.4.10: the four-state crawl machine, drive/miles defaults, INFEASIBLE gate');
+console.log('\nv0.4.11: the crawl machine (start pub is stop 1), TSP planner, OP fallback');
 
-ok('machine: Start → Travelling → Drinking → Travelling → … → Finish! at the last stop', () => {
+ok('machine: Start → Drinking@1 (no leg) → Hit the Road → Travelling → … → Finish!', () => {
   const st = crawlState();
   const t0 = 1_000_000;
   const MIN = 60000;
   // Fresh crawl: the button is Start.
   assert.strictEqual(st.crawlPhase, 'start');
   assert.deepStrictEqual(crawlButton(st, computeOncrawl(st)), { label: 'Start', action: 'crawl-start' });
-  // Start → Travelling: the FIRST leg's timer arms (leg time 10 min).
-  assert.strictEqual(crawlStart(st, 'a', 10, t0), true);
-  assert.strictEqual(st.crawlPhase, 'travelling');
-  assert.deepStrictEqual(st.travelDue, { toId: 'a', at: t0 + 10 * MIN, leftAt: t0, min: 10 });
-  assert.deepStrictEqual(crawlButton(st, computeOncrawl(st)), { label: 'Arrived', action: 'crawl-arrive' });
-  // Arrived = check-in → Drinking: stay opens, timer runs, stop visited,
-  // numbering unchanged; the late alarm stands down (travelDue cleared).
-  const t1 = t0 + 7 * MIN;
-  assert.strictEqual(crawlArrive(st, 'a', t1), true);
+  // Start → Drinking@1: the start pub IS stop 1 — the stay opens THERE, stop 1
+  // is marked visited, NO travel leg, NO deadline (the first leg arms on
+  // "Hit the Road"). No startPoint set → stop 1 is the route's first stop.
+  assert.strictEqual(crawlStart(st, 'a', t0), true);
   assert.strictEqual(st.crawlPhase, 'drinking');
-  assert.deepStrictEqual(st.checkIn, { id: 'a', at: t1 });
-  assert.deepStrictEqual(st.visitedIds, ['a']);
-  assert.strictEqual(st.travelDue, null, 'arrival at the deadline stop clears the alarm');
+  assert.deepStrictEqual(st.checkIn, { id: 'a', at: t0 });
+  assert.deepStrictEqual(st.visitedIds, ['a'], 'stop 1 is visited from the first press');
+  assert.strictEqual(st.travelDue, null, 'nothing to travel to yet');
   assert.deepStrictEqual(crawlButton(st, computeOncrawl(st)), { label: 'Hit the Road', action: 'crawl-hitroad' });
   // Hit the Road = check-out → Travelling: stay logged (30 min), next leg armed.
-  const t2 = t1 + 30 * MIN;
+  const t2 = t0 + 30 * MIN;
   assert.strictEqual(crawlHitRoad(st, 'b', 15, t2), true);
   assert.strictEqual(st.crawlPhase, 'travelling');
   assert.strictEqual(st.checkIn, null);
-  assert.deepStrictEqual(st.visitLog, [{ id: 'a', in: t1, out: t2 }], 'the stay is logged with its duration');
+  assert.deepStrictEqual(st.visitLog, [{ id: 'a', in: t0, out: t2 }], 'the stay at stop 1 is logged');
   assert.deepStrictEqual(st.travelDue, { toId: 'b', at: t2 + 15 * MIN, leftAt: t2, min: 15 });
   // …and the cycle repeats to the LAST stop.
   const t3 = t2 + 12 * MIN;
@@ -1902,19 +1887,19 @@ ok('machine: Start → Travelling → Drinking → Travelling → … → Finish
   assert.strictEqual(st.crawlPhase, 'done');
   assert.strictEqual(st.checkIn, null, 'Finish! closes the last stay (duration logged)');
   assert.deepStrictEqual(st.visitLog, [
-    { id: 'a', in: t1, out: t2 },
+    { id: 'a', in: t0, out: t2 },
     { id: 'b', in: t3, out: t4 },
     { id: 'c', in: t5, out: t6 },
   ]);
   assert.strictEqual(crawlButton(st, computeOncrawl(st)), null, 'done is terminal — no button');
   // Nothing moves a finished crawl.
-  assert.strictEqual(crawlStart(st, 'a', 10, t6), false);
+  assert.strictEqual(crawlStart(st, 'a', t6), false);
   assert.strictEqual(crawlArrive(st, 'a', t6), false);
   assert.strictEqual(crawlHitRoad(st, 'a', 10, t6), false);
   assert.strictEqual(crawlFinish(st, t6), false);
 });
 
-ok('machine: wrong-phase moves are refused; no-leg-time starts still work', () => {
+ok('machine: wrong-phase moves are refused; Start needs a stop 1', () => {
   const st = crawlState();
   const t0 = 1_000_000;
   // Arrived before Start, Hit the Road before Travelling, Finish before any move.
@@ -1922,42 +1907,84 @@ ok('machine: wrong-phase moves are refused; no-leg-time starts still work', () =
   assert.strictEqual(crawlHitRoad(st, 'a', 10, t0), false);
   assert.strictEqual(crawlFinish(st, t0), false);
   assert.strictEqual(st.crawlPhase, 'start', 'nothing moved');
-  // Start with no leg time (no position / unknown leg): no timer, no alarm —
-  // the crawl still begins.
-  assert.strictEqual(crawlStart(st, 'a', null, t0), true);
-  assert.strictEqual(st.crawlPhase, 'travelling');
-  assert.strictEqual(st.travelDue, null);
   // Start with no stop to crawl to: refused (the UI shows "Plan a tour first").
   const empty = crawlState();
   empty.routeIds = [];
-  assert.strictEqual(crawlStart(empty, null, 10, t0), false);
+  assert.strictEqual(crawlStart(empty, null, t0), false);
   assert.strictEqual(empty.crawlPhase, 'start');
   assert.strictEqual(crawlButton(empty, computeOncrawl(empty)), null, 'no route → no button');
+});
+
+ok('machine: a map-point start is stop 1 too (the START_ID pseudo-stop)', () => {
+  const st = crawlState();
+  st.startPoint = { lat: 51.49, lng: -0.11, poiId: null };
+  const t0 = 1_000_000;
+  assert.strictEqual(crawlStartStopId(st), '@start', 'a map-point start resolves to the pseudo-stop');
+  assert.strictEqual(crawlStart(st, '@start', t0), true);
+  assert.strictEqual(st.crawlPhase, 'drinking');
+  assert.deepStrictEqual(st.checkIn, { id: '@start', at: t0 });
+  const vm = computeOncrawl(st);
+  assert.strictEqual(vm.startStop.id, '@start');
+  assert.strictEqual(vm.stops[0].pub.name, 'Start (map point)');
+  assert.strictEqual(vm.stops[0].num, 1, 'the map-point start leads the numbered list');
+});
+
+ok('machine: un-visiting stop 1 un-begins the crawl; another open stay returns to Travelling (item 3)', () => {
+  const MIN = 60000;
+  const t0 = 1_000_000;
+  // Stop 1 = the start pub (a POI start, role-locked out of routeIds):
+  // un-visiting it while its stay is open UN-BEGINS the crawl — phase 'start',
+  // no open stay (otherwise the big button dead-ends).
+  const st = crawlState();
+  st.startPoint = { lat: 51.5, lng: -0.1, poiId: 'a' };
+  st.routeIds = ['b', 'c']; // the start pub is not a route member
+  assert.strictEqual(crawlStartStopId(st), 'a');
+  crawlStart(st, 'a', t0);
+  assert.strictEqual(st.crawlPhase, 'drinking');
+  unvisit(st, 'a');
+  assert.strictEqual(st.checkIn, null, 'the open stay goes with the un-visit');
+  assert.strictEqual(st.crawlPhase, 'start', 'un-beginning: the machine returns to Start');
+  assert.deepStrictEqual(st.visitedIds, [], 'stop 1 is not visited any more');
+  // A DIFFERENT open stay: un-visiting it returns the machine to Travelling —
+  // the stop is the next hop again, so "Arrived" is the way back.
+  const st2 = crawlState();
+  st2.startPoint = { lat: 51.5, lng: -0.1, poiId: 'a' };
+  st2.routeIds = ['b', 'c'];
+  crawlStart(st2, 'a', t0);
+  crawlHitRoad(st2, 'b', 10, t0 + 30 * MIN);
+  crawlArrive(st2, 'b', t0 + 40 * MIN);
+  assert.strictEqual(st2.crawlPhase, 'drinking');
+  unvisit(st2, 'b');
+  assert.strictEqual(st2.checkIn, null);
+  assert.strictEqual(st2.crawlPhase, 'travelling', 'the next hop is b again → Arrived is the way back');
+  assert.strictEqual(computeOncrawl(st2).nextHop.id, 'b');
 });
 
 ok('machine: Travelling with nowhere to go (everything skipped en route) offers Finish!', () => {
   const st = crawlState();
   const t0 = 1_000_000;
-  crawlStart(st, 'a', 10, t0);
-  st.skippedIds = ['a', 'b', 'c']; // the last stop got skipped mid-leg
+  crawlStart(st, 'a', t0);              // Drinking@1
+  crawlHitRoad(st, 'b', 10, t0 + 1000); // Travelling → b
+  st.skippedIds = ['b', 'c']; // the remaining stops got skipped mid-leg
   const vm = computeOncrawl(st);
   assert.strictEqual(vm.nextHop, null);
   assert.deepStrictEqual(crawlButton(st, vm), { label: 'Finish!', action: 'crawl-finish' });
-  assert.strictEqual(crawlFinish(st, t0 + 1000), true, 'ends cleanly — no open stay to close');
+  assert.strictEqual(crawlFinish(st, t0 + 2000), true, 'ends cleanly — no open stay to close');
   assert.strictEqual(st.crawlPhase, 'done');
   assert.strictEqual(st.checkIn, null);
   assert.strictEqual(st.travelDue, null, 'a finished crawl leaves no deadline to alarm on');
 });
 
 ok('machine: persistence across a simulated reload — the phase survives (migrateV0410)', () => {
-  // A v0.4.10 save JSON-round-trips through load(): the phase is left untouched.
+  // A v0.4.10+ save JSON-round-trips through load(): the phase is left untouched.
   const st = crawlState();
-  crawlStart(st, 'a', 10, 1_000_000);
-  crawlArrive(st, 'a', 2_000_000);
+  crawlStart(st, 'a', 1_000_000);        // Drinking@1
+  crawlHitRoad(st, 'b', 10, 2_000_000);  // Travelling → b
+  crawlArrive(st, 'b', 3_000_000);       // Drinking@2
   const saved = JSON.parse(JSON.stringify(st));
   const back = migratePersisted(saved);
   assert.strictEqual(back.crawlPhase, 'drinking', 'mid-crawl reload lands in Drinking');
-  assert.deepStrictEqual(back.checkIn, { id: 'a', at: 2_000_000 });
+  assert.deepStrictEqual(back.checkIn, { id: 'b', at: 3_000_000 });
   // A DONE crawl survives too (legacy saves never had done — only v0.4.10+ does).
   const done = crawlState();
   done.crawlPhase = 'done';
@@ -1971,14 +1998,156 @@ ok('machine: persistence across a simulated reload — the phase survives (migra
   assert.strictEqual(migratePersisted({ crawlPhase: 'banana', checkIn: null, travelDue: null, visitedIds: [] }).crawlPhase, 'start');
 });
 
-ok('clearAll resets the machine to Start (and drive/miles with it)', () => {
+ok('clearAll resets the machine to Start (and drive/miles/solver with it)', () => {
   state.crawlPhase = 'drinking';
   state.solveBasis = 'crow';
   state.units = 'km';
+  state.solver = 'op';
   clearAll();
   assert.strictEqual(state.crawlPhase, 'start');
   assert.strictEqual(state.solveBasis, 'drive');
   assert.strictEqual(state.units, 'mi');
+  assert.strictEqual(state.solver, 'tsp', 'the full-tour planner is the default again');
+});
+
+// ---- v0.4.11: the TSP full-tour planner, the OP fallback, next-stop gating ----
+
+// A fixed 6-node matrix (depot + 5 stops) so the planner tests are exact.
+const TSP_M = [
+  [0, 93, 34, 23, 9, 24],
+  [51, 0, 8, 98, 63, 70],
+  [77, 37, 0, 74, 88, 53],
+  [75, 43, 50, 0, 74, 94],
+  [98, 48, 35, 79, 0, 27],
+  [76, 53, 35, 46, 2, 0],
+];
+const TSP_NODES = TSP_M.map((_, i) => ({ lat: 0, lng: i }));
+
+console.log('v0.4.11: planFullTour (the TSP mode) and the OP fallback');
+
+ok('TSP feasible: EVERY pool point in the circuit, budget checked at the last-pub departure', () => {
+  const plan = planFullTour(TSP_NODES, {
+    durationMatrix: TSP_M,
+    budget: { departureMin: 0, endMin: 10_000 }, // generous — the tour fits
+    dwellPerStop: 20,
+  });
+  assert.strictEqual(plan.feasible, true);
+  assert.strictEqual(plan.reason, null);
+  assert.deepStrictEqual(plan.dropped, [], 'TSP never drops a pub');
+  assert.strictEqual(plan.order[0], 0, 'the tour leaves the depot');
+  assert.deepStrictEqual([...plan.order].sort((a, b) => a - b), [0, 1, 2, 3, 4, 5],
+    'every node is in the tour');
+  assert.strictEqual(plan.violation, 0, 'no window → no violation');
+});
+
+ok('TSP infeasible: a budget the all-points tour cannot beat → reason budget, nothing dropped', () => {
+  const plan = planFullTour(TSP_NODES, {
+    durationMatrix: TSP_M,
+    budget: { departureMin: 0, endMin: 1 }, // 1 minute — nothing fits
+    dwellPerStop: 20,
+  });
+  assert.strictEqual(plan.feasible, false);
+  assert.strictEqual(plan.reason, 'budget', 'the OP fallback triggers on this');
+  assert.deepStrictEqual(plan.dropped, [], 'TSP drops nothing — it either fits or fails');
+  assert.strictEqual(plan.order.length, TSP_NODES.length, 'the attempt still visits all points');
+});
+
+ok('TSP no-time: end ≤ departure fails before any solving', () => {
+  const plan = planFullTour(TSP_NODES.slice(0, 2), {
+    budget: { departureMin: 600, endMin: 600 },
+  });
+  assert.strictEqual(plan.feasible, false);
+  assert.strictEqual(plan.reason, 'no-time', 'shared with planTour — nothing is planned');
+  assert.deepStrictEqual(plan.order, []);
+});
+
+ok('TSP dinner is SOFT: an out-of-window dinner stays in the tour, violation reported', () => {
+  // A window NO order can reach (earliest a day out): the windowed passes
+  // minimise the violation but can't kill it — dinner stays, and the violation
+  // tells the caller how far off the arrival is ("keep dinner, warn").
+  const win = {
+    dinnerIndex: 3, earliestMin: 1e5, latestMin: 1e5 + 1,
+    departureMin: 0, dwellPerStop: 20, matrix: TSP_M,
+  };
+  const plan = planFullTour(TSP_NODES, {
+    durationMatrix: TSP_M,
+    budget: { departureMin: 0, endMin: 10_000 }, // the budget is NOT the binding one
+    dinnerIndex: 3,
+    window: win,
+    dwellPerStop: 20,
+  });
+  assert.strictEqual(plan.feasible, true, 'the window NEVER fails the TSP tour');
+  assert.ok(plan.violation > 0, 'but the off-window dinner arrival is reported');
+  assert.ok(plan.order.includes(3), 'dinner stays in the tour');
+  assert.strictEqual(plan.order[0], 0);
+});
+
+ok('TSP fails → OP runs automatically: the OP plan fits what it can and lists the rest', () => {
+  // The dispatch contract (runSelectedSolver in app.js): TSP 'budget' failure
+  // → planTour over the SAME pool → its dropped list is what the UI shows.
+  const budget = { departureMin: 0, endMin: 60 }; // tight: dwells alone eat it
+  const tsp = planFullTour(TSP_NODES, { durationMatrix: TSP_M, budget, dwellPerStop: 20 });
+  assert.strictEqual(tsp.feasible, false, 'the all-points tour cannot fit');
+  assert.strictEqual(tsp.reason, 'budget');
+  const op = planTour(TSP_NODES, {
+    durationMatrix: TSP_M,
+    budget,
+    dwellPerStop: 20,
+    candidates: [1, 2, 3, 4, 5],
+  });
+  assert.strictEqual(op.feasible, true, 'the OP plan fits SOMETHING');
+  assert.ok(op.dropped.length > 0, 'and drops what does not fit');
+  assert.ok(op.order.length < TSP_NODES.length, 'the OP tour is shorter than the full pool');
+  // The dropped pubs are exactly the pool the OP tour left out.
+  for (const d of op.dropped) assert.ok(!op.order.includes(d), `dropped ${d} must be out`);
+});
+
+console.log('v0.4.11: next-stop box gating data (the app.js branch reads this vm)');
+
+ok('next-stop gating: a tour always exposes the next hop; no tour exposes none', () => {
+  // The box gates on the TOUR (routeIds), never on a position flag (the old
+  // bug: `if (!state.position)` hid the box while the tour existed). The vm
+  // contract behind both branches: with a tour the next hop is always there
+  // (until done); with no tour there is none → app.js says "Plan a tour to
+  // see your next stop".
+  clearAll();
+  state.pois = [{ id: 'a', lat: 51.5, lng: -0.1 }, { id: 'b', lat: 51.51, lng: -0.1 }];
+  state.routeIds = [];
+  let vm = computeOncrawl(state);
+  assert.strictEqual(vm.nextHop, null, 'no tour → nothing to show');
+  assert.strictEqual(vm.done, true);
+  state.routeIds = ['a', 'b'];
+  vm = computeOncrawl(state);
+  assert.strictEqual(vm.nextHop.id, 'a', 'a tour → the next stop is always there');
+  assert.strictEqual(vm.done, false);
+  state.visitedIds = ['a', 'b'];
+  vm = computeOncrawl(state);
+  assert.strictEqual(vm.nextHop, null, 'only the DONE crawl runs out of hops');
+  assert.strictEqual(vm.done, true);
+});
+
+ok('current tour position (vm.here) is position-free: open stay → log → start → route head', () => {
+  clearAll();
+  state.pois = [
+    { id: 'a', lat: 51.5, lng: -0.1 },
+    { id: 'b', lat: 51.51, lng: -0.1 },
+    { id: 'c', lat: 51.52, lng: -0.1 },
+  ];
+  state.routeIds = ['a', 'b', 'c'];
+  // Nothing visited, no start: here = the route's first stop.
+  assert.strictEqual(computeOncrawl(state).here.id, 'a');
+  // A logged stay: here = the last logged pub.
+  checkInStop(state, 'a', 1000);
+  checkOutStop(state, 2000);
+  assert.strictEqual(computeOncrawl(state).here.id, 'a', 'last logged stay');
+  // An OPEN stay wins over the log.
+  checkInStop(state, 'b', 3000);
+  assert.strictEqual(computeOncrawl(state).here.id, 'b', 'the open stay is where you are');
+  // A start stop leads when there is no stay yet.
+  const st2 = crawlState();
+  st2.routeIds = ['b', 'c'];
+  st2.startPoint = { lat: 51.5, lng: -0.1, poiId: 'a' };
+  assert.strictEqual(computeOncrawl(st2).here.id, 'a', 'the start pub is the position pre-Start');
 });
 
 console.log('\n' + passed + ' checks passed' + (process.exitCode ? ' (with failures)' : ''));

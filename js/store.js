@@ -30,16 +30,15 @@ export const state = {
   routeSolved: false,       // routeIds is the result of the last Plan tour (else: stale)
   solveBasis: 'drive',      // v0.4.10: DRIVE is the default kind of distance — 'drive' (OSRM road
                             // times, crow fallback when unavailable) | 'crow' (straight-line)
+  solver: 'tsp',            // v0.4.11: 'tsp' (visit ALL pool points; default) | 'op'
+                            // (orienteering: max-count subset that fits the budget)
   visitedIds: [],           // on-crawl: reached
   skippedIds: [],           // on-crawl: "not now" pool (stay in routeIds, re-addable)
-  position: null,           // {lat,lng,accuracy,manual?} (transient)
-  positionError: null,      // transient
-  manualPos: null,          // on-crawl: position set by tapping the map or snapping to a pub
-                            // ({lat,lng,snapId?}); persisted, overrides GPS until "Use GPS"
   units: 'mi',              // v0.4.10: miles are the default — 'km' | 'mi' (minutes are always minutes)
-  startPoint: null,         // explicit start (depot): {lat,lng,poiId:id|null}. null → default:
-                            // current location. poiId: a found pub serving as the start — it
-                            // leaves the visitable pool (v0.4.1) until the role is removed.
+  startPoint: null,         // explicit start (depot): {lat,lng,poiId:id|null}. null → no
+                            // explicit start (degraded open-path mode: the route's first
+                            // stop serves as stop 1). poiId: a found pub serving as the
+                            // start — it leaves the visitable pool (v0.4.1) until the role is removed.
   startPlan: null,          // start time constraint + dwell (v0.4.1):
                             // {targetTime:'HH:MM'|null, dwell:minutes} — the start's target
                             // time absorbs the old crawl-start-time input; the simulation
@@ -61,18 +60,20 @@ export const state = {
   checkIn: null,
   visitLog: [],
   travelDue: null,
-  // v0.4.10 item 4: the four-state crawl machine. ONE big button (in the green
-  // Current-location box) moves the crawl: 'start' --Start--> 'travelling'
-  // --Arrived--> 'drinking' --Hit the Road--> 'travelling' … --Finish! (last
-  // stop)--> 'done' (terminal). The stays are still checkInStop/checkOutStop;
-  // the phase is the machine's position in the cycle. Persisted (a mid-crawl
-  // reload restores it); derived from the v0.4.8/9 fields on old saves.
+  // v0.4.10 item 4, v0.4.11 item 3: the four-state crawl machine. ONE big
+  // button (in the green Current-location box) moves the crawl: 'start'
+  // --Start--> 'drinking' AT STOP 1 (the start pub; no travel leg)
+  // --Hit the Road--> 'travelling' --Arrived--> 'drinking'@2 … --Finish!
+  // (last stop)--> 'done' (terminal). The stays are still
+  // checkInStop/checkOutStop; the phase is the machine's position in the
+  // cycle. Persisted (a mid-crawl reload restores it); derived from the
+  // v0.4.8/9 fields on old saves.
   crawlPhase: 'start',
   crawlSettings: {          // v0.4.8: minimal crawl settings (no framework)
-    autoCheckin: true,      // GPS within ~40 m of the next stop checks you in
     stayAlarmMin: 5,        // alarm when the dwell countdown has this long left
     // v0.4.9: dwellMin is GONE — the check-in countdown reads state.dwellPerStop
     // (the start card's "Per stop" input, the plan's budget dwell). One source.
+    // v0.4.11: autoCheckin is GONE — GPS is gone with it.
   },
 };
 
@@ -271,8 +272,7 @@ export function removeDinner() {
 
 export function save() {
   try {
-    const { position, positionError, ...persist } = state;
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(persist));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   } catch (e) { /* storage unavailable / full — non-fatal */ }
 }
 
@@ -300,6 +300,7 @@ export function migratePersisted(data) {
   migrateV048(data);
   migrateV049(data);
   migrateV0410(data);
+  migrateV0411(data);
   return data;
 }
 
@@ -438,6 +439,19 @@ function migrateV0410(data) {
         : 'start';
 }
 
+// v0.4.11 item 1: GPS/position is GONE — strip the dead fields so old saves
+// load clean, and item 2: the solver toggle defaults to 'tsp' (a saved 'op'
+// is kept). autoCheckin dies with GPS; stayAlarmMin survives (travel timer).
+function migrateV0411(data) {
+  delete data.position;
+  delete data.positionError;
+  delete data.manualPos;
+  if (data.crawlSettings && typeof data.crawlSettings === 'object') {
+    delete data.crawlSettings.autoCheckin;
+  }
+  data.solver = data.solver === 'op' ? 'op' : 'tsp';
+}
+
 function validPoint(p) {
   return !!p && typeof p === 'object' && Number.isFinite(p.lat) && Number.isFinite(p.lng)
     && Math.abs(p.lat) <= 90 && Math.abs(p.lng) <= 180;
@@ -458,8 +472,6 @@ export function load() {
     if (!raw) return false;
     const data = migratePersisted(JSON.parse(raw));
     Object.assign(state, data);
-    state.position = null;
-    state.positionError = null;
     return true;
   } catch (e) {
     return false;
@@ -476,9 +488,9 @@ export function clearAll() {
     starredIds: [],
     routeSolved: false,
     solveBasis: 'drive', // v0.4.10: drive is the default kind of distance
+    solver: 'tsp', // v0.4.11: the full-tour planner is the default
     visitedIds: [],
     skippedIds: [],
-    manualPos: null,
     units: 'mi', // v0.4.10: miles are the default
     startPoint: null,
     startPlan: null,

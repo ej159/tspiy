@@ -602,6 +602,74 @@ export function planTour(nodes, opts = {}) {
   return { order, included: order, dropped, feasible: true, violation: 0, reason: null };
 }
 
+// ---- full-tour planner (v0.4.11, the TSP mode) -------------------------------
+
+/**
+ * TSP planner: visit ALL nodes as a closed circuit leaving the depot
+ * (nodes[0]), then check the [departure, finish-by] budget with planTour's
+ * EXACT tourEnd semantics (legs + dwells, dinner charged dwellDinner, the
+ * bound is the LAST-PUB DEPARTURE — the walk home is untimed).
+ *
+ * Ordering reuses solveCircuit's machinery: nearest-neighbour seed over ALL
+ * nodes + 2-opt; with a window set, the repair/windowed-2-opt passes minimise
+ * the dinner violation (dinner is SOFT here: it stays in the tour, and the
+ * violation is reported so the caller can warn "dinner lands N min off").
+ *
+ * opts: same shape as planTour (budget, window, dinnerIndex, dwellPerStop,
+ *   dwellDinner, durationMatrix). mandatory/candidates are IGNORED — every
+ *   node is in the tour by definition.
+ *
+ * Returns planTour-shaped { order, included, dropped: [], feasible,
+ *   violation, reason }: feasible true when the budget fits (the window NEVER
+ *   fails the tour — violation > 0 means "keep dinner, warn"); reason
+ *   null | 'no-time' (end ≤ start) | 'budget' (the all-points tour overruns).
+ *
+ * Heuristic by design, same as planTour: NN + 2-opt at the ≤100-pub scale.
+ */
+export function planFullTour(nodes, opts = {}) {
+  const n = nodes.length;
+  if (n === 0) return { order: [], included: [], dropped: [], feasible: true, violation: 0, reason: null };
+  const budget = opts.budget || {};
+  const dep = Number.isFinite(budget.departureMin) ? budget.departureMin : 0;
+  const end = Number.isFinite(budget.endMin) ? budget.endMin : Infinity;
+  if (end <= dep) {
+    return { order: [], included: [], dropped: [], feasible: false, violation: 0, reason: 'no-time' };
+  }
+  const dwellPerStop = Number.isFinite(opts.dwellPerStop) ? opts.dwellPerStop : DEFAULT_DWELL_PER_STOP;
+  const dwellDinner = Number.isFinite(opts.dwellDinner) ? opts.dwellDinner : DEFAULT_DWELL_DINNER;
+  const win = opts.window && opts.window.dinnerIndex >= 1 && opts.window.dinnerIndex < n
+    ? opts.window
+    : null;
+  const dinnerIndex = win ? win.dinnerIndex
+    : (Number.isInteger(opts.dinnerIndex) && opts.dinnerIndex >= 1 && opts.dinnerIndex < n
+      ? opts.dinnerIndex : -1);
+
+  // The all-points cycle: solveCircuit with no seed and no pin — its NN seed
+  // runs over every node, and the windowed passes minimise the soft violation.
+  const order = solveCircuit(nodes, { durationMatrix: opts.durationMatrix || null, window: win || null });
+  const violation = win ? windowViolation(dinnerArrival(nodes, order, win), win) : 0;
+
+  // planTour's budget check, verbatim: depart `dep`, add each leg + dwell,
+  // dinner charged dwellDinner; the bound is the LAST-PUB departure.
+  const tourEnd = (o) => {
+    let t = dep;
+    for (let i = 1; i < o.length; i++) {
+      t += legMinutes(nodes, opts.durationMatrix || null, o[i - 1], o[i]);
+      t += o[i] === dinnerIndex ? dwellDinner : dwellPerStop;
+    }
+    return t;
+  };
+  const feasible = tourEnd(order) <= end + 1e-9;
+  return {
+    order,
+    included: order,
+    dropped: [],
+    feasible,
+    violation,
+    reason: feasible ? null : 'budget',
+  };
+}
+
 // ---- dwell-inclusive forward simulation (v0.4, windowed in v0.4.1) ---------
 
 export const DEFAULT_DWELL_PER_STOP = 20; // minutes per pub ("a drink")

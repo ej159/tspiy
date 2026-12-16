@@ -414,18 +414,28 @@ main {
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
 }
 
-/* v0.4.4: the star is the only state colour left — every other pub dot is
-   amber (no numbers, no route/visited colour changes on click). */
+/* v0.4.11 item 4 (supersedes v0.4.4's "no numbers"): route pubs carry their
+   route number ('S' for stop 1, 2, 3 … for the rest); visited keeps the
+   number and the dot DARKENS; non-route pubs stay plain amber; the star
+   stays red. */
 .pub-marker.starred .pub-dot { background: var(--red); }
+.pub-marker.visited .pub-dot { background: #8a5c1e; }
+.pub-marker.starred.visited .pub-dot { background: #6e2f2f; }
 
-.locate-control a {
+/* the number sits centred on the dot; light on the darkened (visited) dots */
+.pub-num {
+  position: absolute;
+  inset: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 34px; height: 34px;
-  font-size: 20px;
-  text-decoration: none;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  color: #14141f;
+  pointer-events: none;
 }
+.pub-marker.visited .pub-num { color: #f7e8c9; }
 
 /* Leaflet dark tweaks */
 .leaflet-bar a {

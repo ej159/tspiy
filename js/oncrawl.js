@@ -3,10 +3,13 @@
 // visited/skipped, and the next hop is simply the head. "Go next" moves a pub
 // to the front (store.moveToFront); "Remove" excludes the pub from candidacy
 // and the current tour (store.excludePub — re-addable from the dropdown).
+// v0.4.11: GPS/position is GONE — the CURRENT TOUR STOP is the location: the
+// start pub is stop 1 (Start checks in there, no travel leg), and `here` (the
+// tour's position) drives the next-hop leg, the alternatives and the drop
+// suggestion.
 
 import { suggestDrop } from './route.js';
-import { DINNER_ID } from './store.js';
-import { haversine } from './geo.js';
+import { DINNER_ID, START_ID } from './store.js';
 
 const BUCKETS = ['visitedIds', 'skippedIds'];
 
@@ -54,19 +57,41 @@ export function checkOutStop(state, now) {
 // v0.4.8 item 7: un-visit — mistake correction. The stop leaves visitedIds
 // (back in the route as not visited), its stay-log entries go with it, and an
 // open stay there is discarded (it was never finished).
+// v0.4.11 item 3: an open stay also moves the machine. Un-visiting STOP 1
+// (the start stop, stay open) UN-BEGINS the crawl — the phase returns to
+// 'start' (otherwise the big button dead-ends: 'drinking' with no open stay
+// makes crawlHitRoad refuse). Un-visiting any OTHER open stay returns the
+// machine to 'travelling' — the stop is the next hop again, so "Arrived" is
+// the way back (this also fixes the pre-existing dead-button edge).
 export function unvisit(state, id) {
   state.visitedIds = state.visitedIds.filter((x) => x !== id);
   state.visitLog = state.visitLog.filter((e) => e.id !== id);
-  if (state.checkIn && state.checkIn.id === id) state.checkIn = null;
+  if (state.checkIn && state.checkIn.id === id) {
+    state.checkIn = null;
+    state.crawlPhase = id === crawlStartStopId(state) ? 'start' : 'travelling';
+  }
 }
 
-// v0.4.10 item 4: the four-state crawl machine — ONE big button (rendered in
-// the green Current-location box) moves the crawl through Start → Travelling →
-// Drinking → (Travelling … Drinking) → Done. The stays themselves are still
-// checkInStop/checkOutStop (the v0.4.8/9 timers are unchanged); the machine
-// adds the phase and arms the travel leg. Pure state mutations — app.js
-// supplies the next-hop id and the planned leg time (legStats), so the whole
-// cycle is testable without a DOM.
+// v0.4.11 item 3: the crawl's STOP 1 — the start pub when one is set (a POI
+// start → its pub id; a map-point start → START_ID), else null (degraded: no
+// start set, the route's first stop serves as stop 1). Pure — testable.
+export function crawlStartStopId(state) {
+  const sp = state.startPoint;
+  if (!sp) return null;
+  if (sp.poiId && Array.isArray(state.pois) && state.pois.some((p) => p && p.id === sp.poiId)) {
+    return sp.poiId;
+  }
+  return START_ID;
+}
+
+// v0.4.10 item 4, v0.4.11 item 3: the four-state crawl machine — ONE big
+// button (rendered in the green Current-location box) moves the crawl:
+// Start → Drinking@1 (the start pub IS stop 1 — no travel leg) → Hit the
+// Road → Travelling → Arrived → Drinking@2 … → Done. The stays themselves are
+// still checkInStop/checkOutStop (the v0.4.8/9 timers are unchanged); the
+// machine adds the phase and arms the travel leg. Pure state mutations —
+// app.js supplies the stop id and the planned leg time (legStats), so the
+// whole cycle is testable without a DOM.
 
 // What the one big button says for the current phase, or null when the box
 // shows no button: 'done' (terminal), or a phase with no next stop to move to
@@ -77,7 +102,9 @@ export function unvisit(state, id) {
 export function crawlButton(state, vm) {
   switch (state.crawlPhase) {
     case 'start':
-      return vm && vm.nextHop ? { label: 'Start', action: 'crawl-start' } : null;
+      // v0.4.11 item 3: Start checks in AT stop 1 — the start stop when one
+      // is set, else the route's first stop (degraded mode).
+      return vm && (vm.nextHop || vm.startStop) ? { label: 'Start', action: 'crawl-start' } : null;
     case 'travelling':
       return vm && vm.nextHop
         ? { label: 'Arrived', action: 'crawl-arrive' }
@@ -92,15 +119,15 @@ export function crawlButton(state, vm) {
   }
 }
 
-// Start → Travelling: begin the crawl toward the first stop. legMin = the
-// first leg's planned time — arms the travel timer + late alarm when finite and
-// > 0; a null/0 leg means no timer (Start still works without a position).
-export function crawlStart(state, hopId, legMin, now) {
-  if (state.crawlPhase !== 'start' || !hopId) return false;
-  state.crawlPhase = 'travelling';
-  state.travelDue = legMin > 0
-    ? { toId: hopId, at: now + legMin * 60000, leftAt: now, min: legMin }
-    : null;
+// v0.4.11 item 3: Start → Drinking@1. The start pub IS stop 1: pressing Start
+// checks in THERE (the stay opens, stop 1 is marked visited, the stay timer
+// starts) — NO travel leg, no deadline (there is nothing to travel to yet;
+// the first leg arms on "Hit the Road"). stop1Id = the start stop's id
+// (crawlStartStopId) or the route's first stop in degraded mode.
+export function crawlStart(state, stop1Id, now) {
+  if (state.crawlPhase !== 'start' || !stop1Id) return false;
+  checkInStop(state, stop1Id, now);
+  state.crawlPhase = 'drinking';
   return true;
 }
 
@@ -140,21 +167,6 @@ export function crawlFinish(state, now) {
   state.travelDue = null;
   state.crawlPhase = 'done';
   return true;
-}
-
-// GPS auto check-in (v0.4.8, setting default ON): within ~40 m of the NEXT
-// stop checks you in (the timer starts). Off → manual only. v0.4.10: the auto
-// press IS "Arrived", a Travelling→Drinking move — so it only fires while the
-// crawl is Travelling (never before Start, never while Drinking/Done). False
-// when already checked in at that stop. Pure — testable without a DOM.
-export function shouldAutoCheckin(state, vm) {
-  if (!state.crawlSettings.autoCheckin) return false;
-  if (state.crawlPhase !== 'travelling') return false; // only "Arrived" auto-presses
-  const hop = vm && vm.nextHop;
-  const pos = state.position;
-  if (!hop || !pos) return false;
-  if (state.checkIn && state.checkIn.id === hop.id) return false;
-  return haversine(pos, hop) < 0.04;
 }
 
 // Late alarm (v0.4.8): the planned travel time to the next stop has passed
@@ -271,6 +283,11 @@ export function routeOrderFrom(remaining, selectedId) {
 // `remainingPubs`, or null — when provided (and non-null) the drop suggestion
 // is solved on ROAD TIME instead of crow (v0.4.9 item 3); the caller (app.js)
 // owns the cache lookup, this stays pure.
+// v0.4.11: position-free. `startStop` is stop 1 (the start pub / the map-point
+// pseudo-stop; null in degraded mode) and `here` is the CURRENT TOUR POSITION
+// — the open stay's pub, else the last logged stay's pub, else the start stop,
+// else the route's first stop. The alternatives, the next-hop leg and the drop
+// suggestion all read `here`, never a GPS fix.
 export function computeOncrawl(state, opts = {}) {
   const byId = new Map(state.pois.map((p) => [p.id, p]));
   const get = (id) => byId.get(id);
@@ -279,6 +296,16 @@ export function computeOncrawl(state, opts = {}) {
   const dp = state.dinner && state.dinner.point;
   const dinnerStop = dp && Number.isFinite(dp.lat) && Number.isFinite(dp.lng)
     ? { id: DINNER_ID, name: 'Dinner (map point)', lat: dp.lat, lng: dp.lng, amenity: 'restaurant' }
+    : null;
+  // v0.4.11 item 3: stop 1 — the start pub itself (role-locked, so NOT in
+  // routeIds) or the map-point pseudo-stop under START_ID. null → degraded
+  // open-path mode: the route's first stop serves as stop 1.
+  const sp = state.startPoint;
+  const startStopId = crawlStartStopId(state);
+  const startStop = startStopId
+    ? (startStopId === START_ID && sp
+      ? { id: START_ID, name: 'Start (map point)', lat: sp.lat, lng: sp.lng }
+      : get(startStopId))
     : null;
   const routePubsAll = state.routeIds
     .map((id) => (id === DINNER_ID ? dinnerStop : get(id)))
@@ -291,16 +318,25 @@ export function computeOncrawl(state, opts = {}) {
 
   const inRoute = new Set(state.routeIds);
   const nextId = remaining.length ? remaining[0].id : null;
+  // `here` — the current tour position (resolve covers the pseudo-stops too:
+  // a stay can be open at the dinner point or the map-point start).
+  const resolve = (id) => (id === DINNER_ID ? dinnerStop : id === START_ID ? startStop : get(id));
+  const lastLogged = state.visitLog.length ? state.visitLog[state.visitLog.length - 1] : null;
+  const here = (state.checkIn && resolve(state.checkIn.id))
+    || (lastLogged && resolve(lastLogged.id))
+    || startStop
+    || routePubsAll[0]
+    || null;
+
+  // Stop 1 leads when a start stop exists; the route members keep their
+  // crawl-order numbering after it (v0.4.6 numbering, shifted by the start).
+  const allStops = startStop ? [startStop, ...routePubsAll] : routePubsAll;
   const base = {
     routePubsAll,
     routePubs: remaining,
-    // v0.4.6: crawl-order numbering for the route card's stop list. One entry
-    // per route member, in the order the crawl progresses (routeIds order), so
-    // the next stop's number is the "Stop x of n" the header quotes. done =
-    // visited; skipped = parked in "not now" (it keeps its number); dinner =
-    // the hand-picked dinner pseudo-stop. Pure — re-derived on every render,
-    // so numbers update whenever the route changes.
-    stops: routePubsAll.map((p, i) => ({
+    startStop,
+    here,
+    stops: allStops.map((p, i) => ({
       num: i + 1,
       pub: p,
       done: visited.has(p.id),
@@ -308,36 +344,39 @@ export function computeOncrawl(state, opts = {}) {
       next: p.id === nextId,
       dinner: p.id === DINNER_ID,
     })),
-    // Only visited ids still in the route count — removing a visited pub from
-    // the route leaves its id in visitedIds, and "Stop X of N" must not drift.
-    visitedCount: state.visitedIds.filter((id) => inRoute.has(id)).length,
-    totalCount: routePubsAll.length,
+    // Only visited ids still in the route count (plus stop 1, which is not a
+    // route member) — removing a visited pub from the route leaves its id in
+    // visitedIds, and "Stop X of N" must not drift.
+    visitedCount: state.visitedIds.filter((id) => inRoute.has(id) || id === startStopId).length,
+    totalCount: allStops.length,
     nextHop: remaining[0] || null,
     alternatives: [],
     suggestion: null,
     done: remaining.length === 0,
     skippedPubs: state.skippedIds.map(get).filter(Boolean),
   };
-  if (!state.position || remaining.length === 0) return base;
+  if (remaining.length === 0) return base;
 
-  const pos = state.position;
   const nextHop = base.nextHop;
 
-  // Everything within reach that isn't the next hop, nearest first. Times are
-  // NOT computed here: the basis (crow walk vs OSRM driving) belongs to the
-  // caller — app.js fills each alternative's leg in via legStats().
+  // v0.4.11: the alternatives are POSITION-FREE — the remaining route minus
+  // the next hop, in route order (what comes next on the crawl). Times are
+  // NOT computed here: the basis belongs to the caller — app.js fills each
+  // alternative's leg in via legStats() from `here`.
   const alternatives = remaining
     .filter((p) => p.id !== nextHop.id)
-    .map((p) => ({ pub: p, km: haversine(pos, p) }))
-    .sort((a, b) => a.km - b.km)
-    .slice(0, 6);
+    .slice(0, 6)
+    .map((p) => ({ pub: p }));
 
-  // Drop suggestion: the pub whose removal saves the most detour from where
-  // you are. Crow by default; when the caller hands a drive matrix for the
-  // remaining stops, the saving is solved on ROAD TIME instead (v0.4.9 item 3)
-  // — `unit` tells the banner which estimate it is quoting.
+  // Drop suggestion (v0.4.11 rework): the pub whose removal saves the most
+  // detour FROM THE CURRENT TOUR POSITION (`here` — no GPS). Crow by default;
+  // when the caller hands a drive matrix for the remaining stops, the saving
+  // is solved on ROAD TIME instead (v0.4.9 item 3) — `unit` tells the banner
+  // which estimate it is quoting. SUPPRESSED when `here` IS the next hop (the
+  // degraded no-start pre-Start edge: the suggestion would be about the stop
+  // the crawl is already at).
   const durM = opts.durationsFor ? opts.durationsFor(remaining) : null;
-  const raw = suggestDrop(pos, remaining, durM);
+  const raw = here && here.id !== nextHop.id ? suggestDrop(here, remaining, durM) : null;
   const floor = raw && raw.unit === 'min' ? 1 : 0.4;
   const suggestion =
     raw && raw.cost > Math.max(floor, raw.total * 0.12) ? raw : null;

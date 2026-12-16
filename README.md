@@ -5,13 +5,56 @@ Pick an area on a map, find the pubs/bars inside it, get an efficient
 dinner reservation), then run the night live with "on the crawl" mode.
 
 The route (`routeIds`) is the single source of truth. **Find pubs** fills the
-candidate pool and plans it once (drive-first, crow fallback); **Plan tour** is the
-orienteering planner — it selects the most pubs that fit your night and orders
-them. Toggling Plan ↔ On the crawl draws the identical line — the crawl never
-re-solves behind your back.
+candidate pool and plans it once (drive-first, crow fallback); **Plan tour**
+runs the selected solver — **TSP** (default): the circular tour visiting EVERY
+pub; **OP** (orienteering): the most pubs that fit — and orders them. Toggling
+Plan ↔ On the crawl draws the identical line — the crawl never re-solves behind
+your back.
 
 No build step: vanilla ES modules + [Leaflet 1.9.4](https://leafletjs.com/) from a
 pinned CDN. Installable as a PWA.
+
+## v0.4.11: no GPS, two solvers (TSP default), the start pub is stop 1, numbered map markers
+
+- **GPS / position is GONE entirely.** No watchPosition tracking, no map
+  position marker, no ~40 m auto check-in (and its settings checkbox), no
+  "Use GPS" recovery button, no "move location here" fallback. "Current
+  location" now means **the current tour stop** — the start pub, progressing
+  as the crawl does. The green/blue XOR box stays (green = the tour stop,
+  blue = the tapped pub); old saves with position fields load clean
+  (migration strips them). The travel-time late alarm STAYS — it is timer-
+  based, never GPS.
+- **Two solvers, one toggle** (next to crow/drive · mi/km, the choice is
+  remembered): **TSP** (default) plans the circular tour visiting **every**
+  pool point — dinner is SOFT ("keep dinner, warn": it stays even outside its
+  window, with how-far-off reported); start/end time + place are HARD, so a
+  night that cannot fit all points **fails** — and then **OP runs
+  automatically**: its best-fit tour is shown with the drop list ("Couldn't
+  fit all pubs — showing the best tour that fits"). INFEASIBLE (top of
+  5 · Tour, one gated home) only when BOTH fail. OP behaviour is unchanged.
+  Both share the constraint engine (start time, finish-by budget at the
+  LAST-PUB departure, untimed walk home) and the 100-coord OSRM cap (crow
+  fallback). Algorithm: nearest-neighbour seed over all nodes + 2-opt, with
+  the windowed repair passes minimising the soft dinner violation.
+- **The start pub is stop 1 — and the current location.** Start → **Drinking
+  at the start pub** straight away (the stay timer opens there, stop 1 is
+  marked visited, NO travel leg) → Hit the Road → Travelling → Arrived →
+  Drinking@2 → … → Finish!. Before Start the green box reads "At <start pub>
+  — press Start to begin the crawl." and the dwell timer stays closed.
+  Un-visiting stop 1 **un-begins** the crawl (phase returns to Start);
+  un-visiting any other open stay returns the machine to Travelling (the stop
+  is the next hop again). A hand-picked map-point start works the same way
+  ("Start (map point)" is stop 1).
+- **Route numbering on the map**, whenever a tour exists: route pubs are
+  numbered by route order — stop 1 shows **S**, then 2…n; visited stops keep
+  their number but **darken**; non-route pubs stay plain amber; dinner keeps
+  **D**. (Supersedes v0.4.4's "no numbers" for route pubs.)
+- **Next-stop box bug fixed.** The box was gated on a leftover GPS/manual
+  position flag (`if (!state.position)`) while the location box already showed
+  the tour stop — so it claimed "Next stop appears once we know where you
+  are" even with a tour planned. It now gates on the **planned tour + crawl
+  phase** only: a tour always shows the next stop; no tour says "Plan a tour
+  to see your next stop". The "where you are" wording is gone for good.
 
 ## v0.4.10: one big crawl button, drive by default, the INFEASIBLE verdict has ONE home
 
