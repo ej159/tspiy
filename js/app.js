@@ -52,6 +52,8 @@ let markerKey = '';         // skip marker re-render when nothing changed
 let pubFilter = '';         // search-bar filter for the pub dropdown (transient)
 let clearArmed = false;     // "clear all": first click arms, second click confirms
 let clearArmTimer = null;
+let endArmed = false;       // v0.5 item f: "end crawl": first click arms, second confirms
+let endArmTimer = null;
 let flashTimer = null;
 let pickStart = false;      // planner: next map tap sets the start point
 let pickDinner = false;     // planner: next map tap sets a hand-picked dinner point
@@ -412,6 +414,7 @@ setInterval(() => {
 function setMode(mode) {
   if (mode === state.mode) return;
   disarmClear();
+  disarmEnd(); // v0.5 item f: switching views cancels a pending end-crawl arm
   pickStart = false;
   pickDinner = false;
   if (mode === 'oncrawl' && state.routeIds.length === 0) {
@@ -890,6 +893,7 @@ function onPanelClick(e) {
   if (!el || el.disabled) return;
   const { action, id, mode } = el.dataset;
   if (action !== 'clear-all') disarmClear(); // any other action cancels a pending clear
+  if (action !== 'end-crawl') disarmEnd();   // v0.5 item f: …or a pending end-crawl arm
   switch (action) {
     case 'draw-poly': startDraw('polygon'); break;
     case 'draw-circle': startDraw('circle'); break;
@@ -1063,7 +1067,22 @@ function onPanelClick(e) {
     // un-visiting the open stay also moves the machine (un-visit stop 1 →
     // back to Start; any other open stay → Travelling — see oncrawl.unvisit).
     case 'unvisit': unvisit(state, id); save(); render(); break;
-    case 'end-crawl': endCrawl(); break;
+    // v0.5 item f: TWO-STEP ARM on End crawl — it DESTROYS the crawl progress
+    // (visit log, open stay, phase reset), unlike Finish! which COMPLETES the
+    // crawl (stats + confetti) and stays one press. First press arms
+    // ("Press again to end"); a second press within 4 s confirms; the lapse
+    // timer or ANY intervening action disarms (the guard above + setMode).
+    case 'end-crawl':
+      if (!endArmed) {
+        endArmed = true;
+        clearTimeout(endArmTimer);
+        endArmTimer = setTimeout(() => { endArmed = false; endArmTimer = null; render(); }, 4000);
+        render();
+      } else {
+        disarmEnd();
+        endCrawl();
+      }
+      break;
     case 'clear-all':
       if (!clearArmed) {
         clearArmed = true;
@@ -1372,6 +1391,15 @@ function disarmClear() {
   if (clearArmTimer != null) {
     clearTimeout(clearArmTimer);
     clearArmTimer = null;
+  }
+}
+
+// v0.5 item f: the End-crawl arm's cancel — same shape as disarmClear.
+function disarmEnd() {
+  endArmed = false;
+  if (endArmTimer != null) {
+    clearTimeout(endArmTimer);
+    endArmTimer = null;
   }
 }
 
@@ -2015,6 +2043,13 @@ function renderOncrawl() {
   $('#crawl-progress').textContent = vm.done
     ? (vm.totalCount ? `${vm.totalCount} of ${vm.totalCount} stops done` : 'No stops left')
     : `Stop ${stopNo} of ${vm.totalCount} · ${vm.routePubs.length} to go`;
+  // v0.5 item f: the End-crawl arm's label — armed it reads "Press again to
+  // end" (the .armed class is the shared two-step style, css line ~165).
+  const endBtn = $('#btn-end-crawl');
+  if (endBtn) {
+    endBtn.textContent = endArmed ? 'Press again to end' : 'End crawl';
+    endBtn.classList.toggle('armed', endArmed);
+  }
 
   const stats = $('#crawl-stats');
   let roadUsed = false;
