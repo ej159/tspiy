@@ -428,8 +428,17 @@ function migrateV048(data) {
         && Number.isFinite(e.in) && Number.isFinite(e.out))
     : [];
   const c = data.checkIn;
-  data.checkIn = c && typeof c === 'object' && typeof c.id === 'string' && c.id
-    && Number.isFinite(c.at) ? { id: c.id, at: c.at } : null;
+  if (c && typeof c === 'object' && typeof c.id === 'string' && c.id
+      && Number.isFinite(c.at)) {
+    data.checkIn = { id: c.id, at: c.at };
+    // v0.5 item c: the "give me more time" extension rides on the open stay —
+    // preserve it across a reload (validated: 1..240 min; garbage drops it).
+    if (Number.isFinite(c.extraMin) && c.extraMin > 0) {
+      data.checkIn.extraMin = Math.min(240, Math.round(c.extraMin));
+    }
+  } else {
+    data.checkIn = null;
+  }
   const t = data.travelDue;
   data.travelDue = t && typeof t === 'object' && typeof t.toId === 'string' && t.toId
     && Number.isFinite(t.at) ? { toId: t.toId, at: t.at } : null;

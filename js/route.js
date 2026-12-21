@@ -723,6 +723,9 @@ export const DEFAULT_DWELL_START = 0;     // minutes at the start before departu
  * opts: { matrix (N×N seconds|null), dwellPerStop, dwellDinner, dwellStart,
  *         dinnerIndex (node index of the dinner stop, or -1),
  *         startMinutes (minutes from midnight),
+ *         dwellExtra ({ index, min }|null — v0.5 item c: extra dwell on ONE
+ *           node (the open stay's "give me more time"); arrivals at later
+ *           stops shift by min, the order never changes),
  *         window ({ earliestMin, latestMin }|null — the dinner arrival must
  *           fall inside it; a latest bound behind startMinutes is read across
  *           midnight, as in v0.4) }
@@ -748,6 +751,15 @@ export function simulateRoute(nodes, order, opts = {}) {
   const dwellStart = Number.isFinite(opts.dwellStart) ? opts.dwellStart : DEFAULT_DWELL_START;
   const dinnerIndex = opts.dinnerIndex != null ? opts.dinnerIndex : -1;
   const startMinutes = Number.isFinite(opts.startMinutes) ? opts.startMinutes : 0;
+  // v0.5 item c: "Give me more time" — extra dwell on ONE stop (the open
+  // stay's extension). Arrivals at every LATER stop shift by its minutes; the
+  // order never changes (the solver is NOT re-run). Validated: a usable
+  // { index, min } — anything else is ignored.
+  const dwellExtra = opts.dwellExtra
+    && Number.isInteger(opts.dwellExtra.index) && opts.dwellExtra.index >= 0
+    && Number.isFinite(opts.dwellExtra.min) && opts.dwellExtra.min > 0
+    ? { index: opts.dwellExtra.index, min: opts.dwellExtra.min }
+    : null;
   let win = null;
   if (opts.window && Number.isFinite(opts.window.earliestMin) && Number.isFinite(opts.window.latestMin)) {
     // A LATEST bound behind the start is read across midnight (v0.4 rule —
@@ -780,7 +792,8 @@ export function simulateRoute(nodes, order, opts = {}) {
     travel += min;
     t += min;
     arrivalsMin.push(t);
-    const stay = order[j] === dinnerIndex ? dwellDinner : dwellPerStop;
+    const stay = (order[j] === dinnerIndex ? dwellDinner : dwellPerStop)
+      + (dwellExtra && order[j] === dwellExtra.index ? dwellExtra.min : 0);
     dwell += stay;
     t += stay;
   }

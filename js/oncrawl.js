@@ -9,6 +9,7 @@
 // suggestion.
 
 import { suggestDrop } from './route.js';
+import { formatClock } from './geo.js';
 import { DINNER_ID, START_ID } from './store.js';
 
 const BUCKETS = ['visitedIds', 'skippedIds'];
@@ -195,7 +196,10 @@ export function stayTimerText(state, now) {
   const c = state.checkIn;
   if (!c) return { txt: '', alarm: false };
   const elapsedMs = Math.max(0, now - c.at);
-  const dwellMin = Number.isFinite(state.dwellPerStop) ? state.dwellPerStop : 0;
+  // v0.5 item c: the open stay's "give me more time" extension rides on the
+  // stay itself (checkIn.extraMin) — the countdown is dwell + extension.
+  const extraMin = Number.isFinite(c.extraMin) && c.extraMin > 0 ? c.extraMin : 0;
+  const dwellMin = (Number.isFinite(state.dwellPerStop) ? state.dwellPerStop : 0) + extraMin;
   if (dwellMin <= 0) return { txt: `In ${fmtDur(elapsedMs)}`, alarm: false };
   const leftMs = dwellMin * 60000 - elapsedMs;
   const over = leftMs < 0;
@@ -216,6 +220,29 @@ export function crawlElapsedText(state, now) {
   const t = state.crawlStartedAt;
   if (!Number.isFinite(t) || t <= 0) return { txt: '', started: false };
   return { txt: fmtDur(Math.max(0, now - t)), started: true };
+}
+
+// v0.5 item c: "Give me more time" — the WARNING text for an extension that
+// busts a bound. LEAD DECISION: warn, do NOT cap/block — the extension is
+// applied whatever this returns. `proj` is the simulateRoute projection with
+// the extension ALREADY applied (dinnerArrivalMin, lastDepartMin); `win` is
+// the dinner window (mode 1 hard [T−30, T]; mode 2 the user's range — both
+// arrive as { earliestMin, latestMin }) or null when no dinner is set;
+// `endByMin` the finish-by bound in absolute minutes. An extension can only
+// push times LATER, so only the LATE bounds are checked. Returns null when
+// nothing is busted; otherwise a loud, specific message naming the pushed-
+// to times. Pure — testable.
+export function extensionWarning(proj, win, endByMin, extraMin) {
+  if (!proj) return null;
+  const parts = [];
+  if (win && proj.dinnerArrivalMin != null && proj.dinnerArrivalMin > win.latestMin) {
+    parts.push(`dinner to ${formatClock(proj.dinnerArrivalMin)} — past your window (until ${formatClock(win.latestMin)})`);
+  }
+  if (Number.isFinite(endByMin) && proj.lastDepartMin != null && proj.lastDepartMin > endByMin) {
+    parts.push(`your last-pub departure to ${formatClock(proj.lastDepartMin)} — after your finish-by (${formatClock(endByMin)})`);
+  }
+  if (!parts.length) return null;
+  return `Extending by ${extraMin} min pushes ${parts.join('; and ')}. The extension stands — the tour will be late.`;
 }
 
 // v0.4.9 item 4: the travel-leg timer — the stay-timer pattern extended to the

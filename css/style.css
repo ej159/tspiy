@@ -346,6 +346,13 @@ main {
   color: var(--text);
 }
 .crawl-elapsed { flex-basis: 100%; color: var(--muted); font-size: 0.95rem; }
+/* v0.5 item c: the "Give me more time" row — one hint + four +N buttons,
+   wrapping on narrow phones. The violation line reuses .loc-note.warn. */
+.more-time-row {
+  flex-basis: 100%;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  margin-top: 4px;
+}
 .checkin-timer.alarm {
   color: var(--red);
   animation: alarm-pulse 1s ease-in-out infinite;

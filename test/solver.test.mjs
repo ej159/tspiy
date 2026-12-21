@@ -26,6 +26,7 @@ import {
   computeOncrawl, routeOrderFrom, dinnerSlack,
   checkInStop, checkOutStop, unvisit, crawlStartStopId, travelAlarm,
   stayTimerText, travelTimerText, travelBetweenLog, crawlElapsedText,
+  extensionWarning,
   crawlButton, crawlStart, crawlArrive, crawlHitRoad, crawlFinish,
   skipPub,
 } from '../js/oncrawl.js';
@@ -3095,6 +3096,104 @@ ok('export self-heals legacy gaps — missing dwells export as the defaults and 
   assert.strictEqual(parsed.ok, true, parsed.error);
   assert.strictEqual(parsed.tour.dwellPerStop, DEFAULT_DWELL_PER_STOP);
   assert.strictEqual(parsed.tour.startPlan, null);
+});
+
+console.log('\nv0.5 item c: "Give me more time" — extend the open stay');
+
+ok('simulateRoute: dwellExtra shifts every LATER arrival, never the order', () => {
+  const nodes = [{ lat: 0, lng: 0 }, { lat: 0, lng: 1 }, { lat: 0, lng: 2 }, { lat: 0, lng: 3 }];
+  const m = [
+    [0, 600, 1200, 1800], [600, 0, 600, 1200],
+    [1200, 600, 0, 600], [1800, 1200, 600, 0],
+  ];
+  const opts = { matrix: m, dwellPerStop: 20, startMinutes: 18 * 60 };
+  const base = simulateRoute(nodes, [0, 1, 2, 3], opts);
+  // +15 min at node 1 (the FIRST stop): it is still reached on time; every
+  // arrival AFTER it shifts by 15 — the order never changes (no re-solve).
+  const ext = simulateRoute(nodes, [0, 1, 2, 3], { ...opts, dwellExtra: { index: 1, min: 15 } });
+  assert.strictEqual(ext.arrivalsMin[0], base.arrivalsMin[0], 'the extended stop is reached on time');
+  assert.strictEqual(ext.arrivalsMin[1], base.arrivalsMin[1] + 15);
+  assert.strictEqual(ext.arrivalsMin[2], base.arrivalsMin[2] + 15);
+  assert.strictEqual(ext.lastDepartMin, base.lastDepartMin + 15, 'the finish-by bound moves with it');
+  assert.strictEqual(ext.arrivalsMin.length, base.arrivalsMin.length);
+});
+
+ok('simulateRoute: dwellExtra stacks on the dinner dwell; garbage ignored', () => {
+  const nodes = [{ lat: 0, lng: 0 }, { lat: 0, lng: 1 }, { lat: 0, lng: 2 }, { lat: 0, lng: 3 }];
+  const m = [
+    [0, 600, 1200, 1800], [600, 0, 600, 1200],
+    [1200, 600, 0, 600], [1800, 1200, 600, 0],
+  ];
+  const opts = { matrix: m, dwellPerStop: 20, dwellDinner: 90, dinnerIndex: 3, startMinutes: 18 * 60 };
+  const base = simulateRoute(nodes, [0, 1, 2, 3], opts);
+  const ext = simulateRoute(nodes, [0, 1, 2, 3], { ...opts, dwellExtra: { index: 3, min: 15 } });
+  assert.strictEqual(ext.dinnerArrivalMin, base.dinnerArrivalMin, 'dinner is reached on time');
+  assert.strictEqual(ext.lastDepartMin, base.lastDepartMin + 15, 'the extra dinner dwell pushes the departure');
+  // Garbage: negative min, non-integer index, null — all ignored.
+  assert.deepStrictEqual(simulateRoute(nodes, [0, 1, 2, 3], { ...opts, dwellExtra: { index: 1, min: -5 } }).arrivalsMin, base.arrivalsMin);
+  assert.deepStrictEqual(simulateRoute(nodes, [0, 1, 2, 3], { ...opts, dwellExtra: { index: 1.5, min: 5 } }).arrivalsMin, base.arrivalsMin);
+  assert.deepStrictEqual(simulateRoute(nodes, [0, 1, 2, 3], { ...opts, dwellExtra: null }).arrivalsMin, base.arrivalsMin);
+});
+
+ok("stayTimerText: the open stay's extraMin extends the countdown", () => {
+  const st = crawlState();
+  const t0 = 1_000_000;
+  st.checkIn = { id: 'a', at: t0, extraMin: 15 };
+  st.dwellPerStop = 20;
+  st.crawlSettings.stayAlarmMin = 5;
+  const t = stayTimerText(st, t0 + 5 * 60000);
+  assert.ok(t.txt.includes('30:00 left of 35 min'), '20 + 15 = 35 min dwell: ' + t.txt);
+  // The alarm threshold reads the EXTENDED dwell.
+  assert.strictEqual(stayTimerText(st, t0 + 30 * 60000).alarm, true, '5 min left of the extended dwell');
+  assert.strictEqual(stayTimerText(st, t0 + 29 * 60000).alarm, false, '6 min left is past the alarm');
+  // No extension → the v0.4.9 behaviour stands.
+  st.checkIn = { id: 'a', at: t0 };
+  assert.ok(stayTimerText(st, t0 + 5 * 60000).txt.includes('15:00 left of 20 min'));
+});
+
+ok('the extension rides the OPEN stay — never into the log or the next stop', () => {
+  const st = crawlState();
+  const t0 = 1_000_000;
+  checkInStop(st, 'a', t0);
+  st.checkIn.extraMin = 15;
+  const closed = checkOutStop(st, t0 + 30 * 60000);
+  assert.deepStrictEqual(closed, { id: 'a', in: t0, out: t0 + 30 * 60000 }, 'the log keeps the REAL times');
+  assert.ok(!('extraMin' in st.visitLog[0]), 'no extension in the log');
+  checkInStop(st, 'b', t0 + 40 * 60000);
+  assert.strictEqual(st.checkIn.extraMin, undefined, 'the next stop starts fresh');
+});
+
+ok('migrate: checkIn.extraMin survives a reload (validated, capped)', () => {
+  const t0 = 1_000_000;
+  const a = migratePersisted({ checkIn: { id: 'a', at: t0, extraMin: 15 } });
+  assert.strictEqual(a.checkIn.extraMin, 15);
+  const b = migratePersisted({ checkIn: { id: 'a', at: t0, extraMin: 999 } });
+  assert.strictEqual(b.checkIn.extraMin, 240, 'capped at 240');
+  const c = migratePersisted({ checkIn: { id: 'a', at: t0, extraMin: 'x' } });
+  assert.ok(!('extraMin' in c.checkIn), 'garbage drops');
+  const d = migratePersisted({ checkIn: { id: 'a', at: t0 } });
+  assert.ok(!('extraMin' in d.checkIn), 'absent stays absent');
+});
+
+ok('extensionWarning: loud + specific when a bound is busted; null when clean', () => {
+  // Dinner window [20:30, 21:00]; finish-by 22:00.
+  const win = { earliestMin: 20 * 60 + 30, latestMin: 21 * 60 };
+  const clean = { dinnerArrivalMin: 20 * 60 + 50, lastDepartMin: 21 * 60 + 30 };
+  assert.strictEqual(extensionWarning(clean, win, 22 * 60, 15), null, 'inside both bounds');
+  // Dinner pushed past the window's latest bound — names the pushed-to time.
+  const lateDinner = extensionWarning(
+    { dinnerArrivalMin: 21 * 60 + 47, lastDepartMin: 21 * 60 + 30 }, win, 22 * 60, 15);
+  assert.ok(lateDinner.includes('21:47'), 'names the pushed-to time: ' + lateDinner);
+  assert.ok(lateDinner.includes('past your window'), lateDinner);
+  assert.ok(lateDinner.includes('The extension stands'), 'never blocks — the warning says so');
+  // Finish-by busted with NO dinner (win null) — the check still stands.
+  const bustEnd = extensionWarning(
+    { dinnerArrivalMin: null, lastDepartMin: 23 * 60 + 5 }, null, 22 * 60, 30);
+  assert.ok(bustEnd.includes('23:05') && bustEnd.includes('finish-by'), bustEnd);
+  // Both at once.
+  const both = extensionWarning(
+    { dinnerArrivalMin: 21 * 60 + 47, lastDepartMin: 23 * 60 + 5 }, win, 22 * 60, 15);
+  assert.ok(both.includes('21:47') && both.includes('23:05'), both);
 });
 
 console.log('\n' + passed + ' checks passed' + (process.exitCode ? ' (with failures)' : ''));

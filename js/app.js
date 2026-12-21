@@ -28,6 +28,7 @@ import {
   computeOncrawl, routeOrderFrom, skipPub, unskipPub, dinnerSlack,
   unvisit, travelAlarm,
   stayTimerText, travelTimerText, travelBetweenLog, crawlElapsedText,
+  extensionWarning,
   crawlButton, crawlStart, crawlArrive, crawlHitRoad, crawlFinish,
 } from './oncrawl.js';
 import { journeyLog, crawlStats, travelledLegs, buildJourneyJson, buildJourneyGpx } from './journey.js';
@@ -607,8 +608,70 @@ function simulateCurrent() {
     startMinutes: startTargetMinutes(),
     dwellStart: startDwellMinutes(),
     window: dinnerWindow(),
+    dwellExtra: currentDwellExtra(nodes), // v0.5 item c: the open stay's extension
   });
   return { sim, road: !!matrix };
+}
+
+// v0.5 item c: "Give me more time" — the extension as a simulation input.
+// It lives on the OPEN stay (state.checkIn.extraMin), so it clears by itself
+// on the next check-in and never rewrites the logged stays. The simulation
+// charges it at the current stop's node: arrivals downstream shift by it,
+// the order never changes (the solver is NOT re-run). { index, min } or null.
+function currentDwellExtra(nodes) {
+  const c = state.checkIn;
+  if (!c || !Number.isFinite(c.extraMin) || c.extraMin <= 0) return null;
+  const index = nodes.findIndex((n) => n && n.id === c.id);
+  return index >= 0 ? { index, min: c.extraMin } : null;
+}
+
+// v0.5 item c: the projected timeline WITH the extension applied — dinner or
+// not (simulateCurrent requires a reservation; the finish-by check does not).
+// Same inputs as simulateCurrent, minus the dinner gate.
+function projectWithExtension() {
+  const nodes = circuitNodes();
+  if (nodes.length < 2) return null;
+  let matrix = null;
+  if (state.solveBasis === 'drive') {
+    const hit = cachedMatrixFor(nodes);
+    if (hit && hit.durations) matrix = hit.durations;
+  }
+  return simulateRoute(nodes, nodes.map((_, i) => i), {
+    matrix,
+    dwellPerStop: state.dwellPerStop,
+    dwellDinner: state.dinner ? state.dinner.dwellDinner : undefined,
+    dinnerIndex: state.dinner ? dinnerNodeIndex(nodes) : -1,
+    startMinutes: startTargetMinutes(),
+    dwellStart: startDwellMinutes(),
+    window: state.dinner ? dinnerWindow() : null,
+    dwellExtra: currentDwellExtra(nodes),
+  });
+}
+
+// v0.5 item c: the persistent violation line under the timer — the extension
+// busted the dinner window or finish-by. Loud + specific (same text as the
+// flashHint on press), shown while the violation stands. Null when clean.
+function moreTimeViolation() {
+  if (!state.checkIn) return null;
+  const win = state.dinner ? dinnerWindow() : null;
+  return extensionWarning(projectWithExtension(), win, endByMinutes(),
+    state.checkIn.extraMin || 0);
+}
+
+// v0.5 item c: apply "Give me more time" — extend the CURRENT stop's dwell by
+// `min` minutes. LEAD DECISION: warn, do NOT cap/block — the extension is
+// applied whatever the projection says; a busted dinner window / finish-by
+// shows a loud specific warning (flashHint now + the persistent line under
+// the timer) and the violation is reflected in the live dinner status
+// (simulateCurrent charges the extension). Order never changes.
+function giveMoreTime(min) {
+  if (!state.checkIn) { flashHint('No open stay — press Start first.'); return; }
+  if (!Number.isFinite(min) || min <= 0) return;
+  state.checkIn.extraMin = Math.min(240, (state.checkIn.extraMin || 0) + min);
+  save();
+  const warn = moreTimeViolation();
+  render();
+  if (warn) flashHint(warn);
 }
 
 // Pubs matching the current search filter (what the dropdown shows).
@@ -930,6 +993,13 @@ function onPanelClick(e) {
         render(); // the stats card + confetti land on the SAME frame
         launchConfetti(); // v0.4.15 item 3 — click-through canvas burst, self-clearing
       }
+      break;
+    // v0.5 item c: "Give me more time" — extend the open stay's dwell
+    // (+5/+10/+15/+30). Warns loudly when it busts the dinner window or
+    // finish-by but ALWAYS applies (lead decision); downstream arrivals
+    // shift, the order does not (no re-solve).
+    case 'more-time':
+      giveMoreTime(Number(el.dataset.min));
       break;
     // v0.4.15 item 6: the journey-log exports — the ACTUAL log (visited
     // stops in order with times/durations, js/journey.js) as JSON or GPX
@@ -2308,11 +2378,23 @@ function renderLocationBox(vm) {
     // in-memory counter. The alarm is red + pulsing (CSS .alarm); the beep is
     // transition-gated in the 1 s tick (beepAlarm).
     const el = crawlElapsedText(state, Date.now());
+    // v0.5 item c: the "Give me more time" row (+5/+10/+15/+30) and the
+    // persistent violation line (dinner window / finish-by busted by the
+    // extension — loud + specific, but the extension ALWAYS stands).
+    const violation = moreTimeViolation();
+    const appliedMin = Number.isFinite(state.checkIn.extraMin) && state.checkIn.extraMin > 0
+      ? state.checkIn.extraMin : 0;
     headHtml = `
       <div class="checkin-now">
         <div class="checkin-at">At ${hereName} since ${since}</div>
         <div id="checkin-timer" class="checkin-timer stop-timer${t.alarm ? ' alarm' : ''}">${t.alarm ? '🍻 ' : ''}${t.txt}</div>
         ${el.started ? `<div id="crawl-elapsed" class="crawl-elapsed">Crawl elapsed ${el.txt}</div>` : ''}
+        ${appliedMin ? `<div class="hint">+${appliedMin} min applied to this stop</div>` : ''}
+        <div class="more-time-row">
+          <span class="hint">Give me more time:</span>
+          ${[5, 10, 15, 30].map((m) => `<button class="btn small ghost" type="button" data-action="more-time" data-min="${m}">+${m}</button>`).join('')}
+        </div>
+        ${violation ? `<div class="loc-note warn">${esc(violation)}</div>` : ''}
       </div>`;
   } else if (state.crawlPhase === 'start') {
     headHtml = `<div class="checkin-now"><div class="checkin-at">At ${hereName} — press Start to begin the crawl.</div></div>`;
