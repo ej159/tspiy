@@ -31,6 +31,7 @@ import {
 } from './oncrawl.js';
 import { journeyLog, crawlStats, buildJourneyJson, buildJourneyGpx } from './journey.js';
 import { launchConfetti } from './confetti.js';
+import { buildTourExport, parseTourImport, applyTourImport } from './tourfile.js';
 import {
   initMap, setDraft, clearDraft, showArea, renderPois, renderRoute, renderSpecial,
   renderSelection, renderTravelLeg, fitArea, fitPubs, resetView,
@@ -275,6 +276,37 @@ $('#set-stayalarm').addEventListener('change', (e) => {
   state.crawlSettings.stayAlarmMin = Number.isFinite(n) ? Math.min(60, Math.max(1, Math.round(n))) : 5;
   save();
   render();
+});
+
+// v0.4.15 item 7: tour import — file picker → parse + validate (version,
+// shape, pub references) → apply ONLY a fully-valid file, so a bad or
+// mismatched file is refused with a clear reason and NEVER corrupts state
+// halfway. A valid file REPLACES the tour (pubs merge by id; crawl progress
+// resets with the old tour).
+$('#import-tour-file').addEventListener('change', async (e) => {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  let text;
+  try {
+    text = await file.text();
+  } catch (err) {
+    flashHint(`Import refused — could not read that file (${err.message}).`);
+    return;
+  }
+  const result = parseTourImport(text, state.pois);
+  if (!result.ok) {
+    flashHint(`Import refused — ${result.error}.`);
+    return;
+  }
+  applyTourImport(state, result);
+  selectedPoiId = null;
+  lastPlan = null;
+  markerKey = '';
+  save();
+  render();
+  const routePubs = state.routeIds.map((id) => pubById(id)).filter(Boolean);
+  if (routePubs.length) fitPubs(routePubs); // the imported tour may be elsewhere on the map
+  flashHint(`Tour imported — ${state.routeIds.length} stop${state.routeIds.length === 1 ? '' : 's'}. Plan tour re-solves it against your current pubs whenever you like.`);
 });
 
 render();
@@ -819,6 +851,19 @@ function onPanelClick(e) {
     case 'export-journey-gpx':
       downloadTextFile(journeyFilename('gpx'), 'application/gpx+xml', buildJourneyGpx(state));
       flashHint('Journey exported as GPX.');
+      break;
+    // v0.4.15 item 7: the tour plan's JSON round-trip — export the CURRENT
+    // plan (stops, stars/roles, dwells, start/dinner, embedded pubs); import
+    // validates version + shape + references BEFORE touching state (a bad
+    // file is refused whole — never partial), then REPLACES the tour.
+    case 'export-tour':
+      downloadTextFile(`tspiy-tour-${new Date().toISOString().slice(0, 10)}.json`,
+        'application/json', JSON.stringify(buildTourExport(state), null, 2));
+      flashHint('Tour exported as JSON.');
+      break;
+    case 'import-tour':
+      $('#import-tour-file').value = ''; // same file twice still fires change
+      $('#import-tour-file').click();
       break;
     case 'select-pub':
       selectedPoiId = id; // "Route from here" dropdown: make it the selected point

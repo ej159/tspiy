@@ -16,7 +16,7 @@ import {
   state, migratePersisted, clearAll, toggleStar, isPinned, togglePin, includePub, excludePub, moveToFront,
   setDinner, removeDinner, isDinnerStopId, setEndTime,
   setStartPoint, clearStartPoint, setStartPlan, startPoiId, isRoleLocked,
-  planFindMessage,
+  planFindMessage, DEFAULT_DWELL_PER_STOP,
 } from '../js/store.js';
 import {
   computeOncrawl, routeOrderFrom, dinnerSlack,
@@ -27,6 +27,7 @@ import {
 } from '../js/oncrawl.js';
 import { pubPopupHtml } from '../js/map.js'; // pure popup builder — node-safe (no top-level Leaflet use)
 import { resolveStop, journeyLog, crawlStats, buildJourneyJson, buildJourneyGpx } from '../js/journey.js';
+import { buildTourExport, parseTourImport, applyTourImport, TOUR_SCHEMA } from '../js/tourfile.js';
 import { readFileSync } from 'node:fs';
 
 let passed = 0;
@@ -2612,6 +2613,154 @@ ok('buildJourneyGpx: names are XML-escaped; coordless stops are skipped', () => 
   const gpx2 = buildJourneyGpx(st2);
   assert.strictEqual((gpx2.match(/<wpt /g) || []).length, 1,
     'a <wpt> without lat/lon is invalid GPX — the coordless stop is skipped');
+});
+
+// ---- v0.4.15 item 7: the tour plan's JSON round-trip -------------------------
+
+function tourState() {
+  return {
+    pois: [
+      { id: 'a', name: 'The A', lat: 51.5, lng: -0.1, amenity: 'pub' },
+      { id: 'b', name: 'The B & Co', lat: 51.51, lng: -0.1 },
+      { id: 'c', name: 'The C', lat: 51.52, lng: -0.1 },
+      { id: 'x', name: 'Unused pub', lat: 51.6, lng: -0.2 }, // referenced by nothing
+    ],
+    routeIds: ['c'],
+    starredIds: ['c'],
+    excludedIds: [],
+    startPoint: { lat: 51.49, lng: -0.11, poiId: 'a' }, // a found pub as the start
+    startPlan: { targetTime: '19:30', dwell: 15 },
+    dwellPerStop: 25,
+    endTime: '23:59',
+    dinner: { poiId: 'b', point: null, timeMode: 'fixed', targetTime: '21:00', rangeStart: null, rangeEnd: null, dwellDinner: 90 },
+    solveBasis: 'drive',
+    solver: 'tsp',
+    units: 'km',
+    routeSolved: true,
+    // crawl progress that MUST NOT survive an import (it belongs to the old tour)
+    visitedIds: ['c'], skippedIds: [], visitLog: [{ id: 'c', in: 1, out: 2 }],
+    checkIn: { id: 'c', at: 1 }, travelDue: { toId: 'a', at: 2 }, crawlPhase: 'drinking',
+  };
+}
+
+function freshTarget() {
+  return {
+    pois: [], routeIds: [], starredIds: [], excludedIds: [],
+    startPoint: null, startPlan: null, dwellPerStop: 20, endTime: null, dinner: null,
+    solveBasis: 'drive', solver: 'tsp', units: 'mi', routeSolved: false,
+    visitedIds: [], skippedIds: [], visitLog: [], checkIn: null, travelDue: null, crawlPhase: 'start',
+  };
+}
+
+console.log('v0.4.15: tour export/import (item 7)');
+
+ok('round-trip: export → parse → apply reproduces the tour on a fresh state', () => {
+  const src = tourState();
+  const text = JSON.stringify(buildTourExport(src));
+  const parsed = parseTourImport(text, []); // a FRESH session knows no pubs — the file carries them
+  assert.strictEqual(parsed.ok, true, parsed.error);
+  const target = freshTarget();
+  applyTourImport(target, parsed);
+  assert.deepStrictEqual(target.routeIds, src.routeIds);
+  assert.deepStrictEqual(target.starredIds, src.starredIds);
+  assert.deepStrictEqual(target.startPoint, src.startPoint);
+  assert.deepStrictEqual(target.startPlan, src.startPlan);
+  assert.strictEqual(target.dwellPerStop, 25);
+  assert.strictEqual(target.endTime, '23:59');
+  assert.deepStrictEqual(target.dinner, src.dinner);
+  assert.strictEqual(target.solveBasis, 'drive');
+  assert.strictEqual(target.units, 'km');
+  assert.strictEqual(target.routeSolved, true);
+  // the embedded pubs came across; the unreferenced one did not
+  assert.deepStrictEqual(target.pois.map((p) => p.id).sort(), ['a', 'b', 'c']);
+  assert.strictEqual(target.pois.find((p) => p.id === 'b').name, 'The B & Co');
+  // crawl progress resets with the replaced tour
+  assert.deepStrictEqual(target.visitLog, []);
+  assert.strictEqual(target.checkIn, null);
+  assert.strictEqual(target.crawlPhase, 'start');
+  assert.deepStrictEqual(target.visitedIds, []);
+});
+
+ok('round-trip: a hand-picked dinner point (DINNER_ID) rides without a pub', () => {
+  const src = tourState();
+  src.dinner = { poiId: null, point: { lat: 51.48, lng: -0.09 }, timeMode: 'range', targetTime: null, rangeStart: '20:00', rangeEnd: '22:00', dwellDinner: 60 };
+  src.routeIds = ['c', '@dinner'];
+  const parsed = parseTourImport(JSON.stringify(buildTourExport(src)), []);
+  assert.strictEqual(parsed.ok, true, parsed.error);
+  const target = freshTarget();
+  applyTourImport(target, parsed);
+  assert.deepStrictEqual(target.routeIds, ['c', '@dinner']);
+  assert.deepStrictEqual(target.dinner.point, { lat: 51.48, lng: -0.09 });
+  assert.strictEqual(target.dinner.timeMode, 'range');
+});
+
+ok('export embeds only REFERENCED pubs (the pool does not travel with the file)', () => {
+  const data = buildTourExport(tourState());
+  assert.deepStrictEqual(data.pubs.map((p) => p.id).sort(), ['a', 'b', 'c'],
+    'start pub + dinner pub + route stop; the unused pub stays home');
+  assert.strictEqual(data.app, 'tspiy');
+  assert.strictEqual(data.kind, 'tour');
+  assert.strictEqual(data.schema, TOUR_SCHEMA);
+});
+
+ok('import refuses garbage with a clear, actionable reason — state untouched', () => {
+  const bad = [
+    ['not json at all', /not valid JSON/],
+    [JSON.stringify({ app: 'other', kind: 'tour', schema: 1 }), /not a TSPIY tour export/],
+    [JSON.stringify({ app: 'tspiy', kind: 'journey', schema: 1 }), /not a TSPIY tour export/],
+    [JSON.stringify({ app: 'tspiy', kind: 'tour', schema: TOUR_SCHEMA + 1, tour: {} }), /unsupported file version/],
+    [JSON.stringify({ app: 'tspiy', kind: 'tour', schema: TOUR_SCHEMA }), /no tour object/],
+    [JSON.stringify({ app: 'tspiy', kind: 'tour', schema: TOUR_SCHEMA, tour: { routeIds: [1, 2] }, pubs: [] }), /routeIds/],
+    [JSON.stringify({
+      app: 'tspiy', kind: 'tour', schema: TOUR_SCHEMA,
+      tour: { routeIds: ['a'], starredIds: [], excludedIds: [], dwellPerStop: 'lots', endTime: null, solveBasis: 'drive', solver: 'tsp', units: 'mi', routeSolved: true, startPoint: null, startPlan: null, dinner: null },
+      pubs: [{ id: 'a', lat: 999, lng: 0 }],
+    }), /coordinates/],
+  ];
+  for (const [text, re] of bad) {
+    const r = parseTourImport(text, []);
+    assert.strictEqual(r.ok, false, `should refuse: ${text.slice(0, 60)}`);
+    assert.match(r.error, re, `error should say: ${re}`);
+  }
+});
+
+ok('import refuses dangling references — unknown pub in the tour, the start or the dinner', () => {
+  const base = { routeIds: ['a'], starredIds: [], excludedIds: [], dwellPerStop: 20, endTime: null, solveBasis: 'drive', solver: 'tsp', units: 'mi', routeSolved: true, startPoint: null, startPlan: null, dinner: null };
+  const mk = (tour) => JSON.stringify({ app: 'tspiy', kind: 'tour', schema: TOUR_SCHEMA, tour, pubs: [{ id: 'a', name: 'A', lat: 0, lng: 0 }] });
+  let r = parseTourImport(mk({ ...base, routeIds: ['a', 'ghost'] }), []);
+  assert.strictEqual(r.ok, false);
+  assert.match(r.error, /ghost/, 'the reason names the missing pub');
+  r = parseTourImport(mk({ ...base, startPoint: { lat: 0, lng: 0, poiId: 'ghost' } }), []);
+  assert.strictEqual(r.ok, false);
+  assert.match(r.error, /start point references unknown pub/);
+  r = parseTourImport(mk({ ...base, dinner: { poiId: 'ghost', point: null, timeMode: 'fixed', targetTime: null, rangeStart: null, rangeEnd: null, dwellDinner: 90 } }), []);
+  assert.strictEqual(r.ok, false);
+  assert.match(r.error, /dinner reservation references unknown pub/);
+  // …but an id known to the IMPORTER's pool resolves without the file carrying it
+  r = parseTourImport(mk({ ...base, routeIds: ['a', 'local'] }), [{ id: 'local', lat: 1, lng: 1 }]);
+  assert.strictEqual(r.ok, true, r.error);
+});
+
+ok('import merges pubs by id — a colliding id takes the file\'s record', () => {
+  const src = tourState();
+  src.pois[0].name = 'The A (renamed)';
+  const parsed = parseTourImport(JSON.stringify(buildTourExport(src)), []);
+  const target = freshTarget();
+  target.pois = [{ id: 'a', name: 'stale local record', lat: 0, lng: 0 }];
+  applyTourImport(target, parsed);
+  assert.strictEqual(target.pois.find((p) => p.id === 'a').name, 'The A (renamed)');
+  assert.strictEqual(target.pois.length, 3, 'merged, not duplicated');
+});
+
+ok('export self-heals legacy gaps — missing dwells export as the defaults and re-validate', () => {
+  const src = tourState();
+  delete src.dwellPerStop;
+  src.startPlan = null;
+  src.dinner = null;
+  const parsed = parseTourImport(JSON.stringify(buildTourExport(src)), []);
+  assert.strictEqual(parsed.ok, true, parsed.error);
+  assert.strictEqual(parsed.tour.dwellPerStop, DEFAULT_DWELL_PER_STOP);
+  assert.strictEqual(parsed.tour.startPlan, null);
 });
 
 console.log('\n' + passed + ' checks passed' + (process.exitCode ? ' (with failures)' : ''));

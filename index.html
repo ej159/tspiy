@@ -171,6 +171,14 @@
           </div>
           <div id="plan-hint" class="hint" hidden></div>
           <div id="matrix-attr" class="attr" hidden>Road times &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &mdash; routing by <a href="https://wiki.openstreetmap.org/wiki/OSRM">OSRM</a>, <a href="https://www.openstreetmap.org/fixthe-map">fix the map</a></div>
+          <!-- v0.4.15 item 7: the tour plan's JSON round-trip. Import validates
+               version + shape + references before applying (a bad file is
+               refused whole); a valid file REPLACES the current tour. -->
+          <div class="row" style="margin-top:10px">
+            <button class="btn small ghost" type="button" data-action="export-tour" title="Download the current tour plan — stops, stars, roles, dwells, start/dinner — as JSON">Export tour…</button>
+            <button class="btn small ghost" type="button" data-action="import-tour" title="Load a tour plan from a TSPIY tour JSON file — replaces the current tour">Import tour…</button>
+            <input type="file" id="import-tour-file" accept=".json,application/json" hidden aria-hidden="true" tabindex="-1">
+          </div>
           <button class="btn primary wide" type="button" data-action="start-crawl" id="btn-start-crawl" disabled>Start crawl →</button>
         </div>
 
