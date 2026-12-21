@@ -27,6 +27,11 @@ export function initMap(el, h) {
   layers.area = L.layerGroup().addTo(map);
   layers.pois = L.layerGroup().addTo(map);
   layers.route = L.layerGroup().addTo(map);
+  // v0.4.16: the travelled-edge darkening rides BETWEEN the yellow tour and
+  // the green active leg — created after layers.route, before layers.travel
+  // (same-pane draw order follows the per-render add order: route → travelled
+  // → travel, see app.js's render pass).
+  layers.travelled = L.layerGroup().addTo(map);
   // v0.4.15 item 5: the active-leg highlight lives ABOVE the route line —
   // created after layers.route so its path draws over the yellow tour.
   layers.travel = L.layerGroup().addTo(map);
@@ -444,6 +449,41 @@ function drawSelection() {
       radius: 18, color: SEL_PRIMARY, weight: 3, fill: false,
       interactive: false,
     }).addTo(layers.selection);
+  }
+}
+
+// ---- travelled-edge darkening (v0.4.16) -------------------------------------
+
+// The visited-marker dark yellow — the SAME value as css's
+// `.pub-marker.visited .pub-dot { background: #8a5c1e; }` (v0.4.11): a
+// travelled edge matches the darkened markers it connects. Not a new shade.
+const TRAVELLED_COLOR = '#8a5c1e';
+
+/**
+ * The DARK travelled legs: each travelled leg (consecutive stop pairs —
+ * js/journey.js travelledLegs; the OPEN stay counts, so a leg darkens on
+ * ARRIVAL) renders in the visited dark yellow ON
+ * TOP of the yellow tour, UNDER the green active leg. An OVERLAY, never a
+ * replacement — the v0.4.12 visit-invariant yellow line stays drawn
+ * underneath (renderRoute is untouched). `legs`: [{from:{lat,lng},
+ * to:{lat,lng}}, ...]; empty/null clears (planner, End crawl, Clear all).
+ * The done phase keeps its overlay — the completed progress shows under the
+ * stats/confetti until the crawl is ended or cleared. Weight matches the
+ * yellow base (4) so a darkened leg covers its edge exactly; opacity 1 so the
+ * yellow beneath does not tint through.
+ */
+export function renderTravelledLegs(legs) {
+  layers.travelled.clearLayers();
+  if (!legs || !legs.length) return;
+  for (const leg of legs) {
+    const { from, to } = leg;
+    if (!from || !to) continue;
+    if (!Number.isFinite(from.lat) || !Number.isFinite(from.lng)
+      || !Number.isFinite(to.lat) || !Number.isFinite(to.lng)) continue;
+    L.polyline([[from.lat, from.lng], [to.lat, to.lng]], {
+      color: TRAVELLED_COLOR, weight: 4, opacity: 1,
+      interactive: false,
+    }).addTo(layers.travelled);
   }
 }
 

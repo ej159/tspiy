@@ -29,12 +29,12 @@ import {
   stayTimerText, travelTimerText, travelBetweenLog,
   crawlButton, crawlStart, crawlArrive, crawlHitRoad, crawlFinish,
 } from './oncrawl.js';
-import { journeyLog, crawlStats, buildJourneyJson, buildJourneyGpx } from './journey.js';
+import { journeyLog, crawlStats, travelledLegs, buildJourneyJson, buildJourneyGpx } from './journey.js';
 import { launchConfetti } from './confetti.js';
 import { buildTourExport, parseTourImport, applyTourImport } from './tourfile.js';
 import {
   initMap, setDraft, clearDraft, showArea, renderPois, renderRoute, renderSpecial,
-  renderSelection, renderTravelLeg, fitArea, fitPubs, resetView,
+  renderSelection, renderTravelLeg, renderTravelledLegs, fitArea, fitPubs, resetView,
 } from './map.js';
 
 const $ = (s) => document.querySelector(s);
@@ -1379,6 +1379,7 @@ function renderPlanner() {
   renderSpecial(startId ? null : start, state.dinner && !state.dinner.poiId ? state.dinner.point : null);
   renderSelection(null); // no selection in the planner — clear any leftover ring/lines
   renderTravelLeg(null, null); // v0.4.15 item 5: no travel highlight in the planner
+  renderTravelledLegs(null);   // v0.4.16: no travelled-edge darkening in the planner
 }
 
 function pubRow(pub) {
@@ -2111,6 +2112,16 @@ function renderOncrawl() {
   // star/exclude/undrop, clear all). The old bug drew `remaining`, so every
   // check-in visibly removed the pub from the route.
   renderRoute(vm.routePubsAll, { start: startNode() });
+  // v0.4.16: the DARK travelled legs — every travelled leg (consecutive stop
+  // pairs, logged stays + the open stay — js/journey.js travelledLegs; a leg
+  // darkens on ARRIVAL, matching the visited markers' check-in darkening)
+  // renders in the visited-marker dark yellow, ON TOP of the untouched yellow
+  // tour and UNDER the green active leg. The overlay rides the log: it persists through the done phase
+  // (the completed progress under the stats/confetti) and clears with the log
+  // (End crawl / Clear all) or in the planner (next render pass). Drawn after
+  // renderRoute and before renderTravelLeg — the per-pass add order keeps the
+  // stacking sane: yellow base < dark travelled < green active.
+  renderTravelledLegs(travelledLegs(state));
   // v0.4.15 item 5: the GREEN active leg — ONLY while the phase is TRAVEL,
   // the edge being travelled (the stop left → the stop arrived at) highlights
   // green ON TOP of the untouched yellow tour. Decision: it REVERTS on

@@ -49,6 +49,32 @@ export function journeyLog(state) {
   }));
 }
 
+// v0.4.16: the TRAVELLED legs — which consecutive-stop pairs count as
+// travelled, for the map's dark-yellow progress overlay. A leg runs between
+// CONSECUTIVE stops and counts as travelled as soon as its DESTINATION exists
+// (its `in` is set = arrived), regardless of whether the destination's stay
+// has closed: the OPEN stay (state.checkIn) joins the sequence as its last
+// stop, so the leg INTO it darkens on ARRIVAL — matching the visited markers,
+// which darken on check-in too (lead decision, v0.4.16). The leg stays dark
+// when the stay closes (Hit the Road) and the next green leg arms on top. A
+// pair whose stops don't BOTH resolve to coords (a pub removed by a later
+// Find, a mid-crawl re-plan) is SKIPPED — never guessed, never a shortcut
+// across the gap. Pure — testable.
+export function travelledLegs(state) {
+  const stops = journeyLog(state);
+  // The open stay IS the next stop: arrived (its `in` is set), stay unclosed.
+  if (state.checkIn) stops.push(resolveStop(state, state.checkIn.id));
+  const legs = [];
+  for (let i = 0; i < stops.length - 1; i++) {
+    const a = stops[i];
+    const b = stops[i + 1];
+    if (!Number.isFinite(a.lat) || !Number.isFinite(a.lng)
+      || !Number.isFinite(b.lat) || !Number.isFinite(b.lng)) continue;
+    legs.push({ from: { lat: a.lat, lng: a.lng }, to: { lat: b.lat, lng: b.lng } });
+  }
+  return legs;
+}
+
 // v0.4.15 item 2: the crawl's STATS — pure arithmetic over the ordered stops
 // (journeyLog output). Null when there is nothing logged.
 //

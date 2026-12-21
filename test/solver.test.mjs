@@ -26,7 +26,7 @@ import {
   skipPub,
 } from '../js/oncrawl.js';
 import { pubPopupHtml } from '../js/map.js'; // pure popup builder — node-safe (no top-level Leaflet use)
-import { resolveStop, journeyLog, crawlStats, buildJourneyJson, buildJourneyGpx } from '../js/journey.js';
+import { resolveStop, journeyLog, crawlStats, travelledLegs, buildJourneyJson, buildJourneyGpx } from '../js/journey.js';
 import { buildTourExport, parseTourImport, applyTourImport, TOUR_SCHEMA } from '../js/tourfile.js';
 import { readFileSync } from 'node:fs';
 
@@ -2613,6 +2613,61 @@ ok('buildJourneyGpx: names are XML-escaped; coordless stops are skipped', () => 
   const gpx2 = buildJourneyGpx(st2);
   assert.strictEqual((gpx2.match(/<wpt /g) || []).length, 1,
     'a <wpt> without lat/lon is invalid GPX — the coordless stop is skipped');
+});
+
+console.log('v0.4.16: travelled-edge darkening (the dark-yellow progress overlay)');
+
+ok('travelledLegs: consecutive logged pairs, in order, with resolved coords', () => {
+  const st = jState([
+    { id: 'a', in: J_T0, out: J_T0 + 30 * J_MIN },
+    { id: 'b', in: J_T0 + 50 * J_MIN, out: J_T0 + 90 * J_MIN },
+    { id: 'c', in: J_T0 + 105 * J_MIN, out: J_T0 + 150 * J_MIN },
+  ]);
+  const legs = travelledLegs(st);
+  assert.strictEqual(legs.length, 2, 'one leg per consecutive pair');
+  assert.deepStrictEqual(legs[0], { from: { lat: 51.5, lng: -0.1 }, to: { lat: 51.51, lng: -0.1 } });
+  assert.deepStrictEqual(legs[1], { from: { lat: 51.51, lng: -0.1 }, to: { lat: 51.52, lng: -0.1 } });
+});
+
+ok('travelledLegs: an OPEN stay darkens its leg on ARRIVAL — the last leg IS travelled', () => {
+  const st = jState([
+    { id: 'a', in: J_T0, out: J_T0 + 30 * J_MIN },
+    { id: 'b', in: J_T0 + 50 * J_MIN, out: J_T0 + 90 * J_MIN },
+  ]);
+  st.checkIn = { id: 'c', at: J_T0 + 100 * J_MIN }; // arrived at c, stay still open
+  const legs = travelledLegs(st);
+  assert.strictEqual(legs.length, 2, 'a→b AND b→c — the open stay is the sequence\'s last stop');
+  assert.deepStrictEqual(legs[1], { from: { lat: 51.51, lng: -0.1 }, to: { lat: 51.52, lng: -0.1 } });
+});
+
+ok('travelledLegs: legs through an unresolvable stop are skipped, never shortcut', () => {
+  const st = jState([
+    { id: 'a', in: J_T0, out: J_T0 + 20 * J_MIN },
+    { id: 'zz', in: J_T0 + 30 * J_MIN, out: J_T0 + 40 * J_MIN }, // pub gone — null coords
+    { id: 'c', in: J_T0 + 60 * J_MIN, out: J_T0 + 80 * J_MIN },
+  ]);
+  const legs = travelledLegs(st);
+  assert.deepStrictEqual(legs, [], 'both legs touch zz — neither draws, and a→c is NOT a pair');
+});
+
+ok('travelledLegs: before Start and a single stay (logged or open) → no legs', () => {
+  assert.deepStrictEqual(travelledLegs(jState([])), []);
+  assert.deepStrictEqual(
+    travelledLegs(jState([{ id: 'a', in: J_T0, out: J_T0 + 45 * J_MIN }])), []);
+  // Start: the open stay ALONE is the whole sequence — one stop, no pairs.
+  const st = jState([]);
+  st.checkIn = { id: 'a', at: J_T0 };
+  assert.deepStrictEqual(travelledLegs(st), []);
+});
+
+ok('travelledLegs: pseudo-stops resolve — a map-point start logs its leg like a pub', () => {
+  const st = jState([
+    { id: '@start', in: J_T0, out: J_T0 + 30 * J_MIN },
+    { id: 'a', in: J_T0 + 50 * J_MIN, out: J_T0 + 90 * J_MIN },
+  ]);
+  const legs = travelledLegs(st);
+  assert.strictEqual(legs.length, 1);
+  assert.deepStrictEqual(legs[0], { from: { lat: 51.49, lng: -0.11 }, to: { lat: 51.5, lng: -0.1 } });
 });
 
 // ---- v0.4.15 item 7: the tour plan's JSON round-trip -------------------------
