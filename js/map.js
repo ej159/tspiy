@@ -27,6 +27,9 @@ export function initMap(el, h) {
   layers.area = L.layerGroup().addTo(map);
   layers.pois = L.layerGroup().addTo(map);
   layers.route = L.layerGroup().addTo(map);
+  // v0.4.15 item 5: the active-leg highlight lives ABOVE the route line —
+  // created after layers.route so its path draws over the yellow tour.
+  layers.travel = L.layerGroup().addTo(map);
   layers.special = L.layerGroup().addTo(map);
   layers.selection = L.layerGroup().addTo(map);
   map.on('click', (e) => {
@@ -368,8 +371,11 @@ export function renderSpecial(start, dinnerPoint) {
 const SEL_LABEL_MIN_ZOOM = 15;
 const SEL_PRIMARY = '#4f9ddc'; // official next-stop line — the vivid blue
 const SEL_ALT = '#2c5c8f';     // alternative lines — a duller shade
+const RING_CURRENT = '#58c98a'; // v0.4.15 item 4: the CURRENT-stop ring — the
+                                // app's green (var(--green), the location box's
+                                // current colour); the browsed point keeps blue.
 
-let selState = null; // last {sel, lines} — kept so zoomend can re-render labels
+let selState = null; // last {sel, lines, here} — kept so zoomend can re-render labels
 
 /**
  * Blue selection: a ring around the selected pub (on the positionPane, above
@@ -380,9 +386,14 @@ let selState = null; // last {sel, lines} — kept so zoomend can re-render labe
  * line's colour, but only at zoom >= SEL_LABEL_MIN_ZOOM.
  * `sel` null clears everything (deselect / mode switch). Everything is
  * non-interactive: taps must fall through to the pub markers underneath.
+ * v0.4.15 item 4: `here` — the CURRENT tour stop — gets a GREEN ring of the
+ * same size (green = current, blue = selected, the app's standing colour
+ * convention). The rings coexist with the numbered markers and the visited
+ * darkening: they are separate circleMarkers on the positionPane, not marker
+ * styles, so nothing about v0.4.11's numbering changes.
  */
-export function renderSelection(sel, lines = []) {
-  selState = sel ? { sel, lines } : null;
+export function renderSelection(sel, lines = [], here = null) {
+  selState = sel || here ? { sel, lines, here } : null;
   if (map && !map.__selZoomBound) {
     map.__selZoomBound = true;
     map.on('zoomend', () => { if (selState) drawSelection(); });
@@ -393,34 +404,66 @@ export function renderSelection(sel, lines = []) {
 function drawSelection() {
   layers.selection.clearLayers();
   if (!selState) return;
-  const { sel, lines } = selState;
+  const { sel, lines, here } = selState;
   const showLabels = map.getZoom() >= SEL_LABEL_MIN_ZOOM;
-  for (const t of lines) {
-    const color = t.primary ? SEL_PRIMARY : SEL_ALT;
-    L.polyline([[sel.lat, sel.lng], [t.lat, t.lng]], {
-      color,
-      weight: t.primary ? 3 : 2,
-      opacity: t.primary ? 0.95 : 0.65,
-      interactive: false,
-    }).addTo(layers.selection);
-    if (showLabels && t.label) {
-      L.marker([(sel.lat + t.lat) / 2, (sel.lng + t.lng) / 2], {
-        icon: L.divIcon({
-          className: 'sel-label',
-          html: `<span style="color:${color}">${escapeHtml(t.label)}</span>`,
-          iconSize: [0, 0],
-          iconAnchor: [0, 0],
-        }),
+  if (sel) {
+    for (const t of lines) {
+      const color = t.primary ? SEL_PRIMARY : SEL_ALT;
+      L.polyline([[sel.lat, sel.lng], [t.lat, t.lng]], {
+        color,
+        weight: t.primary ? 3 : 2,
+        opacity: t.primary ? 0.95 : 0.65,
         interactive: false,
-        zIndexOffset: 1200,
       }).addTo(layers.selection);
+      if (showLabels && t.label) {
+        L.marker([(sel.lat + t.lat) / 2, (sel.lng + t.lng) / 2], {
+          icon: L.divIcon({
+            className: 'sel-label',
+            html: `<span style="color:${color}">${escapeHtml(t.label)}</span>`,
+            iconSize: [0, 0],
+            iconAnchor: [0, 0],
+          }),
+          interactive: false,
+          zIndexOffset: 1200,
+        }).addTo(layers.selection);
+      }
     }
   }
-  L.circleMarker([sel.lat, sel.lng], {
-    pane: 'positionPane',
-    radius: 18, color: SEL_PRIMARY, weight: 3, fill: false,
+  // v0.4.15 item 4: GREEN ring — the current tour stop (rides that stop's
+  // marker while the crawl is active; null when no tour position resolves).
+  if (here && Number.isFinite(here.lat) && Number.isFinite(here.lng)) {
+    L.circleMarker([here.lat, here.lng], {
+      pane: 'positionPane',
+      radius: 18, color: RING_CURRENT, weight: 3, fill: false,
+      interactive: false,
+    }).addTo(layers.selection);
+  }
+  if (sel) {
+    L.circleMarker([sel.lat, sel.lng], {
+      pane: 'positionPane',
+      radius: 18, color: SEL_PRIMARY, weight: 3, fill: false,
+      interactive: false,
+    }).addTo(layers.selection);
+  }
+}
+
+// ---- active travel leg (v0.4.15 item 5) ------------------------------------
+
+/**
+ * The GREEN active leg: while the crawl phase is TRAVEL, the edge being
+ * travelled (the stop left → the stop arrived at) renders green ON TOP of the
+ * yellow route line. An OVERLAY, never a replacement — the v0.4.12
+ * visit-invariant full tour stays drawn underneath (renderRoute is untouched).
+ * `from`/`to` null clears the highlight (arrival, planner mode, clear all).
+ */
+export function renderTravelLeg(from, to) {
+  layers.travel.clearLayers();
+  if (!from || !to) return;
+  if (!Number.isFinite(from.lat) || !Number.isFinite(to.lat)) return;
+  L.polyline([[from.lat, from.lng], [to.lat, to.lng]], {
+    color: RING_CURRENT, weight: 5, opacity: 0.95,
     interactive: false,
-  }).addTo(layers.selection);
+  }).addTo(layers.travel);
 }
 
 // ---- viewport helpers ---------------------------------------------------

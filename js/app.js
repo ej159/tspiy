@@ -33,7 +33,7 @@ import { journeyLog, crawlStats } from './journey.js';
 import { launchConfetti } from './confetti.js';
 import {
   initMap, setDraft, clearDraft, showArea, renderPois, renderRoute, renderSpecial,
-  renderSelection, fitArea, fitPubs, resetView,
+  renderSelection, renderTravelLeg, fitArea, fitPubs, resetView,
 } from './map.js';
 
 const $ = (s) => document.querySelector(s);
@@ -1321,6 +1321,7 @@ function renderPlanner() {
   // avoid the overlap; a map-point start keeps its special S.
   renderSpecial(startId ? null : start, state.dinner && !state.dinner.poiId ? state.dinner.point : null);
   renderSelection(null); // no selection in the planner — clear any leftover ring/lines
+  renderTravelLeg(null, null); // v0.4.15 item 5: no travel highlight in the planner
 }
 
 function pubRow(pub) {
@@ -2045,7 +2046,7 @@ function renderOncrawl() {
       });
     }
   }
-  renderSelection(sel, selLines);
+  renderSelection(sel, selLines, vm.here); // v0.4.15 item 4: + GREEN ring on the current tour stop
   // The route line closes back to the depot in BOTH modes (v0.4). v0.4.12
   // (bug 6): the line is the FULL planned tour — drawn from routePubsAll,
   // NEVER from `remaining`. Visits/skips shrink the "to go" counts, but the
@@ -2053,6 +2054,13 @@ function renderOncrawl() {
   // star/exclude/undrop, clear all). The old bug drew `remaining`, so every
   // check-in visibly removed the pub from the route.
   renderRoute(vm.routePubsAll, { start: startNode() });
+  // v0.4.15 item 5: the GREEN active leg — ONLY while the phase is TRAVEL,
+  // the edge being travelled (the stop left → the stop arrived at) highlights
+  // green ON TOP of the untouched yellow tour. Decision: it REVERTS on
+  // arrival — the travelled route stays the plain yellow line and the green
+  // ring marks the stop reached (one green signal at a time, no growing trail).
+  const travelling = state.crawlPhase === 'travelling' && vm.here && vm.nextHop;
+  renderTravelLeg(travelling ? vm.here : null, travelling ? vm.nextHop : null);
   // Explicit S/D markers stay visible on-crawl. v0.4.11: when the start is a
   // PUB its marker already carries the 'S' (item 4) — the special S is
   // skipped to avoid the overlap; a map-point start keeps its special S.
