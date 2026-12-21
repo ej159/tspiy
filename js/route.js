@@ -530,6 +530,18 @@ export function planTour(nodes, opts = {}) {
     (i) => Number.isInteger(i) && i >= 1 && i < n && !mandatory.has(i)
   );
 
+  // v0.6 item 4: the cross-crawl preference memory, as a number per node
+  // (app.js folds state.pubPrefs through prefScore). It is a TIE-BREAK only —
+  // the objective (most pubs / least time, window repair first) never moves:
+  // equal-cost insertions go to the better-liked pub, and the drop list is
+  // sorted best-first so the most-liked pub that didn't fit is one decision
+  // away. No prefScores (or garbage) → every score 0 → the old behaviour.
+  const pref = (i) => {
+    const v = opts.prefScores ? opts.prefScores[i] : 0;
+    return Number.isFinite(v) ? v : 0;
+  };
+  const byPref = (arr) => arr.sort((a, b) => pref(b) - pref(a)); // stable
+
   // simulateRoute's timing model: matrix legs when routable, else crow walking
   // minutes; dwell AFTER arriving (dinner's dwell counts too). The BUDGET
   // check stops at the LAST PUB: departure from the last stop (arrival + its
@@ -563,7 +575,7 @@ export function planTour(nodes, opts = {}) {
   if (curEnd > end + 1e-9) {
     // The core alone overruns the budget: nothing fits, but show the attempt.
     return {
-      order, included: order, dropped: candidates,
+      order, included: order, dropped: byPref(candidates),
       feasible: false, violation: curV, reason: 'mandatory-overflow',
     };
   }
@@ -594,7 +606,10 @@ export function planTour(nodes, opts = {}) {
         const cost = e - curEnd;
         const wins = !best || (curV > 0
           ? (v2 < best.v - 1e-9 || (Math.abs(v2 - best.v) <= 1e-9 && cost < best.cost - 1e-9))
-          : cost < best.cost - 1e-9);
+          : cost < best.cost - 1e-9
+            // v0.6 item 4: equal extra time → the better-liked pub wins the
+            // slot (the objective — count, then time — is untouched).
+            || (Math.abs(cost - best.cost) <= 1e-9 && pref(c) > pref(best.c)));
         if (wins) best = { c, s, end: e, v: v2, cost };
       }
     }
@@ -622,7 +637,9 @@ export function planTour(nodes, opts = {}) {
     }
   }
 
-  const dropped = candidates.filter((i) => !order.includes(i));
+  // v0.6 item 4: best-first — the drop list leads with the pub the crawler
+  // likes most that didn't fit.
+  const dropped = byPref(candidates.filter((i) => !order.includes(i)));
   if (win && curV > 0) {
     return { order, included: order, dropped, feasible: false, violation: curV, reason: 'window' };
   }

@@ -941,6 +941,27 @@ ok('v0.6 migration: ranking record defaults, garbage drops, session validated', 
   assert.strictEqual(migratePersisted({ crawlSettings: { rankQuestions: 'x' } }).crawlSettings.rankQuestions, 5);
 });
 
+ok('v0.6 migration: pubPrefs validated — garbage drops, pseudo-stop keys and zeros out', () => {
+  const out = migratePersisted({
+    pubPrefs: {
+      a: { w: 2, l: 1, t: 0 },
+      b: { w: 'x', l: -3, t: 1.7 },      // garbage counts → 0; 1.7 floors to 1
+      '@dinner': { w: 1, l: 0, t: 0 },   // pseudo-stop: never a future candidate
+      c: { w: 0, l: 0, t: 0 },           // all-zero carries no signal
+      d: 'garbage',
+      e: null,
+    },
+  });
+  assert.deepStrictEqual(out.pubPrefs.a, { w: 2, l: 1, t: 0 });
+  assert.deepStrictEqual(out.pubPrefs.b, { w: 0, l: 0, t: 1 });
+  assert.ok(!('@dinner' in out.pubPrefs), 'pseudo-stop keys never belong here');
+  assert.ok(!('c' in out.pubPrefs), 'all-zero records drop');
+  assert.ok(!('d' in out.pubPrefs) && !('e' in out.pubPrefs), 'garbage records drop');
+  assert.deepStrictEqual(migratePersisted({}).pubPrefs, {}, 'old saves → {}');
+  assert.deepStrictEqual(migratePersisted({ pubPrefs: 'x' }).pubPrefs, {}, 'garbage → {}');
+  assert.deepStrictEqual(migratePersisted({ pubPrefs: [] }).pubPrefs, {}, 'an array is not a map');
+});
+
 // Brute-force optimal CLOSED-cycle length (depot pinned at index 0) under a
 // given matrix: permute the stops, keep the depot put.
 function bruteForceCycle(n, m) {
@@ -1932,6 +1953,45 @@ ok('finish-by behind the start reads as the NEXT DAY (midnight wrap)', () => {
   assert.strictEqual(res.feasible, true, 'the wrapped budget is 100 min, not a negative one');
   assert.deepStrictEqual(res.included.slice(1).sort((a, b) => a - b), [1, 2, 3],
     '10+20+30 = 60 ≤ 100, +50 would not fit');
+});
+
+console.log('v0.6 item 4: the preference memory in the OP drop choice');
+
+ok('planTour: equal-cost insertion goes to the better-liked pub — tie-break only', () => {
+  const m = costMatrix(3, [10, 10, 10], 999); // every arrival costs 10 min
+  const nodes = lineNodes(3);
+  const base = {
+    candidates: [1, 2], budget: { departureMin: 0, endMin: 40 },
+    dwellPerStop: 30, durationMatrix: m, // 10 + 30 dwell = 40: exactly ONE fits
+  };
+  // No memory: the first candidate wins the tie (the old behaviour).
+  const none = planTour(nodes, base);
+  assert.deepStrictEqual(none.included.slice(1), [1]);
+  assert.deepStrictEqual(none.dropped, [2]);
+  // Node 2 better-liked → it takes the slot, node 1 drops.
+  const liked = planTour(nodes, { ...base, prefScores: [0, 0, 1] });
+  assert.deepStrictEqual(liked.included.slice(1), [2], 'the better-liked pub wins the equal-cost slot');
+  assert.deepStrictEqual(liked.dropped, [1]);
+  // The objective never moves: same count, same feasibility.
+  assert.strictEqual(liked.included.length, none.included.length);
+  assert.strictEqual(liked.feasible, none.feasible);
+  // Garbage scores fail neutral — the old behaviour stands.
+  const junk = planTour(nodes, { ...base, prefScores: [0, 'x', null] });
+  assert.deepStrictEqual(junk.included.slice(1), [1], 'garbage → neutral → first-found wins');
+});
+
+ok('planTour: the drop list is sorted best-first — the liked drop leads', () => {
+  const m = costMatrix(4, [10, 10, 10, 10], 999);
+  const nodes = lineNodes(4);
+  // Budget fits exactly ONE pub (10 + 30 dwell = 40 ≤ 40 < 80). Candidates
+  // A(+0.5), B(-0.5), C(0): A wins the tie; the drops sort C(0) ABOVE B(-0.5)
+  // — best-first, not candidate order.
+  const res = planTour(nodes, {
+    candidates: [1, 2, 3], budget: { departureMin: 0, endMin: 40 },
+    dwellPerStop: 30, durationMatrix: m, prefScores: [0, 0.5, -0.5, 0],
+  });
+  assert.deepStrictEqual(res.included.slice(1), [1], 'A (best-liked) takes the slot');
+  assert.deepStrictEqual(res.dropped, [3, 2], 'C (0) above B (-0.5) — the liked drop leads');
 });
 
 console.log('store.js: v0.4.2 migration (pre-OP state)');

@@ -33,7 +33,7 @@ import {
 } from './oncrawl.js';
 import { journeyLog, crawlStats, travelledLegs, buildJourneyJson, buildJourneyGpx, resolveStop, rankedStops } from './journey.js';
 import {
-  recordComparison, nextPair, openRankSession, closeStaleRankSession,
+  recordComparison, nextPair, openRankSession, closeStaleRankSession, prefScore,
 } from './ranking.js';
 import { launchConfetti } from './confetti.js';
 import { buildTourExport, parseTourImport, applyTourImport } from './tourfile.js';
@@ -1190,6 +1190,10 @@ function planOptsFor(set, matrix) {
       ? { ...win, dinnerIndex: set.dinnerIdx, matrix: matrix || undefined }
       : undefined,
     durationMatrix: matrix || undefined,
+    // v0.6 item 4: the cross-crawl preference memory (state.pubPrefs) as a
+    // tie-break for the OP solver's drop choice — parallel to set.nodes,
+    // neutral (0) for pubs never compared and for the pseudo-stops.
+    prefScores: set.nodes.map((p) => prefScore(state.pubPrefs[p.id])),
   };
 }
 

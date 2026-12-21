@@ -77,6 +77,12 @@ export const state = {
   // are recorded (js/ranking.js recordComparison).
   comparisons: [],
   rankSession: null,
+  // v0.6 item 4: the CROSS-CRAWL preference memory — pub id → {w, l, t}
+  // (wins/losses/ties from every comparison ever answered). Folded in by
+  // js/ranking.js recordComparison; survives End crawl AND Clear all (it is a
+  // preference, like crawlSettings); feeds the OP solver's drop choice as a
+  // tie-break only (route.js planTour opts.prefScores).
+  pubPrefs: {},
   // v0.4.10 item 4, v0.4.11 item 3: the four-state crawl machine. ONE big
   // button (in the green Current-location box) moves the crawl: 'start'
   // --Start--> 'drinking' AT STOP 1 (the start pub; no travel leg)
@@ -565,6 +571,20 @@ function migrateV060(data) {
     ...cs,
     rankQuestions: Number.isFinite(n) && n >= 1 && n <= 20 ? Math.round(n) : 5,
   };
+  // pubPrefs: id → {w,l,t}. Garbage records drop; '@' pseudo-stop keys never
+  // belong here (the engine excludes them — they are not future candidates).
+  // All-zero records carry no signal and are dropped too.
+  const pp = data.pubPrefs;
+  data.pubPrefs = {};
+  if (pp && typeof pp === 'object' && !Array.isArray(pp)) {
+    for (const [id, rec] of Object.entries(pp)) {
+      if (!id || id.startsWith('@') || !rec || typeof rec !== 'object') continue;
+      const w = Math.max(0, Math.floor(Number(rec.w) || 0));
+      const l = Math.max(0, Math.floor(Number(rec.l) || 0));
+      const t = Math.max(0, Math.floor(Number(rec.t) || 0));
+      if (w + l + t > 0) data.pubPrefs[id] = { w, l, t };
+    }
+  }
 }
 
 function validPoint(p) {
