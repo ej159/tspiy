@@ -2116,7 +2116,10 @@ function renderOncrawl() {
   // pairs, logged stays + the open stay — js/journey.js travelledLegs; a leg
   // darkens on ARRIVAL, matching the visited markers' check-in darkening)
   // renders in the visited-marker dark yellow, ON TOP of the untouched yellow
-  // tour and UNDER the green active leg. The overlay rides the log: it persists through the done phase
+  // tour and UNDER the green active leg. v0.4.18: in the done phase
+  // travelledLegs also returns the WALK HOME (last stop → depot) — Finish!
+  // darkens the circuit's final segment too, display-only (no log entry).
+  // The overlay rides the log: it persists through the done phase
   // (the completed progress under the stats/confetti) and clears with the log
   // (End crawl / Clear all) or in the planner (next render pass). Drawn after
   // renderRoute and before renderTravelLeg — the per-pass add order keeps the

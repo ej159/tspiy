@@ -470,7 +470,9 @@ const TRAVELLED_COLOR = '#4a2d0a';
  * underneath (renderRoute is untouched). `legs`: [{from:{lat,lng},
  * to:{lat,lng}}, ...]; empty/null clears (planner, End crawl, Clear all).
  * The done phase keeps its overlay — the completed progress shows under the
- * stats/confetti until the crawl is ended or cleared. Weight matches the
+ * stats/confetti until the crawl is ended or cleared — and from v0.4.18 it
+ * INCLUDES the walk-home leg (last stop → depot): Finish! darkens the
+ * circuit's final segment too. Weight matches the
  * yellow base (4) so a darkened leg covers its edge exactly; opacity 1 so the
  * yellow beneath does not tint through.
  */

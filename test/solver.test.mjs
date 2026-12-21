@@ -2670,6 +2670,61 @@ ok('travelledLegs: pseudo-stops resolve — a map-point start logs its leg like 
   assert.deepStrictEqual(legs[0], { from: { lat: 51.49, lng: -0.11 }, to: { lat: 51.5, lng: -0.1 } });
 });
 
+console.log('v0.4.18: the walk home darkens on Finish! (phase done)');
+
+ok('travelledLegs: DONE phase adds the WALK HOME — last stop → depot, and stays pure', () => {
+  const st = jState([
+    { id: 'a', in: J_T0, out: J_T0 + 30 * J_MIN },
+    { id: 'b', in: J_T0 + 50 * J_MIN, out: J_T0 + 90 * J_MIN },
+    { id: 'c', in: J_T0 + 105 * J_MIN, out: J_T0 + 150 * J_MIN },
+  ]);
+  st.crawlPhase = 'done';
+  const before = JSON.stringify(st);
+  const legs = travelledLegs(st);
+  assert.strictEqual(legs.length, 3, 'the two logged legs + the walk home, depot leg LAST');
+  assert.deepStrictEqual(legs[2], { from: { lat: 51.52, lng: -0.1 }, to: { lat: 51.49, lng: -0.11 } });
+  assert.strictEqual(JSON.stringify(st), before,
+    'pure: no visitLog/stats pollution — the depot leg is display-only travel');
+});
+
+ok('travelledLegs: the walk home stays YELLOW before Finish (travelling/drinking)', () => {
+  const log = [
+    { id: 'a', in: J_T0, out: J_T0 + 30 * J_MIN },
+    { id: 'b', in: J_T0 + 50 * J_MIN, out: J_T0 + 90 * J_MIN },
+  ];
+  const travelling = jState(log);
+  travelling.crawlPhase = 'travelling';
+  assert.strictEqual(travelledLegs(travelling).length, 1, 'only the logged leg — the depot leg is not yet walked');
+  const drinking = jState(log);
+  drinking.crawlPhase = 'drinking';
+  assert.strictEqual(travelledLegs(drinking).length, 1);
+  const start = jState(log);
+  start.crawlPhase = 'start';
+  assert.strictEqual(travelledLegs(start).length, 1);
+});
+
+ok('travelledLegs: done phase with an UNRESOLVABLE depot → the walk home is skipped', () => {
+  const st = jState([
+    { id: 'a', in: J_T0, out: J_T0 + 30 * J_MIN },
+    { id: 'b', in: J_T0 + 50 * J_MIN, out: J_T0 + 90 * J_MIN },
+  ]);
+  st.crawlPhase = 'done';
+  st.startPoint = null; // degraded mode: no depot at all
+  assert.strictEqual(travelledLegs(st).length, 1, 'logged legs only — no crash, no shortcut line');
+  st.startPoint = { lat: null, lng: null, poiId: null }; // garbage coords
+  assert.strictEqual(travelledLegs(st).length, 1, 'unresolvable coords skipped too');
+});
+
+ok('travelledLegs: depot == last stop (degenerate) → no walk-home leg', () => {
+  const st = jState([
+    { id: 'a', in: J_T0, out: J_T0 + 30 * J_MIN },
+    { id: 'c', in: J_T0 + 50 * J_MIN, out: J_T0 + 90 * J_MIN },
+  ]);
+  st.crawlPhase = 'done';
+  st.startPoint = { lat: 51.52, lng: -0.1, poiId: 'c' }; // the depot IS the last stop
+  assert.strictEqual(travelledLegs(st).length, 1, 'a→c only — no zero-length walk home');
+});
+
 // ---- v0.4.15 item 7: the tour plan's JSON round-trip -------------------------
 
 function tourState() {

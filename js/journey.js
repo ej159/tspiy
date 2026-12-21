@@ -60,6 +60,13 @@ export function journeyLog(state) {
 // pair whose stops don't BOTH resolve to coords (a pub removed by a later
 // Find, a mid-crawl re-plan) is SKIPPED — never guessed, never a shortcut
 // across the gap. Pure — testable.
+// v0.4.18: in the DONE phase the WALK HOME joins the overlay — the circuit's
+// final segment (last stop → the depot, state.startPoint: the coords the
+// yellow line closes back to) is TRAVEL the crawl machine never logs, so
+// Finish! darkens it too (user request). DISPLAY-ONLY: it is NOT a visitLog
+// entry — crawlStats and the journey exports stay untouched. Skipped when the
+// depot doesn't resolve or the last stop IS the depot (a degenerate
+// single-stop crawl has nothing to walk home from).
 export function travelledLegs(state) {
   const stops = journeyLog(state);
   // The open stay IS the next stop: arrived (its `in` is set), stay unclosed.
@@ -71,6 +78,15 @@ export function travelledLegs(state) {
     if (!Number.isFinite(a.lat) || !Number.isFinite(a.lng)
       || !Number.isFinite(b.lat) || !Number.isFinite(b.lng)) continue;
     legs.push({ from: { lat: a.lat, lng: a.lng }, to: { lat: b.lat, lng: b.lng } });
+  }
+  if (state.crawlPhase === 'done' && stops.length) {
+    const last = stops[stops.length - 1];
+    const sp = state.startPoint;
+    if (sp && Number.isFinite(sp.lat) && Number.isFinite(sp.lng)
+      && Number.isFinite(last.lat) && Number.isFinite(last.lng)
+      && !(last.lat === sp.lat && last.lng === sp.lng)) {
+      legs.push({ from: { lat: last.lat, lng: last.lng }, to: { lat: sp.lat, lng: sp.lng } });
+    }
   }
   return legs;
 }
