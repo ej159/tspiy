@@ -31,7 +31,7 @@ import {
   extensionWarning,
   crawlButton, crawlStart, crawlArrive, crawlHitRoad, crawlFinish,
 } from './oncrawl.js';
-import { journeyLog, crawlStats, travelledLegs, buildJourneyJson, buildJourneyGpx, resolveStop } from './journey.js';
+import { journeyLog, crawlStats, travelledLegs, buildJourneyJson, buildJourneyGpx, resolveStop, rankedStops } from './journey.js';
 import {
   recordComparison, nextPair, openRankSession, closeStaleRankSession,
 } from './ranking.js';
@@ -2185,6 +2185,7 @@ function renderOncrawl() {
   // here; the prompt renders from the live session (renderRankCard below).
   closeStaleRankSession(state);
   renderRankCard();
+  renderRankView();
 
   // v0.4.2: live dinner status — late / too early / on track, with the slack.
   renderDinnerStatus(vm);
@@ -2556,6 +2557,24 @@ function renderRankCard() {
     <div class="row"><button class="btn tiny ghost" type="button" data-action="rank-skip">Skip — I just want to leave</button></div>`;
 }
 
+// v0.6 item 3: the RATINGS view during the crawl — the derived total order of
+// the visited pubs (best first), same derivation as the JSON export
+// (journey.rankedStops). Shown once at least one comparison exists; before
+// that it would just restate "Previous stops" (visit order, no signal). In the
+// done phase the done card carries the ranking instead (no duplication).
+function renderRankView() {
+  const card = $('#rank-view-card');
+  if (!card) return;
+  const comps = state.comparisons || [];
+  const live = comps.length > 0 && state.crawlPhase !== 'done';
+  card.hidden = !live;
+  if (!live) return;
+  const ranked = rankedStops(state);
+  $('#rank-view-list').innerHTML = ranked.map((s) => `<li>${esc(s.name)}</li>`).join('');
+  $('#rank-view-hint').textContent =
+    `best first — from ${comps.length} comparison${comps.length === 1 ? '' : 's'}`;
+}
+
 // v0.4.15 item 2: the crawl-complete STATS screen — shown ONLY in the
 // terminal 'done' phase, computed from the ACTUAL journey log (js/journey.js:
 // the closed stays' times + the derived travel legs), never from the planned
@@ -2588,6 +2607,19 @@ function renderDoneStats(vm) {
     row('Longest stretch between pubs', legTxt(stats.longestLeg)),
     row('Shortest stretch between pubs', legTxt(stats.shortestLeg)),
   ].join('');
+  // v0.6 item 3: the night's RANKING (best first) — same derivation as the
+  // live view and the JSON export. Hidden when nothing was compared (the
+  // order would just restate the visit log above).
+  const rankEl = $('#done-ranking');
+  if (rankEl) {
+    const comps = state.comparisons || [];
+    rankEl.hidden = comps.length === 0;
+    rankEl.innerHTML = comps.length
+      ? `<div class="sub-title">🍻 Night's order</div>`
+        + `<ol class="rank-order">${rankedStops(state).map((s) => `<li>${esc(s.name)}</li>`).join('')}</ol>`
+        + `<div class="hint">best first — from ${comps.length} comparison${comps.length === 1 ? '' : 's'}</div>`
+      : '';
+  }
 }
 
 // ---- helpers -------------------------------------------------------------

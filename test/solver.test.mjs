@@ -31,7 +31,7 @@ import {
   skipPub,
 } from '../js/oncrawl.js';
 import { pubPopupHtml } from '../js/map.js'; // pure popup builder — node-safe (no top-level Leaflet use)
-import { resolveStop, journeyLog, crawlStats, travelledLegs, buildJourneyJson, buildJourneyGpx } from '../js/journey.js';
+import { resolveStop, journeyLog, crawlStats, travelledLegs, buildJourneyJson, buildJourneyGpx, rankedStops } from '../js/journey.js';
 import {
   pairKey, validComparison, recordComparison, deriveOrder, nextPair, prefScore,
   openRankSession, closeStaleRankSession,
@@ -2820,19 +2820,53 @@ ok('buildJourneyJson: versioned, ordered stops with ISO times + durations, summa
     { id: 'a', in: J_T0, out: J_T0 + 30 * J_MIN },
     { id: 'b', in: J_T0 + 50 * J_MIN, out: J_T0 + 90 * J_MIN },
   ]);
+  st.visitedIds = ['a', 'b'];
+  st.comparisons = [{ a: 'a', b: 'b', win: 'a', at: J_T0 }]; // a preferred over b
   const data = JSON.parse(buildJourneyJson(st));
   assert.strictEqual(data.app, 'tspiy');
   assert.strictEqual(data.kind, 'journey');
-  assert.strictEqual(data.schema, 1);
+  assert.strictEqual(data.schema, 2, 'v0.6: ranking added');
   assert.strictEqual(data.stops.length, 2);
   assert.deepStrictEqual(data.stops.map((s) => s.order), [1, 2]);
   assert.strictEqual(data.stops[0].name, 'The A');
   assert.strictEqual(data.stops[0].checkIn, new Date(J_T0).toISOString());
   assert.strictEqual(data.stops[0].durationMin, 30);
   assert.strictEqual(data.stops[1].lat, 51.51);
+  // v0.6 item 3: the ranking — derived order (a beat b) + the raw records.
+  assert.deepStrictEqual(data.ranking.order, [{ id: 'a', name: 'The A' }, { id: 'b', name: 'The B' }]);
+  assert.deepStrictEqual(data.ranking.comparisons, [{ a: 'a', b: 'b', win: 'a', at: J_T0 }]);
   assert.strictEqual(data.summary.pubsVisited, 2);
   assert.strictEqual(data.summary.totalTravelMin, 20);
   assert.ok(data.summary.totalDistKm > 0);
+});
+
+ok('buildJourneyJson: no comparisons → honest empty ranking (visit order, [] records)', () => {
+  const st = jState([
+    { id: 'a', in: J_T0, out: J_T0 + 30 * J_MIN },
+    { id: 'b', in: J_T0 + 50 * J_MIN, out: J_T0 + 90 * J_MIN },
+  ]);
+  st.visitedIds = ['b', 'a']; // visit order stands in
+  const data = JSON.parse(buildJourneyJson(st));
+  assert.deepStrictEqual(data.ranking.order.map((s) => s.id), ['b', 'a'], 'visit order, no signal invented');
+  assert.deepStrictEqual(data.ranking.comparisons, []);
+});
+
+ok('rankedStops: resolves names, tolerates garbage, includes pseudo-stops', () => {
+  const st = jState([]);
+  st.visitedIds = ['a', '@dinner', 'b', 'gone-pub', 'a']; // dup + unknown id
+  st.comparisons = [
+    { a: 'a', b: '@dinner', win: 'a', at: 1 }, // pub over dinner
+    null, // garbage dropped by deriveOrder
+  ];
+  const ranked = rankedStops(st);
+  assert.deepStrictEqual(ranked.map((s) => s.id), ['a', 'b', 'gone-pub', '@dinner'],
+    'a on top (beat dinner); b and the unvisited-neutral gone-pub in visit order; the known loser @dinner sinks last');
+  assert.strictEqual(ranked[0].name, 'The A');
+  assert.strictEqual(ranked[2].name, 'gone-pub', 'unresolvable keeps its id as the name');
+  assert.strictEqual(ranked[3].id, '@dinner', 'pseudo-stops rank too when visited and compared');
+  // garbage comparisons never crash the view
+  st.comparisons = 'not-an-array';
+  assert.ok(Array.isArray(rankedStops(st)), 'still an array');
 });
 
 ok('buildJourneyJson: an unresolvable stop is kept (null coords), never dropped', () => {

@@ -12,6 +12,7 @@
 
 import { haversine } from './geo.js';
 import { DINNER_ID, START_ID } from './store.js';
+import { deriveOrder } from './ranking.js';
 
 // Resolve a logged stop id to {id, name, lat, lng} — found pubs by id, the two
 // pseudo-stops (a hand-picked dinner point / map-point start) from their
@@ -166,13 +167,23 @@ function escXml(s) {
 // The journey log as JSON — visited stops IN ORDER with times/durations
 // (item 1's data) plus a summary. Blob + object URL download happens in
 // app.js (DOM side); this stays pure.
+// v0.6 item 3: the RANKED stops — the total order of everything visited this
+// crawl (best first; js/ranking.js deriveOrder), each resolved to
+// {id, name, lat, lng}. No comparisons → visit order (the engine's neutral
+// rule); pseudo-stops (@dinner / @start) rank too if visited and compared.
+// Pure — testable; shared by the ratings views and the JSON export.
+export function rankedStops(state) {
+  return deriveOrder(state.visitedIds || [], state.comparisons || [])
+    .map((id) => resolveStop(state, id));
+}
+
 export function buildJourneyJson(state) {
   const stops = journeyLog(state);
   const stats = crawlStats(stops);
   return JSON.stringify({
     app: 'tspiy',
     kind: 'journey',
-    schema: 1,
+    schema: 2, // v0.6: + ranking (schema 1 had no ranking section)
     exportedAt: new Date().toISOString(),
     stops: stops.map((s) => ({
       order: s.order,
@@ -184,6 +195,14 @@ export function buildJourneyJson(state) {
       checkOut: iso(s.out),
       durationMin: Math.round(s.durMin),
     })),
+    // v0.6 item 3: the pairwise RANKING — the derived total order (best first,
+    // names included so the file reads on its own) AND the raw comparison
+    // records it came from (ties and timestamps survive for re-derivation).
+    // No comparisons → order = visit order, comparisons = [] (honest empty).
+    ranking: {
+      order: rankedStops(state).map((s) => ({ id: s.id, name: s.name })),
+      comparisons: Array.isArray(state.comparisons) ? state.comparisons : [],
+    },
     summary: stats ? {
       pubsVisited: stats.pubsVisited,
       totalCrawlMin: Math.round(stats.totalMs / 60000),

@@ -228,6 +228,16 @@
           <div id="rank-body"></div>
         </div>
 
+        <!-- v0.6 item 3: the RATINGS view — the derived total order of the
+             visited pubs (best first), live during the crawl. Shown once at
+             least one comparison exists (before that it would just restate
+             "Previous stops"); in the done phase the done card carries it. -->
+        <div class="card" id="rank-view-card" hidden>
+          <h2>🍻 Night's order</h2>
+          <ol id="rank-view-list" class="rank-order"></ol>
+          <div class="hint" id="rank-view-hint"></div>
+        </div>
+
         <!-- v0.4.15 item 2: the crawl-complete STATS screen — shown only in
              the terminal 'done' phase, computed from the ACTUAL stay/leg log
              (js/journey.js), never from the planned dwells. Item 6 hangs the
@@ -235,6 +245,9 @@
         <div class="card done-card" id="done-card" hidden>
           <h2>🍻 Crawl complete</h2>
           <div id="done-stats"></div>
+          <!-- v0.6 item 3: the night's ranking, best first (same derivation as
+               the live view and the JSON export). Hidden with no comparisons. -->
+          <div id="done-ranking" hidden></div>
           <div id="done-export" class="row" hidden>
             <button class="btn small" type="button" data-action="export-journey-json" title="Download the journey log — visited stops, times and durations — as JSON">⬇ Export JSON</button>
             <button class="btn small" type="button" data-action="export-journey-gpx" title="Download the journey as GPX 1.1 waypoints (opens in any mapping app)">⬇ Export GPX</button>

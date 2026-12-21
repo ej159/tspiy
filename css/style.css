@@ -139,6 +139,10 @@ main {
    that wrap on narrow screens (the two pub names get the room). */
 .rank-choices .btn { flex: 1 1 0; min-width: 120px; }
 
+/* v0.6 item 3: the ratings view — the night's order as a ranked list. */
+.rank-order { margin: 6px 0; padding-left: 22px; }
+.rank-order li { padding: 2px 0; }
+
 .btn {
   padding: 9px 14px;
   border: 1px solid var(--line);
