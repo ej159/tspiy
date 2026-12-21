@@ -1,0 +1,180 @@
+// journey.js — the crawl's JOURNEY LOG: what actually happened, in order.
+// v0.4.15 items 1/2/6. The log is `state.visitLog` — one entry per CLOSED
+// stay {id, in, out} (v0.4.8 check-in/check-out; the crawl machine logs every
+// stay: Start opens stop 1's stay, Hit the Road closes it, Arrived opens the
+// next, Finish! closes the last). Travel legs are DERIVED, never recorded
+// separately (no GPS): leg i runs from log[i].out to log[i+1].in — the gap
+// between leaving one stop and arriving at the next. Distance is straight-line
+// between the stops' coordinates (the walked path is not tracked).
+//
+// Everything here is PURE (no DOM) so the stats screen, the JSON/GPX exports
+// and the unit tests share one source of truth.
+
+import { haversine } from './geo.js';
+import { DINNER_ID, START_ID } from './store.js';
+
+// Resolve a logged stop id to {id, name, lat, lng} — found pubs by id, the two
+// pseudo-stops (a hand-picked dinner point / map-point start) from their
+// reservation. An id that no longer resolves (a pub removed by a later Find)
+// keeps its id as the name and null coords: the stay is still real, the
+// distance legs through it are simply unknown (counted in `legsMissing`).
+export function resolveStop(state, id) {
+  if (id === DINNER_ID) {
+    const p = state.dinner && state.dinner.point;
+    return p && Number.isFinite(p.lat) && Number.isFinite(p.lng)
+      ? { id, name: 'Dinner (map point)', lat: p.lat, lng: p.lng }
+      : { id, name: 'Dinner', lat: null, lng: null };
+  }
+  if (id === START_ID) {
+    const sp = state.startPoint;
+    return sp && Number.isFinite(sp.lat) && Number.isFinite(sp.lng)
+      ? { id, name: 'Start (map point)', lat: sp.lat, lng: sp.lng }
+      : { id, name: 'Start', lat: null, lng: null };
+  }
+  const pub = (state.pois || []).find((p) => p && p.id === id);
+  if (pub) return { id, name: pub.name || 'Unnamed pub', lat: pub.lat, lng: pub.lng };
+  return { id, name: id, lat: null, lng: null };
+}
+
+// The journey log as ordered stops: visitLog entries (chronological by
+// construction — every entry is appended when a stay closes) with their
+// resolved names/coords and dwell minutes. Pure — testable.
+export function journeyLog(state) {
+  return (state.visitLog || []).map((e, i) => ({
+    order: i + 1,
+    ...resolveStop(state, e.id),
+    in: e.in,
+    out: e.out,
+    durMin: (e.out - e.in) / 60000,
+  }));
+}
+
+// v0.4.15 item 2: the crawl's STATS — pure arithmetic over the ordered stops
+// (journeyLog output). Null when there is nothing logged.
+//
+//   stays        one per log entry; durMin = out − in (the logged duration)
+//   legs         between CONSECUTIVE stops: travel minutes = next check-in −
+//                previous check-out (the v0.4.9 measured-travel rule — the
+//                machine closes a stay before the next opens, so legs never
+//                run backwards; clamped at 0 anyway), km = straight-line
+//                between the two stops' coords (null when either is unknown)
+//   totals       totalMs = first check-in → last check-out; travelMs = sum of
+//                leg minutes; distKm = sum of the KNOWN legs (legsMissing says
+//                how many legs had no coords — the UI prefixes "~" then)
+//   extremes     stay mean/max/min; longest/shortest leg (by time, with the
+//                leg's distance alongside — "longest stretch" is quoted both
+//                ways when the coords allow it)
+export function crawlStats(stops) {
+  if (!Array.isArray(stops) || stops.length === 0) return null;
+  const stays = stops.map((s) => ({ id: s.id, name: s.name, durMin: s.durMin }));
+  const legs = [];
+  for (let i = 0; i < stops.length - 1; i++) {
+    const a = stops[i];
+    const b = stops[i + 1];
+    const min = Math.max(0, (b.in - a.out) / 60000);
+    const known = Number.isFinite(a.lat) && Number.isFinite(a.lng)
+      && Number.isFinite(b.lat) && Number.isFinite(b.lng);
+    legs.push({
+      fromId: a.id, toId: b.id, fromName: a.name, toName: b.name,
+      min, km: known ? haversine(a, b) : null,
+    });
+  }
+  let staySum = 0;
+  for (const s of stays) staySum += s.durMin;
+  let travelMin = 0;
+  let distKm = 0;
+  let legsMissing = 0;
+  for (const l of legs) {
+    travelMin += l.min;
+    if (l.km == null) legsMissing++;
+    else distKm += l.km;
+  }
+  const byDur = (dir) => stays.reduce((best, s) =>
+    (dir * s.durMin > dir * best.durMin ? s : best), stays[0]);
+  const byTime = (dir) => legs.length
+    ? legs.reduce((best, l) => (dir * l.min > dir * best.min ? l : best), legs[0])
+    : null;
+  return {
+    pubsVisited: new Set(stops.map((s) => s.id)).size,
+    stays: stays.length,
+    totalMs: stops[stops.length - 1].out - stops[0].in,
+    travelMs: travelMin * 60000,
+    distKm,
+    legsMissing,
+    stayMeanMs: (staySum / stays.length) * 60000,
+    stayMax: byDur(1),
+    stayMin: byDur(-1),
+    longestLeg: byTime(1),
+    shortestLeg: byTime(-1),
+  };
+}
+
+// ---- exports (v0.4.15 item 6) ---------------------------------------------
+
+function iso(ms) {
+  return new Date(ms).toISOString();
+}
+
+function escXml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+
+// The journey log as JSON — visited stops IN ORDER with times/durations
+// (item 1's data) plus a summary. Blob + object URL download happens in
+// app.js (DOM side); this stays pure.
+export function buildJourneyJson(state) {
+  const stops = journeyLog(state);
+  const stats = crawlStats(stops);
+  return JSON.stringify({
+    app: 'tspiy',
+    kind: 'journey',
+    schema: 1,
+    exportedAt: new Date().toISOString(),
+    stops: stops.map((s) => ({
+      order: s.order,
+      id: s.id,
+      name: s.name,
+      lat: s.lat,
+      lng: s.lng,
+      checkIn: iso(s.in),
+      checkOut: iso(s.out),
+      durationMin: Math.round(s.durMin),
+    })),
+    summary: stats ? {
+      pubsVisited: stats.pubsVisited,
+      totalCrawlMin: Math.round(stats.totalMs / 60000),
+      totalTravelMin: Math.round(stats.travelMs / 60000),
+      totalDistKm: Math.round(stats.distKm * 100) / 100,
+    } : null,
+  }, null, 2);
+}
+
+// The journey log as GPX 1.1 — one <wpt> per logged stop, in order: name,
+// human desc (stop number + dwell), the check-in <time>, and machine-readable
+// order/duration in <extensions>. Stops whose coords no longer resolve are
+// skipped (a <wpt> without lat/lon is invalid GPX). Pure — testable.
+export function buildJourneyGpx(state) {
+  const stops = journeyLog(state).filter((s) => Number.isFinite(s.lat) && Number.isFinite(s.lng));
+  const wpts = stops.map((s) => `  <wpt lat="${s.lat}" lon="${s.lng}">
+    <name>${escXml(s.name)}</name>
+    <desc>Stop ${s.order}${s.durMin > 0 ? ` · ${Math.round(s.durMin)} min at this stop` : ''}</desc>
+    <time>${iso(s.in)}</time>
+    <extensions>
+      <tspiy>
+        <order>${s.order}</order>
+        <durationMin>${Math.round(s.durMin)}</durationMin>
+      </tspiy>
+    </extensions>
+  </wpt>`).join('\n');
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="TSPIY" xmlns="http://www.topografix.com/GPX/1/1">
+  <metadata>
+    <name>Bar crawl — TSPIY journey</name>
+    <time>${new Date().toISOString()}</time>
+  </metadata>
+${wpts}
+</gpx>
+`;
+}

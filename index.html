@@ -207,6 +207,16 @@
 
         <div class="card loc-box" id="loc-box"></div>
 
+        <!-- v0.4.15 item 2: the crawl-complete STATS screen — shown only in
+             the terminal 'done' phase, computed from the ACTUAL stay/leg log
+             (js/journey.js), never from the planned dwells. Item 6 hangs the
+             journey exports (JSON / GPX) off this card. -->
+        <div class="card done-card" id="done-card" hidden>
+          <h2>🍻 Crawl complete</h2>
+          <div id="done-stats"></div>
+          <div id="done-export" class="row" hidden></div>
+        </div>
+
         <div class="card next-card" id="next-hop-card">
           <div id="next-hop-body"></div>
           <div id="alt-wrap" hidden>

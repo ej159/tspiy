@@ -26,6 +26,7 @@ import {
   skipPub,
 } from '../js/oncrawl.js';
 import { pubPopupHtml } from '../js/map.js'; // pure popup builder — node-safe (no top-level Leaflet use)
+import { resolveStop, journeyLog, crawlStats } from '../js/journey.js';
 import { readFileSync } from 'node:fs';
 
 let passed = 0;
@@ -2419,6 +2420,130 @@ ok('verdict: OP (planTour) is NOT capped — thousands of candidates still plan'
   assert.ok(op.order.length >= 2 && op.order.length < 40,
     `the OP tour stays budget-bound (got ${op.order.length} nodes)`);
   assert.ok(op.dropped.length > 1_000, 'the rest of the pool is dropped, with the reason');
+});
+
+// ---- v0.4.15: the journey log — stats from the ACTUAL stays/legs ----------
+
+const J_MIN = 60000;
+const J_T0 = 1_700_000_000_000;
+function jState(log) {
+  return {
+    pois: [
+      { id: 'a', name: 'The A', lat: 51.5, lng: -0.1 },
+      { id: 'b', name: 'The B', lat: 51.51, lng: -0.1 },
+      { id: 'c', name: 'The C', lat: 51.52, lng: -0.1 },
+    ],
+    startPoint: { lat: 51.49, lng: -0.11, poiId: null },
+    dinner: { point: { lat: 51.48, lng: -0.09 } },
+    visitLog: log,
+  };
+}
+
+console.log('v0.4.15: journey log (items 1-2)');
+
+ok('resolveStop: found pubs, both pseudo-stops, and unresolvable ids', () => {
+  const st = jState([]);
+  assert.deepStrictEqual(resolveStop(st, 'b'), { id: 'b', name: 'The B', lat: 51.51, lng: -0.1 });
+  assert.strictEqual(resolveStop(st, '@dinner').name, 'Dinner (map point)');
+  assert.strictEqual(resolveStop(st, '@start').name, 'Start (map point)');
+  assert.strictEqual(resolveStop(st, '@start').lat, 51.49);
+  const gone = resolveStop(st, 'zz'); // a pub a later Find removed
+  assert.strictEqual(gone.id, 'zz');
+  assert.strictEqual(gone.lat, null, 'the stay is real; the coords are not');
+});
+
+ok('journeyLog: ordered stops with dwell minutes, in log order', () => {
+  const st = jState([
+    { id: 'a', in: J_T0, out: J_T0 + 30 * J_MIN },
+    { id: 'b', in: J_T0 + 50 * J_MIN, out: J_T0 + 90 * J_MIN },
+  ]);
+  const log = journeyLog(st);
+  assert.strictEqual(log.length, 2);
+  assert.deepStrictEqual(log.map((s) => s.order), [1, 2]);
+  assert.deepStrictEqual(log.map((s) => s.id), ['a', 'b']);
+  assert.ok(Math.abs(log[0].durMin - 30) < 1e-9);
+  assert.ok(Math.abs(log[1].durMin - 40) < 1e-9);
+  assert.strictEqual(log[1].name, 'The B');
+});
+
+ok('crawlStats: empty log → null (the done card hides itself)', () => {
+  assert.strictEqual(crawlStats([]), null);
+  assert.strictEqual(crawlStats(null), null);
+});
+
+ok('crawlStats: ONE stop — no legs, mean = max = min, totals from the stay', () => {
+  const st = jState([{ id: 'a', in: J_T0, out: J_T0 + 45 * J_MIN }]);
+  const s = crawlStats(journeyLog(st));
+  assert.strictEqual(s.pubsVisited, 1);
+  assert.strictEqual(s.stays, 1);
+  assert.strictEqual(s.totalMs, 45 * J_MIN);
+  assert.strictEqual(s.travelMs, 0, 'no leg — nowhere travelled yet');
+  assert.strictEqual(s.distKm, 0);
+  assert.strictEqual(s.longestLeg, null);
+  assert.strictEqual(s.shortestLeg, null);
+  assert.ok(Math.abs(s.stayMeanMs / J_MIN - 45) < 1e-9);
+  assert.strictEqual(s.stayMax.id, 'a');
+  assert.strictEqual(s.stayMin.id, 'a');
+});
+
+ok('crawlStats: 3 stops — totals, mean/max/min stays, longest/shortest legs', () => {
+  // a(30) →20min→ b(40) →15min→ c(45): legs a→b 20 min, b→c 15 min.
+  const st = jState([
+    { id: 'a', in: J_T0, out: J_T0 + 30 * J_MIN },
+    { id: 'b', in: J_T0 + 50 * J_MIN, out: J_T0 + 90 * J_MIN },
+    { id: 'c', in: J_T0 + 105 * J_MIN, out: J_T0 + 150 * J_MIN },
+  ]);
+  const s = crawlStats(journeyLog(st));
+  assert.strictEqual(s.pubsVisited, 3);
+  assert.strictEqual(s.totalMs, 150 * J_MIN, 'first check-in → last check-out');
+  assert.strictEqual(s.travelMs, 35 * J_MIN, '20 + 15 measured leg minutes');
+  const legKm = haversine({ lat: 51.5, lng: -0.1 }, { lat: 51.51, lng: -0.1 });
+  assert.ok(Math.abs(s.distKm - 2 * legKm) < 1e-9, 'both legs ~1.11 km each');
+  assert.strictEqual(s.legsMissing, 0);
+  assert.ok(Math.abs(s.stayMeanMs / J_MIN - 115 / 3) < 1e-9, '(30+40+45)/3');
+  assert.strictEqual(s.stayMax.id, 'c', '45 min');
+  assert.strictEqual(s.stayMin.id, 'a', '30 min');
+  assert.strictEqual(s.longestLeg.fromId, 'a');
+  assert.strictEqual(s.longestLeg.toId, 'b');
+  assert.ok(Math.abs(s.longestLeg.min - 20) < 1e-9);
+  assert.ok(s.longestLeg.km > 0, 'the stretch quotes its distance too');
+  assert.strictEqual(s.shortestLeg.fromId, 'b');
+  assert.ok(Math.abs(s.shortestLeg.min - 15) < 1e-9);
+});
+
+ok('crawlStats: revisits count as stays; pubsVisited counts DISTINCT stops', () => {
+  const st = jState([
+    { id: 'a', in: J_T0, out: J_T0 + 20 * J_MIN },
+    { id: 'b', in: J_T0 + 30 * J_MIN, out: J_T0 + 50 * J_MIN },
+    { id: 'a', in: J_T0 + 60 * J_MIN, out: J_T0 + 95 * J_MIN },
+  ]);
+  const s = crawlStats(journeyLog(st));
+  assert.strictEqual(s.stays, 3);
+  assert.strictEqual(s.pubsVisited, 2, 'a visited twice is one pub');
+  assert.strictEqual(s.stayMax.id, 'a', 'the 35-min second visit wins');
+});
+
+ok('crawlStats: a leg with unknown coords is counted missing, never guessed', () => {
+  const st = jState([
+    { id: 'a', in: J_T0, out: J_T0 + 20 * J_MIN },
+    { id: 'zz', in: J_T0 + 30 * J_MIN, out: J_T0 + 40 * J_MIN }, // pub gone
+    { id: 'c', in: J_T0 + 60 * J_MIN, out: J_T0 + 80 * J_MIN },
+  ]);
+  const s = crawlStats(journeyLog(st));
+  assert.strictEqual(s.legsMissing, 2, 'both legs through the unknown stop');
+  assert.strictEqual(s.distKm, 0, 'no known leg — no distance, not a guess');
+  assert.strictEqual(s.travelMs, 30 * J_MIN, 'the TIMES are still measured (10 + 20)');
+  assert.strictEqual(s.longestLeg.km, null);
+});
+
+ok('crawlStats: a backwards leg (check-in before check-out) clamps to zero', () => {
+  const st = jState([
+    { id: 'a', in: J_T0, out: J_T0 + 30 * J_MIN },
+    { id: 'b', in: J_T0 + 25 * J_MIN, out: J_T0 + 60 * J_MIN }, // overlapping — legacy garbage
+  ]);
+  const s = crawlStats(journeyLog(st));
+  assert.strictEqual(s.travelMs, 0);
+  assert.ok(Math.abs(s.longestLeg.min) < 1e-9);
 });
 
 console.log('\n' + passed + ' checks passed' + (process.exitCode ? ' (with failures)' : ''));

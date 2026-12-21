@@ -29,6 +29,7 @@ import {
   stayTimerText, travelTimerText, travelBetweenLog,
   crawlButton, crawlStart, crawlArrive, crawlHitRoad, crawlFinish,
 } from './oncrawl.js';
+import { journeyLog, crawlStats } from './journey.js';
 import {
   initMap, setDraft, clearDraft, showArea, renderPois, renderRoute, renderSpecial,
   renderSelection, fitArea, fitPubs, resetView,
@@ -1125,10 +1126,19 @@ async function doFindPubs() {
 function endCrawl() {
   state.visitedIds = [];
   state.skippedIds = [];
+  // v0.4.15 item 1 (recording gap): End crawl starts a NEW crawl — the old
+  // stay log, any OPEN stay and the travel deadline go with it. Left behind,
+  // they bled into the next crawl's stats/exports, and an open stay survived
+  // the phase reset (the location box showed a stale timer; Start at the same
+  // stop was a no-op, keeping the old check-in time). Export the journey
+  // (Finish! screen) BEFORE ending, if you want to keep it.
+  state.checkIn = null;
+  state.visitLog = [];
+  state.travelDue = null;
   state.crawlPhase = 'start'; // v0.4.10: ending the crawl resets the machine —
   // a new crawl begins at Start (Clear all resets it too).
   selectedPoiId = null;
-  state.mode = 'planner';
+  markerKey = '';
   save();
   render();
 }
@@ -1858,6 +1868,7 @@ function renderOncrawl() {
   renderDinnerStatus(vm);
 
   renderLocationBox(vm);
+  renderDoneStats(vm);
 
   // Next stop box (orange): the next hop on top; alternatives and the
   // "Route from here" dropdown live INSIDE this box (static shells in
@@ -2134,6 +2145,38 @@ function renderLocationBox(vm) {
       ${headHtml}
       ${buttonHtml}
     </div>`;
+}
+
+// v0.4.15 item 2: the crawl-complete STATS screen — shown ONLY in the
+// terminal 'done' phase, computed from the ACTUAL journey log (js/journey.js:
+// the closed stays' times + the derived travel legs), never from the planned
+// dwells. Distances are straight-line between the stops' coords (the walked
+// path is not tracked — no GPS), prefixed "~" when a leg's coords are gone.
+function renderDoneStats(vm) {
+  const card = $('#done-card');
+  if (state.crawlPhase !== 'done') { card.hidden = true; return; }
+  const stops = journeyLog(state);
+  const stats = stops.length ? crawlStats(stops) : null;
+  if (!stats) { card.hidden = true; return; }
+  card.hidden = false;
+  const u = state.units;
+  const dist = `${stats.legsMissing ? '~' : ''}${formatDistance(stats.distKm, u)}`;
+  const legTxt = (l) => l
+    ? `${formatTime(l.min)}${l.km != null ? ` · ${formatDistance(l.km, u)}` : ''}`
+      + ` <span class="hint">${esc(l.fromName)} → ${esc(l.toName)}</span>`
+    : '—';
+  const row = (k, v) => `<div class="stat-row"><span class="stat-k">${k}</span><span class="stat-v">${v}</span></div>`;
+  $('#done-stats').innerHTML = [
+    row('Pubs visited', `${stats.pubsVisited}${vm.totalCount ? ` of ${vm.totalCount} planned` : ''}`),
+    row('Total crawl time', formatTime(stats.totalMs / 60000)),
+    row('Time travelling', formatTime(stats.travelMs / 60000)),
+    row('Distance covered', `${dist} <span class="hint">straight-line between stops</span>`),
+    row('Mean time in a pub', formatTime(stats.stayMeanMs / 60000)),
+    row('Longest in a pub', `${formatTime(stats.stayMax.durMin)} — ${esc(stats.stayMax.name)}`),
+    row('Shortest in a pub', `${formatTime(stats.stayMin.durMin)} — ${esc(stats.stayMin.name)}`),
+    row('Longest stretch between pubs', legTxt(stats.longestLeg)),
+    row('Shortest stretch between pubs', legTxt(stats.shortestLeg)),
+  ].join('');
 }
 
 // ---- helpers -------------------------------------------------------------

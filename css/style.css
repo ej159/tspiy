@@ -614,6 +614,30 @@ main {
 
 .sim-grid strong { display: block; font-variant-numeric: tabular-nums; }
 
+/* v0.4.15 item 2: the crawl-complete stats — key/value rows on the done card */
+.stat-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+  padding: 5px 0;
+  border-bottom: 1px solid var(--line);
+}
+.stat-row:last-child { border-bottom: 0; }
+.stat-k { color: var(--muted); }
+.stat-v { text-align: right; font-variant-numeric: tabular-nums; }
+.stat-v .hint { font-weight: 400; }
+
+/* v0.4.15 item 3: the Finish! confetti — a fixed, click-through canvas burst */
+canvas.confetti-burst {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 3000;
+}
+
 .sim-ok { color: var(--green); font-size: 13px; margin: 4px 0; }
 
 /* v0.4.2: on-crawl dinner status — amber for "too early" (between sim-ok and sim-bad) */
