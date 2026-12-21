@@ -3,7 +3,7 @@
 // already cached by js/matrix.js under its own localStorage keys).
 // Bump CACHE when the shell changes so clients pick up updates.
 
-const CACHE = 'tspiy-v38';
+const CACHE = 'tspiy-v39';
 
 const SHELL = [
   './',
@@ -19,6 +19,7 @@ const SHELL = [
   './js/oncrawl.js',
   './js/store.js',
   './js/journey.js',
+  './js/ranking.js',
   './js/confetti.js',
   './js/tourfile.js',
   './manifest.json',
