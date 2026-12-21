@@ -1632,6 +1632,56 @@ ok('INFEASIBLE reasons: no-time, mandatory-overflow, window', () => {
   assert.strictEqual(late.feasible, false);
   assert.strictEqual(late.violation, 50, 'the best tour is 50 min LATE');
 });
+ok('v0.4.13: a window-repair insertion that overruns the budget is UNDONE, never returned feasible', () => {
+  // Nodes: 0=depot, 1=dinner, 2=starred (mandatory), 3=candidate. The core
+  // [0,2,1] arrives at dinner at 25 — EARLY for the [50,60] window (violation
+  // 25) — and departs the last pub at 35, inside the 60-min budget. Inserting
+  // the candidate at slot 2 costs 55 pre-repair (within budget) and drops the
+  // violation to 5, but repairTour then finds [0,3,2,1]: window-feasible
+  // (arrival 55) YET tourEnd 65 > 60. The budget is hard: the insertion must
+  // be undone and the candidate reported dropped — never returned as feasible.
+  const min = {
+    0: { 0: 0, 1: 20, 2: 5, 3: 15 },
+    1: { 0: 10, 1: 0, 2: 200, 3: 50 },
+    2: { 0: 200, 1: 10, 2: 0, 3: 8 },
+    3: { 0: 30, 1: 12, 2: 10, 3: 0 },
+  };
+  const matrixSec = [0, 1, 2, 3].map((i) => [0, 1, 2, 3].map((j) => min[i][j] * 60));
+  const nodes = [
+    { id: 'D', name: 'Depot', lat: 52.8, lng: 0.8 },
+    { id: 'd', name: 'Dinner', lat: 52.9, lng: 0.9 },
+    { id: 'S', name: 'Starred', lat: 52.81, lng: 0.81 },
+    { id: 'A', name: 'Candidate', lat: 52.91, lng: 0.91 },
+  ];
+  const res = planTour(nodes, {
+    mandatory: [2],
+    candidates: [3],
+    dinnerIndex: 1,
+    budget: { departureMin: 0, endMin: 60 },
+    dwellPerStop: 10,
+    dwellDinner: 10,
+    window: { dinnerIndex: 1, earliestMin: 50, latestMin: 60, departureMin: 0, dwellPerStop: 10, matrix: matrixSec },
+    durationMatrix: matrixSec,
+  });
+  // The invariant first: a FEASIBLE result must never depart the last pub late.
+  const tourEnd = (order) => {
+    let t = 0;
+    for (let i = 1; i < order.length; i++) {
+      t += min[order[i - 1]][order[i]] + 10; // every dwell is 10 here
+    }
+    return t;
+  };
+  if (res.feasible) {
+    assert.ok(tourEnd(res.order) <= 60 + 1e-9,
+      `feasible tour must respect the budget (tourEnd ${tourEnd(res.order)} > 60)`);
+  }
+  assert.strictEqual(res.feasible, false, 'no ordering lands the window inside the budget');
+  assert.strictEqual(res.reason, 'window');
+  assert.strictEqual(res.violation, 25, 'the undone attempt is gone — the core\'s 25-min-early arrival stands');
+  assert.deepStrictEqual(res.dropped, [3], 'the over-budget rescue is dropped, not kept');
+  assert.ok(res.order.includes(1) && res.order.includes(2),
+    'the mandatory core (dinner + starred) survives the undo');
+});
 ok('tie-break: equal counts are broken by least total travel time', () => {
   const m = costMatrix(3, [10, 20, 30], 999);
   const nodes = lineNodes(3);

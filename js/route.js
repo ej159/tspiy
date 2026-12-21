@@ -585,13 +585,26 @@ export function planTour(nodes, opts = {}) {
       }
     }
     if (best) {
+      const prevOrder = order;
+      const prevEnd = curEnd;
       order = [...order.slice(0, best.s), best.c, ...order.slice(best.s)];
       remaining.delete(best.c);
       curV = best.v;
-      order = reorder(order, curV); // shortening-only ⇒ the budget still holds
+      // v0.4.13: reorder is NOT shortening-only here — with the window still
+      // infeasible, repairTour accepts LENGTHENING moves that reduce the
+      // violation. Re-check the budget and UNDO the insertion when the repair
+      // pushed the tour over: the budget is hard, the window is soft, and the
+      // candidate goes back to `dropped` (the pre-insertion state was
+      // budget-checked, so the undone tour always fits).
+      order = reorder(order, curV);
       curV = violationOf(order);
       curEnd = tourEnd(order);
-      progress = true;
+      if (curEnd > end + 1e-9) {
+        order = prevOrder;
+        curEnd = prevEnd;
+        curV = violationOf(order);
+      }
+      progress = true; // remaining shrank either way — keep trying the rest
     }
   }
 

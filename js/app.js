@@ -31,7 +31,7 @@ import {
 } from './oncrawl.js';
 import {
   initMap, setDraft, clearDraft, showArea, renderPois, renderRoute, renderSpecial,
-  renderSelection, fitArea, fitPubs,
+  renderSelection, fitArea, fitPubs, resetView,
 } from './map.js';
 
 const $ = (s) => document.querySelector(s);
@@ -590,6 +590,35 @@ function routeStats(stops, opts = {}) {
   return { km, min: travelMinutes(km, 'walking'), label: 'straight-line crow estimates', road: false };
 }
 
+// v0.4.13: the drinking/dining dwell a set of route stops carries — the
+// display timings ("to go", the tour summary) quote travel AND the dwells,
+// in the solver's model: dwellPerStop at each pub, dwellDinner at the dinner
+// stop (isDinnerStopId covers both a POI dinner and the map-point pseudo-stop).
+function dwellSplitMinutes(stops) {
+  let drinking = 0;
+  let dining = 0;
+  for (const p of stops) {
+    if (isDinnerStopId(p.id)) {
+      dining += state.dinner && Number.isFinite(state.dinner.dwellDinner)
+        ? state.dinner.dwellDinner
+        : DEFAULT_DWELL_DINNER;
+    } else {
+      drinking += state.dwellPerStop;
+    }
+  }
+  return { drinking, dining };
+}
+
+// v0.4.13: "N min driving + N min drinking + N min dining" — the dwell-
+// inclusive split quoted beside the totals. Zero components drop out.
+function dwellBreakdown(travelMin, drinking, dining) {
+  const parts = [];
+  if (travelMin > 0) parts.push(`${formatTime(travelMin)} driving`);
+  if (drinking > 0) parts.push(`${formatTime(drinking)} drinking`);
+  if (dining > 0) parts.push(`${formatTime(dining)} dining`);
+  return parts.length ? parts.join(' + ') : '';
+}
+
 // Distance/time for ONE leg (pub → pub; v0.4.11: from the CURRENT TOUR STOP —
 // no GPS). Drive basis: road times from the cached matrix when BOTH ends are
 // route members. The start pub is the one exception that needs a swap: the
@@ -1127,6 +1156,7 @@ function doClearAll() {
   showArea(null);
   renderPois([]);
   renderRoute([]);
+  resetView(); // v0.4.13: a cleared session opens at the Lincolnshire default
   render();
 }
 
@@ -1425,7 +1455,12 @@ function renderRouteSummary(route) {
     return;
   }
   const s = routeStats(route);
-  el.innerHTML = `<strong>${route.length} ${route.length === 1 ? 'stop' : 'stops'}</strong> · ${formatDistance(s.km, state.units)} · ${formatTime(s.min)} <span class="hint">${s.label}</span>`;
+  // v0.4.13: the summary is DWELL-INCLUSIVE too — travel + the dwells the
+  // tour's stops carry, split driving / drinking / dining (OTC's "to go"
+  // quotes the same model).
+  const dw = dwellSplitMinutes(route);
+  const breakdown = dwellBreakdown(s.min, dw.drinking, dw.dining);
+  el.innerHTML = `<strong>${route.length} ${route.length === 1 ? 'stop' : 'stops'}</strong> · ${formatDistance(s.km, state.units)} · ${formatTime(s.min + dw.drinking + dw.dining)} <span class="hint">${breakdown ? `${breakdown} · ` : ''}${s.label}</span>`;
   $('#matrix-attr').hidden = !s.road;
 }
 
@@ -1739,9 +1774,13 @@ function renderOncrawl() {
     // The leg from the current tour stop to the next stop is the next-stop
     // box's job.
     // Follows the ACTIVE basis: road times from cache when solved with Drive.
+    // v0.4.13: DWELL-INCLUSIVE — travel + the dwells the remaining stops
+    // carry, split driving / drinking / dining (the solver's model).
     const s = routeStats(vm.routePubs, { fromDepot: false });
     roadUsed = s.road;
-    stats.innerHTML = `<strong>${formatDistance(s.km, state.units)}</strong> to go · ${formatTime(s.min)} <span class="hint">${s.label}</span>`;
+    const dw = dwellSplitMinutes(vm.routePubs);
+    const breakdown = dwellBreakdown(s.min, dw.drinking, dw.dining);
+    stats.innerHTML = `<strong>${formatDistance(s.km, state.units)}</strong> to go · ${formatTime(s.min + dw.drinking + dw.dining)} <span class="hint">${breakdown ? `${breakdown} · ` : ''}${s.label}</span>`;
   }
   $('#crawl-attr').hidden = !roadUsed;
 

@@ -12,9 +12,13 @@ let map = null;
 const layers = {};
 let handlers = {};
 
+// v0.4.13: the default view is Lincolnshire (was London). Nothing persists a
+// map view — this is where a fresh session opens, and where Clear all returns.
+const DEFAULT_VIEW = { lat: 52.8235, lng: 0.8878, zoom: 11 };
+
 export function initMap(el, h) {
   handlers = h;
-  map = L.map(el).setView([51.505, -0.09], 13);
+  map = L.map(el).setView([DEFAULT_VIEW.lat, DEFAULT_VIEW.lng], DEFAULT_VIEW.zoom);
   L.tileLayer(TILE_URL, { attribution: TILE_ATTR, maxZoom: 19 }).addTo(map);
   // The selection ring lives in its own pane above every marker (markerPane is 600).
   map.createPane('positionPane');
@@ -437,4 +441,10 @@ export function fitPubs(pois) {
   if (!pois || pois.length === 0) return;
   const bounds = L.latLngBounds(pois.map((p) => [p.lat, p.lng]));
   map.fitBounds(bounds, { padding: [30, 30], maxZoom: 16 });
+}
+
+// v0.4.13: back to the Lincolnshire default — Clear all wipes area/pois, so
+// the map would otherwise stay zoomed into the cleared session's last view.
+export function resetView() {
+  map.setView([DEFAULT_VIEW.lat, DEFAULT_VIEW.lng], DEFAULT_VIEW.zoom);
 }
