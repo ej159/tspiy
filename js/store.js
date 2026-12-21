@@ -69,6 +69,14 @@ export const state = {
   // running in-memory counter. Null before Start / after End crawl; migrated
   // from the first stay evidence on old saves (migrateV050).
   crawlStartedAt: null,
+  // v0.6 items 1/2: the pairwise-ranking record. comparisons = THIS crawl's
+  // answered comparisons [{a, b, win, at}] (per-crawl: End crawl / Clear all
+  // wipe them); rankSession = the live alarm prompt {stopId, budget, pairs,
+  // skipped?} — persisted so a reload mid-prompt loses nothing. The
+  // cross-crawl preference memory (pubPrefs, item 4) folds in as comparisons
+  // are recorded (js/ranking.js recordComparison).
+  comparisons: [],
+  rankSession: null,
   // v0.4.10 item 4, v0.4.11 item 3: the four-state crawl machine. ONE big
   // button (in the green Current-location box) moves the crawl: 'start'
   // --Start--> 'drinking' AT STOP 1 (the start pub; no travel leg)
@@ -80,6 +88,8 @@ export const state = {
   crawlPhase: 'start',
   crawlSettings: {          // v0.4.8: minimal crawl settings (no framework)
     stayAlarmMin: 5,        // alarm when the dwell countdown has this long left
+    rankQuestions: 5,       // v0.6 item 2: pairwise-ranking questions per alarm
+                            // (1..20; the prompt at the stay alarm asks up to N)
     // v0.4.9: dwellMin is GONE — the check-in countdown reads state.dwellPerStop
     // (the start card's "Per stop" input, the plan's budget dwell). One source.
     // v0.4.11: autoCheckin is GONE — GPS is gone with it.
@@ -340,6 +350,7 @@ export function migratePersisted(data) {
   migrateV0410(data);
   migrateV0411(data);
   migrateV050(data);
+  migrateV060(data);
   return data;
 }
 
@@ -444,6 +455,9 @@ function migrateV048(data) {
     && Number.isFinite(t.at) ? { toId: t.toId, at: t.at } : null;
   const cs = data.crawlSettings && typeof data.crawlSettings === 'object' ? data.crawlSettings : {};
   data.crawlSettings = {
+    // v0.6: carry forward-compatible fields (rankQuestions) through — the
+    // known fields below are normalized exactly as before.
+    ...cs,
     autoCheckin: cs.autoCheckin !== false, // default ON
     stayAlarmMin: cs.stayAlarmMin != null ? dwell(cs.stayAlarmMin, 5) : 5,
     dwellMin: cs.dwellMin != null ? dwell(cs.dwellMin, 45) : 45,
@@ -517,6 +531,42 @@ function migrateV050(data) {
   data.crawlStartedAt = derived;
 }
 
+// v0.6 items 1/2: the ranking record. Old saves have none of it → defaults.
+// comparisons: this crawl's answered pairwise comparisons — garbage entries
+// dropped, the rest kept (js/ranking.js validates again at use). rankSession:
+// the live alarm prompt {stopId, budget, pairs, skipped?} — validated shape or
+// null (a mid-prompt reload resumes it). crawlSettings.rankQuestions: the
+// per-alarm question budget N — validated 1..20, default 5.
+function migrateV060(data) {
+  data.comparisons = Array.isArray(data.comparisons)
+    ? data.comparisons.filter((c) => c && typeof c === 'object'
+        && typeof c.a === 'string' && c.a
+        && typeof c.b === 'string' && c.b && c.a !== c.b
+        && (c.win === 'a' || c.win === 'b' || c.win === 'tie'))
+    : [];
+  const s = data.rankSession;
+  data.rankSession = s && typeof s === 'object' && !Array.isArray(s)
+    && typeof s.stopId === 'string' && s.stopId
+    && Number.isFinite(s.budget) && Array.isArray(s.pairs)
+    ? {
+        stopId: s.stopId,
+        budget: Math.min(20, Math.max(1, Math.round(s.budget))),
+        pairs: s.pairs
+          .filter((p) => Array.isArray(p) && p.length === 2
+            && typeof p[0] === 'string' && p[0] && typeof p[1] === 'string' && p[1])
+          .map((p) => [p[0], p[1]]),
+        ...(s.skipped === true ? { skipped: true } : {}),
+      }
+    : null;
+  const cs = data.crawlSettings && typeof data.crawlSettings === 'object'
+    && !Array.isArray(data.crawlSettings) ? data.crawlSettings : {};
+  const n = Number(cs.rankQuestions);
+  data.crawlSettings = {
+    ...cs,
+    rankQuestions: Number.isFinite(n) && n >= 1 && n <= 20 ? Math.round(n) : 5,
+  };
+}
+
 function validPoint(p) {
   return !!p && typeof p === 'object' && Number.isFinite(p.lat) && Number.isFinite(p.lng)
     && Math.abs(p.lat) <= 90 && Math.abs(p.lng) <= 180;
@@ -570,6 +620,8 @@ export function clearAll() {
     travelDue: null,
     crawlStartedAt: null, // v0.5 item b: the elapsed timer resets with the wipe
     crawlPhase: 'start', // v0.4.10: the crawl machine resets with the wipe
+    comparisons: [], // v0.6: this crawl's ranking comparisons go with the wipe
+    rankSession: null, // v0.6: the live ranking prompt goes with the wipe
   });
   try { localStorage.removeItem(STORAGE_KEY); } catch (e) { /* ignore */ }
 }

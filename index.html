@@ -210,10 +210,23 @@
               <input type="number" id="set-stayalarm" class="dwell-num" min="1" max="60" step="1" value="5" aria-label="Minutes before the end of the dwell at which the alarm fires">
               <span class="hint dwell-unit">min left</span>
             </label>
+            <label class="slider-row">Rank questions
+              <input type="number" id="set-rankq" class="dwell-num" min="1" max="20" step="1" value="5" aria-label="Number of pairwise ranking questions asked at each stay alarm">
+              <span class="hint dwell-unit">per alarm</span>
+            </label>
           </details>
         </div>
 
         <div class="card loc-box" id="loc-box"></div>
+
+        <!-- v0.6 item 2: the pairwise-ranking prompt — opens at the stay
+             alarm (current pub vs another visited pub, one question at a
+             time, N configurable in Crawl settings), skippable and never
+             blocking the crawl. Inline card (no modal): the boxes are the
+             app's idiom, and a modal over a live crawl is a trap. -->
+        <div class="card" id="rank-card" hidden>
+          <div id="rank-body"></div>
+        </div>
 
         <!-- v0.4.15 item 2: the crawl-complete STATS screen — shown only in
              the terminal 'done' phase, computed from the ACTUAL stay/leg log

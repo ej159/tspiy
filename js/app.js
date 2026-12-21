@@ -31,7 +31,10 @@ import {
   extensionWarning,
   crawlButton, crawlStart, crawlArrive, crawlHitRoad, crawlFinish,
 } from './oncrawl.js';
-import { journeyLog, crawlStats, travelledLegs, buildJourneyJson, buildJourneyGpx } from './journey.js';
+import { journeyLog, crawlStats, travelledLegs, buildJourneyJson, buildJourneyGpx, resolveStop } from './journey.js';
+import {
+  recordComparison, nextPair, openRankSession, closeStaleRankSession,
+} from './ranking.js';
 import { launchConfetti } from './confetti.js';
 import { buildTourExport, parseTourImport, applyTourImport } from './tourfile.js';
 import {
@@ -282,6 +285,15 @@ $('#set-stayalarm').addEventListener('change', (e) => {
   render();
 });
 
+// v0.6 item 2: the per-alarm ranking-question budget N (default 5, range
+// 1..20) — same clamped-inline pattern as the stay alarm, right beside it.
+$('#set-rankq').addEventListener('change', (e) => {
+  const n = Number(e.target.value);
+  state.crawlSettings.rankQuestions = Number.isFinite(n) ? Math.min(20, Math.max(1, Math.round(n))) : 5;
+  save();
+  render();
+});
+
 // v0.4.15 item 7: tour import — file picker → parse + validate (version,
 // shape, pub references) → apply ONLY a fully-valid file, so a bad or
 // mismatched file is refused with a clear reason and NEVER corrupts state
@@ -382,7 +394,19 @@ setInterval(() => {
     const t = stayTimerText(state, Date.now());
     el.textContent = (t.alarm ? '🍻 ' : '') + t.txt;
     el.classList.toggle('alarm', t.alarm);
-    if (t.alarm && !prevStayAlarm) beepAlarm(); // onset only, once per alarm
+    if (t.alarm && !prevStayAlarm) {
+      beepAlarm(); // onset only, once per alarm
+      // v0.6 item 2: the ranking prompt hangs off the alarm onset — open the
+      // session (null when a prompt must NOT open: first stop with no other
+      // visited pub, a session already live, not drinking). The crawl never
+      // blocks on it: Skip or leaving the stop stands it down.
+      const s = openRankSession(state);
+      if (s) {
+        state.rankSession = s;
+        save();
+        render();
+      }
+    }
     prevStayAlarm = t.alarm;
   } else {
     prevStayAlarm = false;
@@ -1005,6 +1029,29 @@ function onPanelClick(e) {
     case 'more-time':
       giveMoreTime(Number(el.dataset.min));
       break;
+    // v0.6 item 2: the alarm-time ranking prompt — one question at a time,
+    // current pub vs another VISITED pub. The answer persists immediately
+    // (the comparison record + the session's asked list); Skip closes the
+    // session for this stop. The crawl never blocks on either.
+    case 'rank-answer': {
+      const s = state.rankSession;
+      if (!s || state.crawlPhase !== 'drinking' || !state.checkIn || state.checkIn.id !== s.stopId) break;
+      const otherId = el.dataset.id;
+      const win = el.dataset.win === 'b' ? 'b' : el.dataset.win === 'a' ? 'a' : 'tie';
+      if (recordComparison(state, s.stopId, otherId, win, Date.now())) {
+        s.pairs.push([s.stopId, otherId]);
+        save();
+        render();
+      }
+      break;
+    }
+    case 'rank-skip':
+      if (state.rankSession) {
+        state.rankSession.skipped = true;
+        save();
+        render();
+      }
+      break;
     // v0.4.15 item 6: the journey-log exports — the ACTUAL log (visited
     // stops in order with times/durations, js/journey.js) as JSON or GPX
     // 1.1. Blob + object URL download (vanilla); the buttons live on the
@@ -1380,6 +1427,11 @@ function endCrawl() {
   state.crawlStartedAt = null; // v0.5 item b: the elapsed clock resets too
   state.crawlPhase = 'start'; // v0.4.10: ending the crawl resets the machine —
   // a new crawl begins at Start (Clear all resets it too).
+  // v0.6: this crawl's ranking comparisons + any live prompt go with it — the
+  // order was per-crawl. The CROSS-CRAWL preference memory (state.pubPrefs,
+  // item 4) survives: past nights keep informing future plans.
+  state.comparisons = [];
+  state.rankSession = null;
   selectedPoiId = null;
   markerKey = '';
   save();
@@ -2126,6 +2178,13 @@ function renderOncrawl() {
 
   // v0.4.8: keep the crawl-settings controls in sync (never mid-typing).
   setInput($('#set-stayalarm'), String(state.crawlSettings.stayAlarmMin));
+  setInput($('#set-rankq'), String(state.crawlSettings.rankQuestions));
+
+  // v0.6 item 2: the ranking prompt — a session that outlived its stop (the
+  // user left, the crawl finished, the stay was un-visiting away) closes
+  // here; the prompt renders from the live session (renderRankCard below).
+  closeStaleRankSession(state);
+  renderRankCard();
 
   // v0.4.2: live dinner status — late / too early / on track, with the slack.
   renderDinnerStatus(vm);
@@ -2462,6 +2521,39 @@ function renderLocationBox(vm) {
       ${headHtml}
       ${buttonHtml}
     </div>`;
+}
+
+// v0.6 item 2: the ranking prompt card — visible while a rank session is
+// LIVE (opened at the stay alarm): one question at a time, the current pub
+// vs one other VISITED pub, two tappable names + "about the same", with the
+// question counter ("3 of 5"). The next question is the adaptive choice from
+// nextPair (binary insertion into the current total order — see js/ranking.js).
+// Hidden when: no session, session skipped for this stop, the stop changed,
+// the budget is spent, or nothing is left worth asking. Never blocks the
+// crawl — Skip and leaving the stop both stand it down.
+function renderRankCard() {
+  const card = $('#rank-card');
+  if (!card) return;
+  const s = state.rankSession;
+  const live = s && !s.skipped && state.crawlPhase === 'drinking'
+    && state.checkIn && state.checkIn.id === s.stopId && s.pairs.length < s.budget;
+  const pair = live ? nextPair(state.visitedIds || [], state.comparisons, s.stopId) : null;
+  if (!pair) { card.hidden = true; return; }
+  card.hidden = false;
+  const cur = resolveStop(state, s.stopId);
+  const other = resolveStop(state, pair.b);
+  $('#rank-body').innerHTML = `
+    <div class="row spread">
+      <strong>🍻 Time to leave — rank your night</strong>
+      <span class="hint">${s.pairs.length + 1} of ${s.budget}</span>
+    </div>
+    <div class="hint">At ${esc(cur.name)}: which did you prefer?</div>
+    <div class="row rank-choices">
+      <button class="btn" type="button" data-action="rank-answer" data-id="${esc(other.id)}" data-win="b" title="Prefer ${esc(other.name)}">🍺 ${esc(other.name)}</button>
+      <button class="btn ghost" type="button" data-action="rank-answer" data-win="tie" title="About the same">≈ Same</button>
+      <button class="btn" type="button" data-action="rank-answer" data-id="${esc(other.id)}" data-win="a" title="Prefer ${esc(cur.name)}">🍺 ${esc(cur.name)}</button>
+    </div>
+    <div class="row"><button class="btn tiny ghost" type="button" data-action="rank-skip">Skip — I just want to leave</button></div>`;
 }
 
 // v0.4.15 item 2: the crawl-complete STATS screen — shown ONLY in the

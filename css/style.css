@@ -135,6 +135,10 @@ main {
 .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .row.spread { justify-content: space-between; }
 
+/* v0.6 item 2: the ranking prompt's answer buttons — three equal columns
+   that wrap on narrow screens (the two pub names get the room). */
+.rank-choices .btn { flex: 1 1 0; min-width: 120px; }
+
 .btn {
   padding: 9px 14px;
   border: 1px solid var(--line);
