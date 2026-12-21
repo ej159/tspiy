@@ -30,6 +30,7 @@ import {
   crawlButton, crawlStart, crawlArrive, crawlHitRoad, crawlFinish,
 } from './oncrawl.js';
 import { journeyLog, crawlStats } from './journey.js';
+import { launchConfetti } from './confetti.js';
 import {
   initMap, setDraft, clearDraft, showArea, renderPois, renderRoute, renderSpecial,
   renderSelection, fitArea, fitPubs, resetView,
@@ -801,7 +802,11 @@ function onPanelClick(e) {
     case 'crawl-finish':
       // Finish! — ONE press, terminal (the paused v0.5 two-step arm stays
       // unbuilt). Closes an open stay so its duration is logged.
-      if (crawlFinish(state, Date.now())) { save(); render(); }
+      if (crawlFinish(state, Date.now())) {
+        save();
+        render(); // the stats card + confetti land on the SAME frame
+        launchConfetti(); // v0.4.15 item 3 — click-through canvas burst, self-clearing
+      }
       break;
     case 'select-pub':
       selectedPoiId = id; // "Route from here" dropdown: make it the selected point

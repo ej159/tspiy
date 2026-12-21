@@ -17,6 +17,8 @@ const SHELL = [
   './js/overpass.js',
   './js/oncrawl.js',
   './js/store.js',
+  './js/journey.js',
+  './js/confetti.js',
   './manifest.json',
   './icon.svg',
 ];
