@@ -29,7 +29,7 @@ import {
   stayTimerText, travelTimerText, travelBetweenLog,
   crawlButton, crawlStart, crawlArrive, crawlHitRoad, crawlFinish,
 } from './oncrawl.js';
-import { journeyLog, crawlStats } from './journey.js';
+import { journeyLog, crawlStats, buildJourneyJson, buildJourneyGpx } from './journey.js';
 import { launchConfetti } from './confetti.js';
 import {
   initMap, setDraft, clearDraft, showArea, renderPois, renderRoute, renderSpecial,
@@ -807,6 +807,18 @@ function onPanelClick(e) {
         render(); // the stats card + confetti land on the SAME frame
         launchConfetti(); // v0.4.15 item 3 — click-through canvas burst, self-clearing
       }
+      break;
+    // v0.4.15 item 6: the journey-log exports — the ACTUAL log (visited
+    // stops in order with times/durations, js/journey.js) as JSON or GPX
+    // 1.1. Blob + object URL download (vanilla); the buttons live on the
+    // done card, next to the stats they describe.
+    case 'export-journey-json':
+      downloadTextFile(journeyFilename('json'), 'application/json', buildJourneyJson(state));
+      flashHint('Journey exported as JSON.');
+      break;
+    case 'export-journey-gpx':
+      downloadTextFile(journeyFilename('gpx'), 'application/gpx+xml', buildJourneyGpx(state));
+      flashHint('Journey exported as GPX.');
       break;
     case 'select-pub':
       selectedPoiId = id; // "Route from here" dropdown: make it the selected point
@@ -2167,11 +2179,13 @@ function renderLocationBox(vm) {
 // path is not tracked — no GPS), prefixed "~" when a leg's coords are gone.
 function renderDoneStats(vm) {
   const card = $('#done-card');
-  if (state.crawlPhase !== 'done') { card.hidden = true; return; }
+  const exportRow = $('#done-export');
+  if (state.crawlPhase !== 'done') { card.hidden = true; exportRow.hidden = true; return; }
   const stops = journeyLog(state);
   const stats = stops.length ? crawlStats(stops) : null;
-  if (!stats) { card.hidden = true; return; }
+  if (!stats) { card.hidden = true; exportRow.hidden = true; return; }
   card.hidden = false;
+  exportRow.hidden = false; // v0.4.15 item 6: the journey exports live with the stats
   const u = state.units;
   const dist = `${stats.legsMissing ? '~' : ''}${formatDistance(stats.distKm, u)}`;
   const legTxt = (l) => l
@@ -2211,4 +2225,24 @@ function flashHint(msg) {
   el.hidden = false;
   clearTimeout(flashTimer);
   flashTimer = setTimeout(() => { el.hidden = true; }, 4000);
+}
+
+// ---- file downloads (v0.4.15 items 6-7) ------------------------------------
+
+// Vanilla download: Blob + object URL + a synthetic <a download> click. The
+// URL is revoked on the next tick-ish (1 s) so the click has landed first.
+function downloadTextFile(filename, mime, text) {
+  const blob = new Blob([text], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function journeyFilename(ext) {
+  return `tspiy-journey-${new Date().toISOString().slice(0, 10)}.${ext}`;
 }

@@ -26,7 +26,7 @@ import {
   skipPub,
 } from '../js/oncrawl.js';
 import { pubPopupHtml } from '../js/map.js'; // pure popup builder — node-safe (no top-level Leaflet use)
-import { resolveStop, journeyLog, crawlStats } from '../js/journey.js';
+import { resolveStop, journeyLog, crawlStats, buildJourneyJson, buildJourneyGpx } from '../js/journey.js';
 import { readFileSync } from 'node:fs';
 
 let passed = 0;
@@ -2544,6 +2544,74 @@ ok('crawlStats: a backwards leg (check-in before check-out) clamps to zero', () 
   const s = crawlStats(journeyLog(st));
   assert.strictEqual(s.travelMs, 0);
   assert.ok(Math.abs(s.longestLeg.min) < 1e-9);
+});
+
+console.log('v0.4.15: journey exports (item 6)');
+
+ok('buildJourneyJson: versioned, ordered stops with ISO times + durations, summary', () => {
+  const st = jState([
+    { id: 'a', in: J_T0, out: J_T0 + 30 * J_MIN },
+    { id: 'b', in: J_T0 + 50 * J_MIN, out: J_T0 + 90 * J_MIN },
+  ]);
+  const data = JSON.parse(buildJourneyJson(st));
+  assert.strictEqual(data.app, 'tspiy');
+  assert.strictEqual(data.kind, 'journey');
+  assert.strictEqual(data.schema, 1);
+  assert.strictEqual(data.stops.length, 2);
+  assert.deepStrictEqual(data.stops.map((s) => s.order), [1, 2]);
+  assert.strictEqual(data.stops[0].name, 'The A');
+  assert.strictEqual(data.stops[0].checkIn, new Date(J_T0).toISOString());
+  assert.strictEqual(data.stops[0].durationMin, 30);
+  assert.strictEqual(data.stops[1].lat, 51.51);
+  assert.strictEqual(data.summary.pubsVisited, 2);
+  assert.strictEqual(data.summary.totalTravelMin, 20);
+  assert.ok(data.summary.totalDistKm > 0);
+});
+
+ok('buildJourneyJson: an unresolvable stop is kept (null coords), never dropped', () => {
+  const st = jState([
+    { id: 'a', in: J_T0, out: J_T0 + 20 * J_MIN },
+    { id: 'zz', in: J_T0 + 30 * J_MIN, out: J_T0 + 40 * J_MIN },
+  ]);
+  const data = JSON.parse(buildJourneyJson(st));
+  assert.strictEqual(data.stops.length, 2, 'the stay happened — the export records it');
+  assert.strictEqual(data.stops[1].lat, null);
+});
+
+ok('buildJourneyGpx: valid GPX 1.1 shape — wpt per stop, name/desc/time/extensions', () => {
+  const st = jState([
+    { id: 'a', in: J_T0, out: J_T0 + 30 * J_MIN },
+    { id: 'b', in: J_T0 + 50 * J_MIN, out: J_T0 + 90 * J_MIN },
+  ]);
+  const gpx = buildJourneyGpx(st);
+  assert.ok(gpx.startsWith('<?xml'), 'XML declaration first');
+  assert.ok(gpx.includes('<gpx version="1.1" creator="TSPIY" xmlns="http://www.topografix.com/GPX/1/1">'));
+  assert.strictEqual((gpx.match(/<wpt /g) || []).length, 2, 'one waypoint per logged stop');
+  assert.ok(gpx.includes('<name>The A</name>'), 'waypoint names');
+  assert.ok(gpx.includes(`<time>${new Date(J_T0).toISOString()}</time>`), 'check-in time');
+  assert.ok(gpx.includes('<order>1</order>') && gpx.includes('<order>2</order>'), 'order in extensions');
+  assert.ok(gpx.includes('<durationMin>30</durationMin>'), 'duration in extensions');
+  assert.ok(gpx.includes('Stop 1'), 'human desc quotes the stop number');
+  assert.ok(gpx.trimEnd().endsWith('</gpx>'), 'closes cleanly');
+  // Element order inside <wpt> follows the GPX 1.1 schema: name, desc, time, extensions.
+  const wpt = gpx.slice(gpx.indexOf('<wpt '), gpx.indexOf('</wpt>'));
+  assert.ok(wpt.indexOf('<name>') < wpt.indexOf('<desc>')
+    && wpt.indexOf('<desc>') < wpt.indexOf('<time>')
+    && wpt.indexOf('<time>') < wpt.indexOf('<extensions>'), 'schema element order');
+});
+
+ok('buildJourneyGpx: names are XML-escaped; coordless stops are skipped', () => {
+  const st = jState([{ id: 'a', in: J_T0, out: J_T0 + 30 * J_MIN }]);
+  st.pois[0].name = 'The A & "Bar" <co>';
+  const gpx = buildJourneyGpx(st);
+  assert.ok(gpx.includes('<name>The A &amp; &quot;Bar&quot; &lt;co&gt;</name>'), 'escaped');
+  const st2 = jState([
+    { id: 'a', in: J_T0, out: J_T0 + 20 * J_MIN },
+    { id: 'zz', in: J_T0 + 30 * J_MIN, out: J_T0 + 40 * J_MIN }, // coords gone
+  ]);
+  const gpx2 = buildJourneyGpx(st2);
+  assert.strictEqual((gpx2.match(/<wpt /g) || []).length, 1,
+    'a <wpt> without lat/lon is invalid GPX — the coordless stop is skipped');
 });
 
 console.log('\n' + passed + ' checks passed' + (process.exitCode ? ' (with failures)' : ''));

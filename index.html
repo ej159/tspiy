@@ -214,7 +214,10 @@
         <div class="card done-card" id="done-card" hidden>
           <h2>🍻 Crawl complete</h2>
           <div id="done-stats"></div>
-          <div id="done-export" class="row" hidden></div>
+          <div id="done-export" class="row" hidden>
+            <button class="btn small" type="button" data-action="export-journey-json" title="Download the journey log — visited stops, times and durations — as JSON">⬇ Export JSON</button>
+            <button class="btn small" type="button" data-action="export-journey-gpx" title="Download the journey as GPX 1.1 waypoints (opens in any mapping app)">⬇ Export GPX</button>
+          </div>
         </div>
 
         <div class="card next-card" id="next-hop-card">
