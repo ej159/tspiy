@@ -7,7 +7,7 @@ import {
 import {
   distanceMatrix, planRoute, planFromPosition, suggestDrop, tourLength,
   prepMatrix, UNROUTABLE, solveCircuit, cycleLength, simulateRoute, planTour,
-  planFullTour,
+  planFullTour, MAX_PLAN_PUBS,
 } from '../js/route.js';
 import {
   validateRoadResponse, pubSetKey, getRoadMatrix, MAX_STOPS,
@@ -2337,6 +2337,88 @@ await okAsync('sw activate: old caches are deleted, the current one survives, cl
     'the old caches are deleted');
   assert.ok(!cachesStub.deleted.includes(swCacheName), 'the current cache survives');
   assert.strictEqual(swClaimed, 1, 'clients.claim ran — open pages get controllerchange (the one-reload update)');
+});
+
+// ---- v0.4.14: the hard pub cap (MAX_PLAN_PUBS) --------------------------------
+// User report 2026-12-21: thousands of pubs froze the tab on Plan tour — the
+// 2-opt passes are O(n³) (measured: 47 s at 2 000 nodes, >2 min at 3 000,
+// synchronous on the main thread). The TSP planner now REFUSES an oversized
+// pool with reason 'too-many-pubs' before any solving; the OP planner is NOT
+// capped (budget-bound selection — verified to 10 000 candidates, no hang).
+
+console.log('v0.4.14: the hard pub cap');
+
+// depot + pubCount pubs, scattered deterministically over a ~2×4 km town
+// (a realistic dense-city pool) — planFullTour/planTour's contract: nodes[0]
+// is the depot, so the pub count is nodes.length - 1.
+function capNodes(pubCount) {
+  const nodes = [{ lat: 51.5, lng: -0.12 }];
+  let seed = 42;
+  const rnd = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+  for (let i = 1; i <= pubCount; i++) {
+    nodes.push({ lat: 51.5 + (rnd() - 0.5) * 0.02, lng: -0.12 + (rnd() - 0.5) * 0.06 });
+  }
+  return nodes;
+}
+
+ok('the cap is the agreed 50 pubs', () => {
+  assert.strictEqual(MAX_PLAN_PUBS, 50, 'single named constant in route.js — easy to tune');
+});
+
+ok('oversized pool: planFullTour refuses with too-many-pubs, no tour, nothing dropped', () => {
+  const plan = planFullTour(capNodes(MAX_PLAN_PUBS + 1), {
+    budget: { departureMin: 0, endMin: 10_000 },
+  });
+  assert.strictEqual(plan.reason, 'too-many-pubs');
+  assert.strictEqual(plan.feasible, false, 'the refusal lands in the INFEASIBLE home');
+  assert.deepStrictEqual(plan.order, [], 'no tour is produced');
+  assert.deepStrictEqual(plan.included, []);
+  assert.deepStrictEqual(plan.dropped, [], 'the cap REFUSES — it never silently drops pubs');
+});
+
+ok('exactly at the cap still plans (boundary: 50 pubs allowed, 51 refused)', () => {
+  const at = planFullTour(capNodes(MAX_PLAN_PUBS), {
+    budget: { departureMin: 0, endMin: 10_000 },
+    dwellPerStop: 20,
+  });
+  assert.notStrictEqual(at.reason, 'too-many-pubs', '50 pubs is the allowed boundary');
+  assert.strictEqual(at.order.length, MAX_PLAN_PUBS + 1, 'every node is in the tour (depot + 50)');
+  const over = planFullTour(capNodes(MAX_PLAN_PUBS + 1), {
+    budget: { departureMin: 0, endMin: 10_000 },
+    dwellPerStop: 20,
+  });
+  assert.strictEqual(over.reason, 'too-many-pubs', '51 pubs is refused');
+});
+
+ok('oversized pool: the refusal is instant — no matrix, no 2-opt, no window passes', () => {
+  // Solving 3 000 nodes takes >2 min (measured on this machine); the guard is
+  // the first statement after the empty-pool check, so this returns in ~0 ms.
+  // A 5 s budget keeps ≥24× headroom — any solve work would blow it.
+  const t0 = Date.now();
+  const plan = planFullTour(capNodes(3_000), {
+    budget: { departureMin: 1200, endMin: 1200 + 8 * 60 },
+  });
+  const ms = Date.now() - t0;
+  assert.strictEqual(plan.reason, 'too-many-pubs');
+  assert.ok(ms < 5_000, `refusal took ${ms} ms — the solver must not run on an oversized pool`);
+});
+
+ok('verdict: OP (planTour) is NOT capped — thousands of candidates still plan', () => {
+  // The report was the TSP path; planTour's selection is bounded by the
+  // finish-by budget (measured: 373 ms at 2 000 candidates, 5.3 s at 10 000 —
+  // no hang), and selecting the best tour from a big pool is OP's purpose.
+  // Regression pin: a large candidate pool must plan, never refuse.
+  const nodes = capNodes(2_000);
+  const op = planTour(nodes, {
+    budget: { departureMin: 1200, endMin: 1200 + 8 * 60 },
+    dwellPerStop: 20,
+    candidates: nodes.map((_, i) => i).slice(1),
+  });
+  assert.notStrictEqual(op.reason, 'too-many-pubs', 'OP has no cap');
+  assert.strictEqual(op.feasible, true);
+  assert.ok(op.order.length >= 2 && op.order.length < 40,
+    `the OP tour stays budget-bound (got ${op.order.length} nodes)`);
+  assert.ok(op.dropped.length > 1_000, 'the rest of the pool is dropped, with the reason');
 });
 
 console.log('\n' + passed + ' checks passed' + (process.exitCode ? ' (with failures)' : ''));

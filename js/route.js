@@ -21,6 +21,20 @@ import { haversine, travelMinutes } from './geo.js';
 // can't (no Infinity/NaN comparisons, no crashes).
 export const UNROUTABLE = 1e9;
 
+// v0.4.14: HARD CAP on the pubs per PLAN attempt (user report 2026-12-21:
+// thousands of pubs froze the tab). The 2-opt passes cost O(n²) moves per
+// pass × O(n) true-reversal gain = O(n³), and the pass count grows with n:
+// measured 47 s at 2 000 nodes, >2 min at 3 000 — synchronous on the main
+// thread, so the app is dead until it finishes. A realistic night crawl fits
+// ~20–30 pubs; 50 is ~2.5× headroom. The cap gates the PLAN attempt ONLY —
+// finding/starring/excluding pubs is unlimited and nothing is silently
+// dropped: an oversized pool is REFUSED with reason 'too-many-pubs' before
+// any solve work. The OP planner (planTour) is NOT capped: it is budget-
+// bounded (verified to 10 000 candidates — no hang; its only pool-scaled
+// cost is the n² distance matrix), and selecting the best tour from a big
+// pool is what OP is FOR.
+export const MAX_PLAN_PUBS = 50;
+
 // Coerce a road-time matrix (seconds) for solving: diagonal forced to 0,
 // null/undefined/non-finite cells -> UNROUTABLE. Asymmetric cells (one-way
 // streets) are kept as-is; twoOpt's true reversal gain handles them exactly.
@@ -635,13 +649,22 @@ export function planTour(nodes, opts = {}) {
  * Returns planTour-shaped { order, included, dropped: [], feasible,
  *   violation, reason }: feasible true when the budget fits (the window NEVER
  *   fails the tour — violation > 0 means "keep dinner, warn"); reason
- *   null | 'no-time' (end ≤ start) | 'budget' (the all-points tour overruns).
+ *   null | 'no-time' (end ≤ start) | 'budget' (the all-points tour overruns)
+ *   | 'too-many-pubs' (v0.4.14: the pool exceeds MAX_PLAN_PUBS — refused
+ *   before any solving, nothing dropped, order empty).
  *
  * Heuristic by design, same as planTour: NN + 2-opt at the ≤100-pub scale.
  */
 export function planFullTour(nodes, opts = {}) {
   const n = nodes.length;
   if (n === 0) return { order: [], included: [], dropped: [], feasible: true, violation: 0, reason: null };
+  // v0.4.14: the hard cap — refuse an oversized pool BEFORE any solve work
+  // (nodes[0] is the depot by contract, so pubs = nodes.length - 1). The
+  // caller (app.js) records the refusal in lastPlan; the INFEASIBLE home
+  // at the top of the 5 · Tour pane says why.
+  if (n - 1 > MAX_PLAN_PUBS) {
+    return { order: [], included: [], dropped: [], feasible: false, violation: 0, reason: 'too-many-pubs' };
+  }
   const budget = opts.budget || {};
   const dep = Number.isFinite(budget.departureMin) ? budget.departureMin : 0;
   const end = Number.isFinite(budget.endMin) ? budget.endMin : Infinity;

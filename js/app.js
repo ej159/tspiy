@@ -17,7 +17,7 @@ import {
   isDinnerStopId, isRoleLocked, startPoiId, planFindMessage,
 } from './store.js';
 import { findPubs } from './overpass.js';
-import { planRoute, planTour, planFullTour, simulateRoute } from './route.js';
+import { planRoute, planTour, planFullTour, simulateRoute, MAX_PLAN_PUBS } from './route.js';
 import { getRoadMatrix, cachedMatrixFor, projectedMatrixFor } from './matrix.js';
 import {
   haversine, travelMinutes, formatDistance, formatTime, formatClock, parseClock,
@@ -905,12 +905,14 @@ function planOptsFor(set, matrix) {
 
 // Write a plan result into the state: routeIds BECOMES the planned tour;
 // lastPlan records the drops / infeasibility for the route card. A 'no-time'
-// result (finish-by at/before the start) plans nothing — the current tour is
-// kept and the card says why. `fellBack`: the TSP full tour couldn't fit and
-// the OP planner's result is what's shown (v0.4.11 item 2).
+// result (finish-by at/before the start) OR a v0.4.14 'too-many-pubs' refusal
+// (the pool exceeds MAX_PLAN_PUBS — planFullTour refused before solving) plans
+// NOTHING — the current tour is kept and the card says why. `fellBack`: the
+// TSP full tour couldn't fit and the OP planner's result is what's shown
+// (v0.4.11 item 2).
 function applyPlan(set, result, basis, fellBack = false) {
-  if (result.reason === 'no-time') {
-    lastPlan = { droppedIds: [], reason: 'no-time', violation: 0, feasible: false, fellBack: false };
+  if (result.reason === 'no-time' || result.reason === 'too-many-pubs') {
+    lastPlan = { droppedIds: [], reason: result.reason, violation: 0, feasible: false, fellBack: false };
     return;
   }
   state.routeIds = result.order.slice(1).map((i) => set.nodes[i].id); // depot leads → drop it
@@ -988,6 +990,12 @@ async function doPlanTour() {
   state.pinnedIds = [];
   if (result) {
     applyPlan(set, result, basis, fellBack);
+  } else if (set.nodes.length > MAX_PLAN_PUBS) {
+    // v0.4.14: oversized pool on the degraded open path (no start set — the
+    // open-path solve has the SAME O(n³) 2-opt hang as the circuit solvers).
+    // Refuse like them instead: no solve, current tour kept, INFEASIBLE home
+    // says why. No depot in degraded mode, so every node is a pub.
+    lastPlan = { droppedIds: [], reason: 'too-many-pubs', violation: 0, feasible: false, fellBack: false };
   } else {
     // Degraded open path (v0.4.1): no depot, no budget, no selection.
     state.routeIds = planRoute(set.nodes).map((i) => set.nodes[i].id);
@@ -1379,6 +1387,13 @@ function renderPlanReport() {
   el.hidden = false;
   const endLabel = formatClock(endByMinutes());
   let html = '';
+  // v0.4.14: the hard pub cap — planFullTour refused an oversized pool before
+  // any solving (the 2-opt passes would never finish). Say how many were
+  // found, the limit, and what to do. The current tour (if any) is untouched.
+  if (lastPlan.reason === 'too-many-pubs') {
+    const n = state.pois.length;
+    html += `<div class="sim-bad">INFEASIBLE — ${n} pub${n === 1 ? '' : 's'} found, but a plan can't take more than ${MAX_PLAN_PUBS} at once: the route search can't finish over more than ${MAX_PLAN_PUBS} pubs. Exclude pubs (✕) or narrow the search area to ${MAX_PLAN_PUBS} or fewer, then press Plan tour again.</div>`;
+  }
   // v0.4.11: the TSP full tour couldn't fit and OP ran instead — only worth
   // saying when OP actually found a tour (both failed → INFEASIBLE speaks).
   if (lastPlan.fellBack && lastPlan.feasible) {
