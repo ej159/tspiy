@@ -32,6 +32,10 @@ import {
 } from '../js/oncrawl.js';
 import { pubPopupHtml } from '../js/map.js'; // pure popup builder — node-safe (no top-level Leaflet use)
 import { resolveStop, journeyLog, crawlStats, travelledLegs, buildJourneyJson, buildJourneyGpx } from '../js/journey.js';
+import {
+  pairKey, validComparison, recordComparison, deriveOrder, nextPair, prefScore,
+  openRankSession, closeStaleRankSession,
+} from '../js/ranking.js';
 import { buildTourExport, parseTourImport, applyTourImport, TOUR_SCHEMA } from '../js/tourfile.js';
 import { readFileSync } from 'node:fs';
 
@@ -3194,6 +3198,204 @@ ok('extensionWarning: loud + specific when a bound is busted; null when clean', 
   const both = extensionWarning(
     { dinnerArrivalMin: 21 * 60 + 47, lastDepartMin: 23 * 60 + 5 }, win, 22 * 60, 15);
   assert.ok(both.includes('21:47') && both.includes('23:05'), both);
+});
+
+console.log('\nv0.6 item 1: the ranking engine (js/ranking.js)');
+
+ok('pairKey: order-independent', () => {
+  assert.strictEqual(pairKey('a', 'b'), pairKey('b', 'a'));
+  assert.notStrictEqual(pairKey('a', 'b'), pairKey('a', 'c'));
+});
+
+ok('validComparison: shape gate (self-compare / garbage win fail closed)', () => {
+  assert.ok(validComparison({ a: 'x', b: 'y', win: 'a' }));
+  assert.ok(validComparison({ a: 'x', b: 'y', win: 'tie' }));
+  assert.ok(!validComparison({ a: 'x', b: 'x', win: 'a' }), 'self-comparison');
+  assert.ok(!validComparison({ a: 'x', b: 'y', win: 'maybe' }), 'bad win');
+  assert.ok(!validComparison({ a: '', b: 'y', win: 'a' }), 'empty id');
+  assert.ok(!validComparison(null) && !validComparison('x') && !validComparison({}), 'garbage');
+});
+
+ok('deriveOrder: empty / single / garbage ids', () => {
+  assert.deepStrictEqual(deriveOrder([], []), []);
+  assert.deepStrictEqual(deriveOrder(null, null), []);
+  assert.deepStrictEqual(deriveOrder(['a'], []), ['a']);
+  assert.deepStrictEqual(deriveOrder(['a', 'a', 5, null, '', 'b'], []), ['a', 'b'], 'deduped, garbage dropped');
+});
+
+ok('deriveOrder: a beat chain orders A > B > C', () => {
+  const ids = ['A', 'B', 'C'];
+  const comps = [{ a: 'A', b: 'B', win: 'a' }, { a: 'B', b: 'C', win: 'a' }];
+  assert.deepStrictEqual(deriveOrder(ids, comps), ['A', 'B', 'C']);
+});
+
+ok('deriveOrder: comparisons naming unknown ids are ignored', () => {
+  const comps = [{ a: 'A', b: 'ZZZ', win: 'a' }, { a: 'junk', b: 'A', win: 'b' }];
+  assert.deepStrictEqual(deriveOrder(['A', 'B'], comps), ['A', 'B'], 'visit order stands');
+});
+
+ok('deriveOrder: ties place no constraint — visit order breaks them (deterministic)', () => {
+  const tie = [{ a: 'A', b: 'B', win: 'tie' }];
+  assert.deepStrictEqual(deriveOrder(['A', 'B'], tie), ['A', 'B']);
+  assert.deepStrictEqual(deriveOrder(['B', 'A'], tie), ['B', 'A'], 'visit order decides, same rule both ways');
+});
+
+ok('deriveOrder: a repeated pair counts once — the LAST answer wins', () => {
+  const comps = [{ a: 'A', b: 'B', win: 'a' }, { a: 'A', b: 'B', win: 'b' }];
+  assert.deepStrictEqual(deriveOrder(['A', 'B'], comps), ['B', 'A']);
+});
+
+ok('deriveOrder: net wins rank above neutral, known losers sink below neutral', () => {
+  // A beat B; C never compared. C (neutral) sits ABOVE B (known worse), A on top.
+  const comps = [{ a: 'A', b: 'B', win: 'a' }];
+  assert.deepStrictEqual(deriveOrder(['A', 'B', 'C'], comps), ['A', 'C', 'B']);
+});
+
+ok('deriveOrder: contradictory answers (cycle) — deterministic, every id present', () => {
+  const comps = [
+    { a: 'A', b: 'B', win: 'a' }, { a: 'B', b: 'C', win: 'a' }, { a: 'C', b: 'A', win: 'a' },
+  ];
+  const once = deriveOrder(['A', 'B', 'C'], comps);
+  const twice = deriveOrder(['A', 'B', 'C'], comps);
+  assert.deepStrictEqual(once, twice, 'same comparisons → same order');
+  assert.deepStrictEqual([...once].sort(), ['A', 'B', 'C'], 'all ids present');
+  assert.deepStrictEqual(once, ['A', 'B', 'C'], 'cycle resolved by the documented priority (net, visit order)');
+});
+
+ok('deriveOrder: determinism — repeated calls agree', () => {
+  const ids = ['p1', 'p2', 'p3', 'p4'];
+  const comps = [
+    { a: 'p2', b: 'p1', win: 'a' }, { a: 'p3', b: 'p2', win: 'b' },
+    { a: 'p4', b: 'p3', win: 'a' }, { a: 'p1', b: 'p4', win: 'b' },
+  ];
+  assert.deepStrictEqual(deriveOrder(ids, comps), deriveOrder(ids, comps));
+});
+
+ok('recordComparison: validates, records, folds pubPrefs; pseudo-stops stay out of pubPrefs', () => {
+  const st = { comparisons: [], pubPrefs: {} };
+  assert.strictEqual(recordComparison(st, 'a', 'a', 'a', 1), null, 'self-comparison refused');
+  assert.strictEqual(recordComparison(st, 'a', 'b', 'x', 1), null, 'bad win refused');
+  assert.strictEqual(recordComparison(st, '', 'b', 'a', 1), null, 'empty id refused');
+  assert.strictEqual(st.comparisons.length, 0, 'nothing recorded on refusal');
+  const rec = recordComparison(st, 'a', 'b', 'a', 1234);
+  assert.deepStrictEqual(rec, { a: 'a', b: 'b', win: 'a', at: 1234 });
+  assert.deepStrictEqual(st.pubPrefs.a, { w: 1, l: 0, t: 0 });
+  assert.deepStrictEqual(st.pubPrefs.b, { w: 0, l: 1, t: 0 });
+  recordComparison(st, 'c', 'd', 'tie', 2);
+  assert.deepStrictEqual(st.pubPrefs.c, { w: 0, l: 0, t: 1 });
+  assert.deepStrictEqual(st.pubPrefs.d, { w: 0, l: 0, t: 1 });
+  recordComparison(st, '@dinner', 'a', 'b', 3); // pseudo-stop: this crawl only
+  assert.strictEqual(st.comparisons.length, 3, 'still recorded for the crawl order');
+  assert.ok(!('@dinner' in st.pubPrefs), 'pseudo-stop excluded from cross-crawl prefs');
+  const noTime = recordComparison(st, 'e', 'f', 'a');
+  assert.ok(Number.isFinite(noTime.at) && noTime.at > 0, 'missing timestamp falls back to now');
+});
+
+ok('prefScore: net wins over comparisons, ties pull to neutral', () => {
+  assert.strictEqual(prefScore(null), 0);
+  assert.strictEqual(prefScore({}), 0);
+  assert.strictEqual(prefScore({ w: 2, l: 0, t: 0 }), 1);
+  assert.strictEqual(prefScore({ w: 0, l: 2, t: 0 }), -1);
+  assert.strictEqual(prefScore({ w: 1, l: 1, t: 1 }), 0);
+  assert.strictEqual(prefScore({ w: 3, l: 1, t: 0 }), 0.5);
+});
+
+ok('nextPair: null when there is nothing to ask', () => {
+  assert.strictEqual(nextPair([], [], 'a'), null, 'no ids');
+  assert.strictEqual(nextPair(null, null, 'a'), null, 'garbage');
+  assert.strictEqual(nextPair(['a'], [], 'a'), null, 'single pub — no others');
+  assert.strictEqual(nextPair(['a', 'b'], [], 'z'), null, 'current not among ids');
+  assert.strictEqual(nextPair(['a', 'b', 'c'], [], ''), null, 'empty currentId');
+});
+
+ok('nextPair: first question is the midpoint of the ordered others', () => {
+  // others ordered [A, B, C, D] (no comparisons → visit order): window 0..4,
+  // middle slot 2 → ask about C, the midpoint pub.
+  const p = nextPair(['A', 'B', 'C', 'D', 'E'], [], 'E');
+  assert.deepStrictEqual(p, { a: 'E', b: 'C' });
+});
+
+ok('nextPair: answers narrow the window (binary insertion)', () => {
+  const ids = ['A', 'B', 'C', 'D', 'E'];
+  // E beats C → C sinks in the others' order, window becomes gaps 0..3,
+  // middle slot 1 → next question is about B.
+  const comps = [{ a: 'E', b: 'C', win: 'a' }];
+  assert.deepStrictEqual(nextPair(ids, comps, 'E'), { a: 'E', b: 'B' });
+  // E also loses to A → window gaps 1..3, middle 2 → next question is about D.
+  const comps2 = comps.concat([{ a: 'E', b: 'A', win: 'b' }]);
+  assert.deepStrictEqual(nextPair(ids, comps2, 'E'), { a: 'E', b: 'D' });
+});
+
+ok('nextPair: asked pairs are never re-asked; all asked → null', () => {
+  const ids = ['A', 'B', 'E'];
+  const comps = [{ a: 'E', b: 'B', win: 'a' }, { a: 'E', b: 'A', win: 'a' }];
+  assert.strictEqual(nextPair(ids, comps, 'E'), null, 'every other visited pub compared');
+});
+
+ok('nextPair: a tie narrows like a loss (conservative)', () => {
+  // E ties A (the only other) → treated as "not above A" → window pinned past
+  // A → nothing left to ask.
+  const comps = [{ a: 'E', b: 'A', win: 'tie' }];
+  assert.strictEqual(nextPair(['A', 'E'], comps, 'E'), null);
+});
+
+ok('nextPair: contradictory answers reset the window and keep asking', () => {
+  // Cycle A>C, C>E, E>A plus an unasked D: the window for E is contradictory
+  // (loses to C → gaps ≥ 3, beats A → gaps ≤ 1). The reset keeps asking — the
+  // midpoint pub D — instead of pinning or giving up.
+  const comps = [
+    { a: 'A', b: 'C', win: 'a' }, { a: 'E', b: 'C', win: 'b' }, { a: 'E', b: 'A', win: 'a' },
+  ];
+  assert.deepStrictEqual(nextPair(['A', 'C', 'D', 'E'], comps, 'E'), { a: 'E', b: 'D' });
+});
+
+ok('nextPair: garbage comparisons never crash the chooser', () => {
+  const junk = [null, 'x', { a: 'E', b: 'E', win: 'a' }, { a: 'E', win: 'a' }, { a: 'E', b: 'A', win: 'zzz' }];
+  const p = nextPair(['A', 'E'], junk, 'E');
+  assert.deepStrictEqual(p, { a: 'E', b: 'A' }, 'the one valid pair is still asked');
+});
+
+ok('simulation: adaptive sessions build the hidden total order within a small budget', () => {
+  // Hidden truth (best first). At each stop's alarm the session answers up to
+  // BUDGET adaptive questions; with ⌈log₂⌉-scale budget the total order still
+  // comes out EXACT — 6 pubs in ≤ 11 questions instead of all 15 pairs.
+  const truth = ['p1', 'p2', 'p3', 'p4', 'p5', 'p6'];
+  const BUDGET = 3;
+  const st = { comparisons: [], pubPrefs: {}, visitedIds: [], crawlSettings: { rankQuestions: BUDGET } };
+  let questions = 0;
+  for (const pub of truth) {
+    st.visitedIds.push(pub);
+    let asked = 0;
+    while (asked < BUDGET) {
+      const pair = nextPair(st.visitedIds, st.comparisons, pub);
+      if (!pair) break;
+      const win = truth.indexOf(pair.a) < truth.indexOf(pair.b) ? 'a' : 'b';
+      recordComparison(st, pair.a, pair.b, win, 1000 + questions);
+      questions++;
+      asked++;
+    }
+  }
+  assert.deepStrictEqual(deriveOrder(st.visitedIds, st.comparisons), truth, 'exact total order from ≤3 questions per alarm');
+  assert.ok(questions <= 11, 'question count ' + questions + ' — adaptive, not brute force');
+});
+
+ok('session: openRankSession gates on the alarm conditions; closeStaleRankSession follows the stop', () => {
+  const base = { crawlPhase: 'drinking', checkIn: { id: 'a', at: 1 }, visitedIds: ['a'], rankSession: null, crawlSettings: { rankQuestions: 5 } };
+  assert.strictEqual(openRankSession({ ...base, visitedIds: ['a'] }), null, 'first stop — no others, skip gracefully');
+  const s = openRankSession({ ...base, visitedIds: ['a', 'b'] });
+  assert.deepStrictEqual(s, { stopId: 'a', budget: 5, pairs: [] });
+  assert.strictEqual(openRankSession({ ...base, visitedIds: ['a', 'b'], rankSession: s }), null, 'one session at a time');
+  assert.strictEqual(openRankSession({ ...base, crawlPhase: 'travelling', checkIn: null, visitedIds: ['a', 'b'] }), null, 'not drinking');
+  assert.strictEqual(openRankSession({ ...base, visitedIds: ['a', 'b'], crawlSettings: { rankQuestions: 3 } }).budget, 3);
+  assert.strictEqual(openRankSession({ ...base, visitedIds: ['a', 'b'], crawlSettings: { rankQuestions: 99 } }).budget, 20, 'clamped');
+  assert.strictEqual(openRankSession({ ...base, visitedIds: ['a', 'b'], crawlSettings: { rankQuestions: 0 } }).budget, 1, 'clamped');
+  assert.strictEqual(openRankSession({ ...base, visitedIds: ['a', 'b'], crawlSettings: { rankQuestions: 'x' } }).budget, 5, 'garbage → default');
+  // stale-close: the stop changed / the crawl left Drinking
+  const live = { rankSession: { stopId: 'a', budget: 5, pairs: [] }, crawlPhase: 'drinking', checkIn: { id: 'a', at: 1 } };
+  assert.strictEqual(closeStaleRankSession(live), false, 'same stop — stands');
+  assert.strictEqual(closeStaleRankSession({ ...live, checkIn: { id: 'b', at: 2 } }), true, 'stop changed — closed');
+  assert.strictEqual(closeStaleRankSession({ ...live, crawlPhase: 'done', checkIn: null }), true, 'crawl finished — closed');
+  assert.strictEqual(closeStaleRankSession({ rankSession: null }), false, 'no session — no-op');
 });
 
 console.log('\n' + passed + ' checks passed' + (process.exitCode ? ' (with failures)' : ''));
