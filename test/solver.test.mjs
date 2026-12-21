@@ -25,7 +25,7 @@ import {
 import {
   computeOncrawl, routeOrderFrom, dinnerSlack,
   checkInStop, checkOutStop, unvisit, crawlStartStopId, travelAlarm,
-  stayTimerText, travelTimerText, travelBetweenLog,
+  stayTimerText, travelTimerText, travelBetweenLog, crawlElapsedText,
   crawlButton, crawlStart, crawlArrive, crawlHitRoad, crawlFinish,
   skipPub,
 } from '../js/oncrawl.js';
@@ -1971,6 +1971,49 @@ ok('item 2: the check-in countdown reads state.dwellPerStop — one dwell source
   const z = stayTimerText(st, t0 + 5 * 60000);
   assert.strictEqual(z.alarm, false);
   assert.ok(z.txt.startsWith('In 5:00') && !z.txt.includes('left of'), 'no countdown at 0 dwell: ' + z.txt);
+});
+
+console.log('\nv0.5 item b: whole-crawl elapsed + the large per-stop timer');
+ok('crawlStart stamps crawlStartedAt — the persisted elapsed source', () => {
+  const st = crawlState();
+  const t0 = 1_000_000;
+  assert.strictEqual(st.crawlStartedAt, undefined, 'not started yet');
+  assert.strictEqual(crawlStart(st, 'a', t0), true);
+  assert.strictEqual(st.crawlStartedAt, t0, 'Start stamps the elapsed clock');
+  // A second press (wrong phase) must NOT re-base the clock.
+  assert.strictEqual(crawlStart(st, 'a', t0 + 999), false);
+  assert.strictEqual(st.crawlStartedAt, t0, 'the clock is not re-based');
+});
+ok('crawlElapsedText: derives from the persisted stamp, never an in-memory counter', () => {
+  const t0 = 1_000_000;
+  const e = crawlElapsedText({ crawlStartedAt: t0 }, t0 + 2 * 3600000 + 5 * 60000);
+  assert.strictEqual(e.started, true);
+  assert.ok(e.txt.includes('2:05'), 'elapsed 2h05m: ' + e.txt);
+  // Missing / garbage stamp → hidden, never guessed.
+  assert.strictEqual(crawlElapsedText({}, t0).started, false);
+  assert.strictEqual(crawlElapsedText({ crawlStartedAt: null }, t0).started, false);
+  assert.strictEqual(crawlElapsedText({ crawlStartedAt: 'x' }, t0).started, false);
+  // A backwards clock clamps to zero (never negative).
+  assert.ok(crawlElapsedText({ crawlStartedAt: t0 }, t0 - 1000).txt.startsWith('0:'));
+});
+ok('migrateV050: crawlStartedAt derived from the first stay evidence on old saves', () => {
+  const t0 = 1_000_000;
+  // Mid-crawl with an OPEN stay: the open check-in IS the first check-in
+  // (crawlStart checks in at stop 1 immediately).
+  const a = migratePersisted({ checkIn: { id: 'a', at: t0 }, visitLog: [] });
+  assert.strictEqual(a.crawlStartedAt, t0);
+  // Old save with only logged stays: the first logged `in`.
+  const b = migratePersisted({ checkIn: null, visitLog: [{ id: 'a', in: t0, out: t0 + 60000 }] });
+  assert.strictEqual(b.crawlStartedAt, t0);
+  // No crawl evidence yet → null (the elapsed line hides until Start).
+  assert.strictEqual(migratePersisted({}).crawlStartedAt, null);
+  // A valid saved value stands; garbage is replaced by the derivation.
+  assert.strictEqual(migratePersisted({ crawlStartedAt: t0 + 5, checkIn: { id: 'a', at: t0 } }).crawlStartedAt, t0 + 5);
+  assert.strictEqual(migratePersisted({ crawlStartedAt: 'x', checkIn: { id: 'a', at: t0 } }).crawlStartedAt, t0);
+  // clearAll resets it with the rest of the crawl progress.
+  state.crawlStartedAt = t0;
+  clearAll();
+  assert.strictEqual(state.crawlStartedAt, null);
 });
 
 ok('item 3: suggestDrop solves on ROAD TIME when given a durations matrix', () => {

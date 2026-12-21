@@ -127,6 +127,9 @@ export function crawlButton(state, vm) {
 export function crawlStart(state, stop1Id, now) {
   if (state.crawlPhase !== 'start' || !stop1Id) return false;
   checkInStop(state, stop1Id, now);
+  // v0.5 item b: the whole-crawl clock starts HERE — persisted (state is saved
+  // right after), so the elapsed timer survives a reload.
+  state.crawlStartedAt = now;
   state.crawlPhase = 'drinking';
   return true;
 }
@@ -202,6 +205,17 @@ export function stayTimerText(state, now) {
   const alarmMin = state.crawlSettings && Number.isFinite(state.crawlSettings.stayAlarmMin)
     ? state.crawlSettings.stayAlarmMin : 5;
   return { txt, alarm: over || leftMs <= alarmMin * 60000 };
+}
+
+// v0.5 item b: the WHOLE-CRAWL elapsed text — since state.crawlStartedAt (set
+// by crawlStart, persisted; migrated from the first stay on old saves). NOT a
+// running in-memory counter: every call derives from the persisted timestamp,
+// so a reload keeps counting from the real start. { txt: '', started: false }
+// when the crawl has not begun (or a legacy save with no evidence). Pure.
+export function crawlElapsedText(state, now) {
+  const t = state.crawlStartedAt;
+  if (!Number.isFinite(t) || t <= 0) return { txt: '', started: false };
+  return { txt: fmtDur(Math.max(0, now - t)), started: true };
 }
 
 // v0.4.9 item 4: the travel-leg timer — the stay-timer pattern extended to the

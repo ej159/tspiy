@@ -332,6 +332,25 @@ main {
 .checkin-at { font-weight: 600; }
 .checkin-timer { font-variant-numeric: tabular-nums; color: var(--muted); }
 .checkin-timer.warn { color: var(--amber); font-weight: 700; }
+/* v0.5 item b: the LARGE per-stop countdown + the whole-crawl elapsed line in
+   the green location box (drinking phase). The countdown is the big element;
+   the elapsed line the muted secondary. ALARM = red + pulse — the required
+   minimum is the visual; the one-beep-per-onset sound (beepAlarm, app.js) is
+   the bonus. Threshold + placement: crawlSettings.stayAlarmMin (default 5),
+   edited in the route card's "Crawl settings" (reused, no new control). */
+.stop-timer {
+  flex-basis: 100%;
+  font-size: 1.9rem;
+  font-weight: 800;
+  line-height: 1.15;
+  color: var(--text);
+}
+.crawl-elapsed { flex-basis: 100%; color: var(--muted); font-size: 0.95rem; }
+.checkin-timer.alarm {
+  color: var(--red);
+  animation: alarm-pulse 1s ease-in-out infinite;
+}
+@keyframes alarm-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
 /* v0.4.10 item 4: the ONE big crawl button (Start / Arrived / Hit the Road /
    Finish!) — yellow (.btn.primary), full width of the location box. */
 .crawl-btn { width: 100%; padding: 12px 14px; font-size: 16px; }

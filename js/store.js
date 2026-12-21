@@ -64,6 +64,11 @@ export const state = {
   checkIn: null,
   visitLog: [],
   travelDue: null,
+  // v0.5 item b: when the crawl BEGAN (ms epoch, set by crawlStart) — the
+  // whole-crawl elapsed timer reads THIS (persisted, reload-safe), never a
+  // running in-memory counter. Null before Start / after End crawl; migrated
+  // from the first stay evidence on old saves (migrateV050).
+  crawlStartedAt: null,
   // v0.4.10 item 4, v0.4.11 item 3: the four-state crawl machine. ONE big
   // button (in the green Current-location box) moves the crawl: 'start'
   // --Start--> 'drinking' AT STOP 1 (the start pub; no travel leg)
@@ -334,6 +339,7 @@ export function migratePersisted(data) {
   migrateV049(data);
   migrateV0410(data);
   migrateV0411(data);
+  migrateV050(data);
   return data;
 }
 
@@ -485,6 +491,23 @@ function migrateV0411(data) {
   data.solver = data.solver === 'op' ? 'op' : 'tsp';
 }
 
+// v0.5 item b: crawlStartedAt — the whole-crawl elapsed timer's source. Old
+// saves predate the field: DERIVE it from the earliest stay evidence so a
+// mid-crawl reload keeps counting from the real start (an open stay's check-in
+// IS the first check-in — crawlStart checks in at stop 1 immediately; else the
+// first logged stay's `in`). A save with no crawl evidence yet gets null (the
+// elapsed line hides until Start). Garbage values are replaced, never kept.
+function migrateV050(data) {
+  const t = data.crawlStartedAt;
+  if (Number.isFinite(t) && t > 0) return; // a valid saved value stands
+  const c = data.checkIn;
+  const log = Array.isArray(data.visitLog) ? data.visitLog : [];
+  const derived = c && Number.isFinite(c.at) ? c.at
+    : log.length && Number.isFinite(log[0].in) ? log[0].in
+      : null;
+  data.crawlStartedAt = derived;
+}
+
 function validPoint(p) {
   return !!p && typeof p === 'object' && Number.isFinite(p.lat) && Number.isFinite(p.lng)
     && Math.abs(p.lat) <= 90 && Math.abs(p.lng) <= 180;
@@ -536,6 +559,7 @@ export function clearAll() {
     checkIn: null,
     visitLog: [],
     travelDue: null,
+    crawlStartedAt: null, // v0.5 item b: the elapsed timer resets with the wipe
     crawlPhase: 'start', // v0.4.10: the crawl machine resets with the wipe
   });
   try { localStorage.removeItem(STORAGE_KEY); } catch (e) { /* ignore */ }

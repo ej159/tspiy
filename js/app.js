@@ -27,7 +27,7 @@ import {
 import {
   computeOncrawl, routeOrderFrom, skipPub, unskipPub, dinnerSlack,
   unvisit, travelAlarm,
-  stayTimerText, travelTimerText, travelBetweenLog,
+  stayTimerText, travelTimerText, travelBetweenLog, crawlElapsedText,
   crawlButton, crawlStart, crawlArrive, crawlHitRoad, crawlFinish,
 } from './oncrawl.js';
 import { journeyLog, crawlStats, travelledLegs, buildJourneyJson, buildJourneyGpx } from './journey.js';
@@ -344,12 +344,51 @@ if ('serviceWorker' in navigator) {
 // crosses unmet (the flag stops per-second re-renders; any user action
 // re-renders anyway).
 let alarmFiredFor = 0;
+// v0.5 item b: the stay-alarm sound — ONE short beep per alarm ONSET (the
+// false→true transition, tracked here), never per second. WebAudio, lazily
+// created and mobile-safe: no autoplay — the context is created/resumed inside
+// the beep, and by alarm time the user has tapped Start / Hit the Road, so the
+// browser allows it to run; if it still refuses, the beep is silently skipped
+// (the red pulsing visual is the required minimum). Threshold logic stays in
+// stayTimerText (pure, tested).
+let alarmCtx = null;
+let prevStayAlarm = false;
+function beepAlarm() {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    alarmCtx = alarmCtx || new AC();
+    if (alarmCtx.state === 'suspended') alarmCtx.resume();
+    const t0 = alarmCtx.currentTime;
+    const osc = alarmCtx.createOscillator();
+    const gain = alarmCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = 880;
+    gain.gain.setValueAtTime(0.0001, t0);
+    gain.gain.exponentialRampToValueAtTime(0.25, t0 + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.25);
+    osc.connect(gain);
+    gain.connect(alarmCtx.destination);
+    osc.start(t0);
+    osc.stop(t0 + 0.3);
+  } catch (e) { /* no sound allowed — the visual alarm stands */ }
+}
 setInterval(() => {
   const el = document.querySelector('#checkin-timer');
   if (el && state.checkIn) {
     const t = stayTimerText(state, Date.now());
     el.textContent = (t.alarm ? '🍻 ' : '') + t.txt;
-    el.classList.toggle('warn', t.alarm);
+    el.classList.toggle('alarm', t.alarm);
+    if (t.alarm && !prevStayAlarm) beepAlarm(); // onset only, once per alarm
+    prevStayAlarm = t.alarm;
+  } else {
+    prevStayAlarm = false;
+  }
+  // v0.5 item b: the whole-crawl elapsed line ticks too (persisted source).
+  const cel = document.querySelector('#crawl-elapsed');
+  if (cel && state.crawlStartedAt) {
+    const e = crawlElapsedText(state, Date.now());
+    if (e.started) cel.textContent = `Crawl elapsed ${e.txt}`;
   }
   const tel = document.querySelector('#travel-timer');
   if (tel && !state.checkIn && state.travelDue) {
@@ -1249,6 +1288,7 @@ function endCrawl() {
   state.checkIn = null;
   state.visitLog = [];
   state.travelDue = null;
+  state.crawlStartedAt = null; // v0.5 item b: the elapsed clock resets too
   state.crawlPhase = 'start'; // v0.4.10: ending the crawl resets the machine —
   // a new crawl begins at Start (Clear all resets it too).
   selectedPoiId = null;
@@ -2262,10 +2302,17 @@ function renderLocationBox(vm) {
   } else if (state.checkIn) {
     const since = formatClock((((state.checkIn.at / 60000) % 1440) + 1440) % 1440);
     const t = stayTimerText(state, Date.now());
+    // v0.5 item b: the LARGE per-stop countdown + the whole-crawl elapsed line.
+    // Both derive from PERSISTED timestamps (state.checkIn.at / crawlStartedAt)
+    // — a reload keeps counting from the real start, never from a re-based
+    // in-memory counter. The alarm is red + pulsing (CSS .alarm); the beep is
+    // transition-gated in the 1 s tick (beepAlarm).
+    const el = crawlElapsedText(state, Date.now());
     headHtml = `
       <div class="checkin-now">
         <div class="checkin-at">At ${hereName} since ${since}</div>
-        <div id="checkin-timer" class="checkin-timer${t.alarm ? ' warn' : ''}">${t.alarm ? '🍻 ' : ''}${t.txt}</div>
+        <div id="checkin-timer" class="checkin-timer stop-timer${t.alarm ? ' alarm' : ''}">${t.alarm ? '🍻 ' : ''}${t.txt}</div>
+        ${el.started ? `<div id="crawl-elapsed" class="crawl-elapsed">Crawl elapsed ${el.txt}</div>` : ''}
       </div>`;
   } else if (state.crawlPhase === 'start') {
     headHtml = `<div class="checkin-now"><div class="checkin-at">At ${hereName} — press Start to begin the crawl.</div></div>`;
