@@ -13,7 +13,7 @@ import {
   validateRoadResponse, pubSetKey, getRoadMatrix, MAX_STOPS,
 } from '../js/matrix.js';
 import {
-  state, migratePersisted, clearAll, toggleStar, includePub, excludePub, moveToFront,
+  state, migratePersisted, clearAll, toggleStar, isPinned, togglePin, includePub, excludePub, moveToFront,
   setDinner, removeDinner, isDinnerStopId, setEndTime,
   setStartPoint, clearStartPoint, setStartPlan, startPoiId, isRoleLocked,
   planFindMessage,
@@ -23,8 +23,10 @@ import {
   checkInStop, checkOutStop, unvisit, crawlStartStopId, travelAlarm,
   stayTimerText, travelTimerText, travelBetweenLog,
   crawlButton, crawlStart, crawlArrive, crawlHitRoad, crawlFinish,
+  skipPub,
 } from '../js/oncrawl.js';
 import { pubPopupHtml } from '../js/map.js'; // pure popup builder — node-safe (no top-level Leaflet use)
+import { readFileSync } from 'node:fs';
 
 let passed = 0;
 function ok(name, fn) {
@@ -2148,6 +2150,143 @@ ok('current tour position (vm.here) is position-free: open stay → log → star
   st2.routeIds = ['b', 'c'];
   st2.startPoint = { lat: 51.5, lng: -0.1, poiId: 'a' };
   assert.strictEqual(computeOncrawl(st2).here.id, 'a', 'the start pub is the position pre-Start');
+});
+
+console.log('\nv0.4.12: undrop pins (bug 2), visit-invariant route line (bug 6), SW install resilience');
+
+ok('bug 2: togglePin pins and un-excludes; a second toggle unpins', () => {
+  clearAll();
+  state.pois = [{ id: 'x', lat: 51.5, lng: -0.1 }];
+  excludePub('x');
+  togglePin('x');
+  assert.ok(isPinned('x'), 'pinned');
+  assert.ok(!state.excludedIds.includes('x'), 'a pin beats an old exclusion (like a star)');
+  togglePin('x');
+  assert.ok(!isPinned('x'), 'the same button unpins');
+});
+
+ok('bug 2: excluding a pinned pub clears its pending pin — the last action wins', () => {
+  clearAll();
+  state.pois = [{ id: 'x', lat: 51.5, lng: -0.1 }];
+  togglePin('x');
+  excludePub('x');
+  assert.ok(!isPinned('x'), 'exclusion beats the pending pin');
+});
+
+ok('bug 2: pinning is a planning edit (route goes stale) and dies with Clear all', () => {
+  clearAll();
+  state.pois = [{ id: 'x', lat: 51.5, lng: -0.1 }];
+  state.routeIds = ['x'];
+  state.routeSolved = true;
+  togglePin('x');
+  assert.strictEqual(state.routeSolved, false, 'a pin marks the route stale — re-plan to apply');
+  clearAll();
+  assert.deepStrictEqual(state.pinnedIds, [], 'Clear all spends the pins');
+});
+
+ok('bug 2: migratePersisted defaults pinnedIds for old saves', () => {
+  const out = migratePersisted({ routeIds: ['a'] });
+  assert.deepStrictEqual(out.pinnedIds, [], 'old saves get the empty pin list');
+  assert.deepStrictEqual(migratePersisted({ pinnedIds: 'junk' }).pinnedIds, [], 'garbage → default');
+});
+
+ok('bug 6: the drawn route line (vm.routePubsAll) never changes with visits or skips', () => {
+  // The oncrawl view draws its polyline from vm.routePubsAll (app.js
+  // renderOncrawl) — the FULL planned tour. Visits/skips shrink vm.routePubs
+  // (the "to go" counts) but must NOT touch the drawn line: the old bug drew
+  // `remaining`, so every check-in visibly removed the pub from the route.
+  const st = crawlState(); // routeIds ['a','b','c'], fresh crawl
+  const drawnBefore = computeOncrawl(st).routePubsAll.map((p) => p.id);
+  assert.deepStrictEqual(drawnBefore, ['a', 'b', 'c']);
+  checkInStop(st, 'a', 1000); // marks 'a' visited (v0.4.8 semantics)
+  checkOutStop(st, 2000);
+  skipPub(st, 'b');
+  const vm = computeOncrawl(st);
+  assert.deepStrictEqual(vm.routePubsAll.map((p) => p.id), ['a', 'b', 'c'],
+    'the full tour is what the polyline draws — visits/skips do not touch it');
+  assert.deepStrictEqual(vm.routePubs.map((p) => p.id), ['c'],
+    'the "to go" list still shrinks — a different thing from the drawn line');
+});
+
+// sw.js is a classic worker script (no exports) — drive its REAL install and
+// activate handlers with stubbed globals. The handlers read `caches` at CALL
+// time, so each test swaps the stub.
+const swSrc = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
+const swCacheName = swSrc.match(/const CACHE = '([^']+)'/)[1];
+const swHandlers = {};
+let swSkipWaiting = 0;
+let swClaimed = 0;
+globalThis.self = {
+  addEventListener: (type, fn) => { swHandlers[type] = fn; },
+  skipWaiting: () => { swSkipWaiting++; },
+  location: { origin: 'http://localhost:8080' },
+  clients: { claim: () => { swClaimed++; return Promise.resolve(); } }, // worker-global: self.clients
+};
+globalThis.Request = class FakeRequest {
+  constructor(url, opts) { this.url = String(url); this.opts = opts || {}; }
+};
+await import('../sw.js'); // registers the handlers on the stubs above
+
+function swCacheStub(failPlan) {
+  // failPlan: Map<url, n> — the first n add() calls for that url reject.
+  const added = [];
+  const deleted = [];
+  return {
+    added,
+    deleted,
+    open: async () => ({
+      add: async (req) => {
+        added.push(req.url);
+        const left = failPlan.get(req.url) || 0;
+        if (left > 0) { failPlan.set(req.url, left - 1); throw new Error('flaky network'); }
+      },
+    }),
+    keys: async () => [swCacheName, 'stale-old-1', 'stale-old-2'],
+    delete: async (k) => { deleted.push(k); return true; },
+    match: async () => undefined,
+  };
+}
+
+await okAsync('sw install: a flaky shell entry is retried once and never blocks the update', async () => {
+  const cachesStub = swCacheStub(new Map([['./js/app.js', 1]])); // fails once, then succeeds
+  globalThis.caches = cachesStub;
+  swSkipWaiting = 0;
+  let done;
+  swHandlers.install({ waitUntil: (p) => { done = p; } });
+  await done;
+  assert.strictEqual(swSkipWaiting, 1, 'skipWaiting ran — the update is not blocked');
+  const appJsAdds = cachesStub.added.filter((u) => u === './js/app.js').length;
+  assert.strictEqual(appJsAdds, 2, 'the flaky entry was retried exactly once');
+  assert.ok(cachesStub.added.includes('./index.html'), 'the rest of the shell cached');
+});
+
+await okAsync('sw install: an entry that fails twice is logged and does not block activation', async () => {
+  const cachesStub = swCacheStub(new Map([['./icon.svg', 2]])); // fails forever
+  globalThis.caches = cachesStub;
+  swSkipWaiting = 0;
+  let done;
+  const origError = console.error;
+  console.error = () => {}; // the dead-entry log is EXPECTED here — keep the run clean
+  try {
+    swHandlers.install({ waitUntil: (p) => { done = p; } });
+    await done; // the OLD code rejected here — the update never landed
+  } finally {
+    console.error = origError;
+  }
+  assert.strictEqual(swSkipWaiting, 1, 'skipWaiting ran despite the dead entry');
+});
+
+await okAsync('sw activate: old caches are deleted, the current one survives, clients are claimed', async () => {
+  const cachesStub = swCacheStub(new Map());
+  globalThis.caches = cachesStub;
+  swClaimed = 0;
+  let done;
+  swHandlers.activate({ waitUntil: (p) => { done = p; } });
+  await done;
+  assert.ok(cachesStub.deleted.includes('stale-old-1') && cachesStub.deleted.includes('stale-old-2'),
+    'the old caches are deleted');
+  assert.ok(!cachesStub.deleted.includes(swCacheName), 'the current cache survives');
+  assert.strictEqual(swClaimed, 1, 'clients.claim ran — open pages get controllerchange (the one-reload update)');
 });
 
 console.log('\n' + passed + ' checks passed' + (process.exitCode ? ' (with failures)' : ''));

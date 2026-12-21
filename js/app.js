@@ -3,14 +3,15 @@
 // the planner is an ORIENTEERING planner — "Plan tour" SELECTS the max-count
 // subset of the candidate pool (found − excluded − role-locked) that fits the
 // start→finish-by budget and writes the tour into routeIds. v0.4.10: Drive is
-// the default kind of distance — both the Plan tour button and Find's
-// automatic plan try the OSRM road matrix first and fall back to crow.
-// v0.4.11: the TSP full-tour planner is the DEFAULT solver (OP one tap away);
-// GPS/position is gone — the current tour stop IS the location.
+// the default kind of distance — the Plan tour button tries the OSRM road
+// matrix first and falls back to crow. v0.4.11: the TSP full-tour planner is
+// the DEFAULT solver (OP one tap away); GPS/position is gone — the current
+// tour stop IS the location. v0.4.12: Find fills the pool only — no route
+// until Plan tour; dropped pubs get per-row undrop/star actions.
 
 import {
   state, save, load, clearAll, pubById,
-  isStarred, toggleStar, includePub, excludePub, moveToFront, markRouteStale,
+  isStarred, toggleStar, isPinned, togglePin, includePub, excludePub, moveToFront, markRouteStale,
   DINNER_ID, START_ID, DEFAULT_DWELL_START, DEFAULT_DWELL_DINNER,
   setStartPoint, clearStartPoint, setStartPlan, setEndTime, setDinner, removeDinner,
   isDinnerStopId, isRoleLocked, startPoiId, planFindMessage,
@@ -278,7 +279,25 @@ render();
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('sw.js').catch(() => { /* offline shell is best-effort */ });
+    navigator.serviceWorker.register('sw.js')
+      // v0.4.12: check for an update on EVERY load (the browser throttles its
+      // own checks to ~24 h — a tab open for days would miss deploys).
+      .then((reg) => reg.update().catch(() => {}))
+      .catch(() => { /* offline shell is best-effort */ });
+  });
+  // v0.4.12: ONE reload serves a new shell. The SW skips waiting and claims
+  // clients, so an update takes control of this page mid-session — reload ONCE
+  // so the fresh index.html/app.js are actually served (before, the user had
+  // to know to reload, and a failed install meant reloading never helped).
+  // Guarded: only a real UPDATE reloads (a controller must have existed at
+  // load — the first install claims too, but its shell is already fresh), and
+  // only once per page load.
+  const hadController = !!navigator.serviceWorker.controller;
+  let updateReloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || updateReloaded) return;
+    updateReloaded = true;
+    location.reload();
   });
 }
 
@@ -405,7 +424,9 @@ function planningSet() {
   const candidates = [];
   nodes.forEach((p, i) => {
     if (i === 0) return; // the depot is never a candidate
-    if (isStarred(p.id)) mandatory.push(i);
+    // v0.4.12: pinned ("undropped") pubs join the mandatory tier — never
+    // dropped by the next plan; doPlanTour spends the pins after it runs.
+    if (isStarred(p.id) || isPinned(p.id)) mandatory.push(i);
     else candidates.push(i);
   });
   return { nodes, mandatory, candidates, dinnerIdx };
@@ -675,6 +696,9 @@ function onPanelClick(e) {
       render();
       break;
     case 'toggle-star': toggleStar(id); save(); render(); break;
+    // v0.4.12: "undrop" a pub the last plan dropped — one-shot pin into the
+    // next plan's mandatory tier (store.togglePin; spent by doPlanTour).
+    case 'toggle-pin': togglePin(id); save(); render(); break;
     case 'pick-start':
       pickStart = !pickStart;
       pickDinner = false;
@@ -929,6 +953,10 @@ async function doPlanTour() {
   render();
   const { result, fellBack, basis } = await solveSet(set);
   solving = false;
+  // v0.4.12: the undrop pins are ONE-SHOT — they forced THIS plan's mandatory
+  // tier; the plan has run, so the pins are spent. (Find and Clear all also
+  // clear them; a pin never outlives the plan it was pressed for.)
+  state.pinnedIds = [];
   if (result) {
     applyPlan(set, result, basis, fellBack);
   } else {
@@ -1017,11 +1045,12 @@ async function doFindPubs() {
       : circleToPolygon(state.area.center, state.area.radius);
     const pois = await findPubs(polygon);
     state.pois = pois;
-    // v0.4.2: Find fills the CANDIDATE POOL (everything found, minus the
-    // role-locked pubs); the one automatic solve becomes an automatic PLAN
-    // TOUR on the crow basis — the one-shot behaviour is unchanged.
+    // v0.4.12: FIND FILLS THE POOL ONLY — planning (route lines, the
+    // dropped-pub report) is the user's action: press Plan tour. The v0.4.2
+    // auto-plan drew lines before anyone asked for them.
     state.starredIds = [];
     state.excludedIds = [];
+    state.pinnedIds = []; // v0.4.12: a fresh pool spends any pending undrop pins
     state.visitedIds = [];
     state.skippedIds = [];
     state.routeSolved = false;
@@ -1041,36 +1070,14 @@ async function doFindPubs() {
         && !pois.some((p) => p.id === state.startPoint.poiId)) {
       state.startPoint = null;
     }
-    const set = planningSet();
-    const hasStart = !!startNode();
-    if (set.nodes.length >= 2 && hasStart) {
-      // v0.4.10: the automatic plan uses the SAME drive-first solver as
-      // "Plan tour" — drive is the default kind of distance, crow the
-      // fallback (with a visible hint). The solve is async now: hold the
-      // solving flag so "Plan tour" can't race it.
-      solving = true;
-      const { result, fellBack, basis } = await solveSet(set);
-      solving = false;
-      if (result.reason === 'no-time') {
-        // Degenerate budget (finish-by at/before the start): no auto-plan —
-        // the route card explains it when Plan tour is pressed.
-        state.routeSolved = false;
-      } else {
-        applyPlan(set, result, basis, fellBack);
-      }
-    } else {
-      state.routeIds = planRoute(set.nodes).map((i) => set.nodes[i].id); // degraded open path
-      state.routeSolved = true;
-    }
     loading = false;
-    // v0.4.9 item 1: the SAME message source as doPlanTour — whatever the
-    // auto-plan just produced, the status line quotes it (never a stale one).
-    findMessage = planFindMessage(pois.length, state.routeIds.length, lastPlan);
+    findMessage = pois.length
+      ? `${pois.length} pub${pois.length === 1 ? '' : 's'} found — press Plan tour to route them.`
+      : 'No pubs found in that area. Try a bigger area.';
     if (pois.length) fitPubs(pois);
     save();
   } catch (err) {
     loading = false;
-    solving = false; // the auto-plan's solve flag must not stick after a failure
     findMessage = `Lookup failed: ${err.message}. Try again.`;
   }
   render();
@@ -1374,14 +1381,26 @@ function renderPlanReport() {
     html += `<div class="sim-warn">Dinner lands about ${formatTime(lastPlan.violation)} ${side} its window — kept anyway: the full-tour plan visits every pub. Move the reservation or widen the window to bring it back inside.</div>`;
   }
   if (lastPlan.droppedIds.length) {
-    const names = lastPlan.droppedIds
-      .map((id) => pubById(id))
-      .filter(Boolean)
-      .map((p) => esc(p.name || `Unnamed ${p.amenity || 'pub'}`));
-    if (names.length) {
+    // v0.4.12: per-row actions mirroring the Found-pubs rows — Undrop (a
+    // one-shot pin: the pub is forced into the NEXT plan; if it cannot fit,
+    // the plan says INFEASIBLE instead of dropping it silently) + the same
+    // star button the route list uses.
+    const pubs = lastPlan.droppedIds.map((id) => pubById(id)).filter(Boolean);
+    if (pubs.length) {
+      const rows = pubs.map((p) => {
+        const name = esc(p.name || `Unnamed ${p.amenity || 'pub'}`);
+        const pinned = isPinned(p.id);
+        return `<div class="pub-row">
+          <span class="pub-name">${name}</span>
+          <span class="badge">${p.amenity === 'bar' ? 'bar' : 'pub'}</span>
+          <button class="btn tiny${pinned ? ' danger' : ''}" type="button" data-action="toggle-pin" data-id="${esc(p.id)}" title="${pinned ? 'Un-pin — the next Plan tour may drop it again if it does not fit' : 'Force into the next tour — press Plan tour to apply'}">${pinned ? 'Pinned ✓' : 'Undrop'}</button>
+          ${starBtn(p)}
+        </div>`;
+      }).join('');
       html += `<details class="plan-drops">
-        <summary>Dropped ${names.length} pub${names.length === 1 ? '' : 's'} — didn't fit before ${endLabel}</summary>
-        <div class="hint">They stay candidates — plan again with a later finish-by or shorter dwells to fit more. ${names.join(' · ')}</div>
+        <summary>Dropped ${pubs.length} pub${pubs.length === 1 ? '' : 's'} — didn't fit before ${endLabel}</summary>
+        <div class="hint">They stay candidates. <strong>Undrop</strong> forces a pub into the next plan (a must-visit for that plan — press Plan tour to apply); <strong>★</strong> marks a must-visit in every plan.</div>
+        ${rows}
       </details>`;
     }
   }
@@ -1769,11 +1788,14 @@ function renderOncrawl() {
 
   // v0.4.8 item 2: a planning edit since the last Plan tour (star, exclude,
   // …) leaves the old tour on screen — say so; the route stays gated on
-  // "Plan tour" (no auto-replan).
+  // "Plan tour" (no auto-replan). v0.4.12 item 7: the hint carries its OWN
+  // re-plan button — data-action="plan" is the SAME path as the Plan pane's
+  // button (onPanelClick → doPlanTour), no new mid-crawl semantics.
   const staleHint = $('#crawl-stale-hint');
   const crawlStale = !state.routeSolved && state.routeIds.length > 0;
   staleHint.hidden = !crawlStale;
-  if (crawlStale) staleHint.textContent = 'Plan changed — press Plan tour (Plan mode) to re-apply.';
+  if (crawlStale) staleHint.innerHTML =
+    'Plan changed — <button class="btn tiny" type="button" data-action="plan" title="Runs the same Plan tour as the Plan pane">Re-plan now</button> to re-apply.';
 
   // v0.4.8: keep the crawl-settings controls in sync (never mid-typing).
   setInput($('#set-stayalarm'), String(state.crawlSettings.stayAlarmMin));
@@ -1954,9 +1976,13 @@ function renderOncrawl() {
     }
   }
   renderSelection(sel, selLines);
-  // The route line closes back to the depot in BOTH modes (v0.4). v0.4.11:
-  // the dashed position→first-stop leg is gone with GPS.
-  renderRoute(vm.routePubs, { start: startNode() });
+  // The route line closes back to the depot in BOTH modes (v0.4). v0.4.12
+  // (bug 6): the line is the FULL planned tour — drawn from routePubsAll,
+  // NEVER from `remaining`. Visits/skips shrink the "to go" counts, but the
+  // yellow line stays fixed until the route STRUCTURE changes (Plan tour,
+  // star/exclude/undrop, clear all). The old bug drew `remaining`, so every
+  // check-in visibly removed the pub from the route.
+  renderRoute(vm.routePubsAll, { start: startNode() });
   // Explicit S/D markers stay visible on-crawl. v0.4.11: when the start is a
   // PUB its marker already carries the 'S' (item 4) — the special S is
   // skipped to avoid the overlap; a map-point start keeps its special S.

@@ -3,7 +3,7 @@
 // already cached by js/matrix.js under its own localStorage keys).
 // Bump CACHE when the shell changes so clients pick up updates.
 
-const CACHE = 'tspiy-v30';
+const CACHE = 'tspiy-v31';
 
 const SHELL = [
   './',
@@ -21,11 +21,22 @@ const SHELL = [
   './icon.svg',
 ];
 
+// v0.4.12: ONE flaky fetch must never block an update forever — the old
+// Promise.all(SHELL.map(add)) meant a single failed shell entry rejected the
+// whole install, so skipWaiting never ran and the stale shell was served on
+// every reload. Retry each entry once; if it still fails, log and proceed —
+// the fetch handler's cache-on-miss self-heals the entry on first use.
+function addWithRetry(cache, url) {
+  return cache.add(new Request(url, { cache: 'reload' }))
+    .catch(() => cache.add(new Request(url, { cache: 'reload' })))
+    .catch((err) => console.error('sw: shell entry failed twice —', url, err));
+}
+
 self.addEventListener('install', (e) => {
   e.waitUntil(
     caches.open(CACHE).then((c) =>
       // cache:'reload' so an updated shell is never served from stale HTTP cache
-      Promise.all(SHELL.map((u) => c.add(new Request(u, { cache: 'reload' }))))
+      Promise.all(SHELL.map((u) => addWithRetry(c, u)))
     ).then(() => self.skipWaiting())
   );
 });

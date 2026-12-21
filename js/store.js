@@ -27,6 +27,10 @@ export const state = {
                             // candidate pool = found − these − role-locked). Add
                             // re-includes them.
   starredIds: [],           // "must visit" pubs — mandatory in every planned tour
+  pinnedIds: [],            // v0.4.12: "undropped" pubs — ONE-SHOT pins from the
+                            // dropped list: forced into the mandatory tier of the
+                            // NEXT Plan tour, then spent (doPlanTour clears them;
+                            // Find and Clear all clear them too).
   routeSolved: false,       // routeIds is the result of the last Plan tour (else: stale)
   solveBasis: 'drive',      // v0.4.10: DRIVE is the default kind of distance — 'drive' (OSRM road
                             // times, crow fallback when unavailable) | 'crow' (straight-line)
@@ -103,6 +107,31 @@ export function toggleStar(id) {
   markRouteStale();
 }
 
+// ---- pins: "undrop" a pub the last plan dropped (v0.4.12) -------------------
+
+// A dropped pub is NOT excluded — it stays a candidate the solver left out for
+// budget reasons (there is no exclusion list to clear). So "undrop" means:
+// FORCE this pub into the NEXT plan — it joins the mandatory tier (starred +
+// dinner + pinned are never dropped; if they cannot fit the plan says
+// INFEASIBLE instead of silently dropping them). Pins are ONE-SHOT: doPlanTour
+// spends them after the plan runs. Pinning un-excludes (a pin, like a star,
+// beats an old ✕).
+export function isPinned(id) {
+  return state.pinnedIds.includes(id);
+}
+
+export function togglePin(id) {
+  const i = state.pinnedIds.indexOf(id);
+  if (i >= 0) {
+    state.pinnedIds.splice(i, 1);
+  } else {
+    state.pinnedIds.push(id);
+    const j = state.excludedIds.indexOf(id);
+    if (j >= 0) state.excludedIds.splice(j, 1);
+  }
+  markRouteStale();
+}
+
 // ---- role-locked pubs: pool exclusion (v0.4.1) -------------------------------
 
 // A found pub serving as the dinner spot or the start LEAVES THE VISITABLE
@@ -158,6 +187,9 @@ export function excludePub(id) {
   if (isStarred(id)) return false;
   if (isRoleLocked(id)) return false;
   if (!state.excludedIds.includes(id)) state.excludedIds.push(id);
+  // v0.4.12: exclusion beats a pending undrop pin — the last action wins.
+  const p = state.pinnedIds.indexOf(id);
+  if (p >= 0) state.pinnedIds.splice(p, 1);
   const i = state.routeIds.indexOf(id);
   if (i >= 0) state.routeIds.splice(i, 1);
   markRouteStale();
@@ -292,6 +324,7 @@ export function migratePersisted(data) {
   data.solveBasis = data.solveBasis === 'crow' ? 'crow' : 'drive';
   data.units = data.units === 'km' ? 'km' : 'mi';
   if (!Array.isArray(data.starredIds)) data.starredIds = [];
+  if (!Array.isArray(data.pinnedIds)) data.pinnedIds = []; // v0.4.12
   for (const dead of ['selectedIds', 'hiddenIds', 'dismissedIds', 'forcedNextId', 'travelMode', 'routeManual']) {
     delete data[dead];
   }
@@ -486,6 +519,7 @@ export function clearAll() {
     routeIds: [],
     excludedIds: [],
     starredIds: [],
+    pinnedIds: [], // v0.4.12: undrop pins go with the wipe
     routeSolved: false,
     solveBasis: 'drive', // v0.4.10: drive is the default kind of distance
     solver: 'tsp', // v0.4.11: the full-tour planner is the default

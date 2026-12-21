@@ -5,14 +5,52 @@ Pick an area on a map, find the pubs/bars inside it, get an efficient
 dinner reservation), then run the night live with "on the crawl" mode.
 
 The route (`routeIds`) is the single source of truth. **Find pubs** fills the
-candidate pool and plans it once (drive-first, crow fallback); **Plan tour**
-runs the selected solver — **TSP** (default): the circular tour visiting EVERY
-pub; **OP** (orienteering): the most pubs that fit — and orders them. Toggling
-Plan ↔ On the crawl draws the identical line — the crawl never re-solves behind
-your back.
+candidate pool — and nothing else: no route line until you press **Plan tour**,
+which runs the selected solver — **TSP** (default): the circular tour visiting
+EVERY pub; **OP** (orienteering): the most pubs that fit — and orders them.
+Toggling Plan ↔ On the crawl draws the identical line — the crawl never
+re-solves behind your back, and visiting a stop never changes the drawn route.
 
 No build step: vanilla ES modules + [Leaflet 1.9.4](https://leafletjs.com/) from a
 pinned CDN. Installable as a PWA.
+
+## v0.4.12: six bug fixes + in-place re-plan — no auto-plan after Find, undrop/star on dropped pubs, visit-invariant route line, one-reload shell updates
+
+- **Find no longer plans.** Find pubs fills the candidate pool and stops
+  there — no route line, no plan report until you press **Plan tour**. (The
+  v0.4.2 auto-plan was deliberate, but it drew lines before anyone asked.)
+- **Dropped pubs get per-row actions.** The dropped-pub report now mirrors
+  the Found-pubs rows: **Undrop** + **★**. A dropped pub is NOT excluded —
+  it stays a candidate the solver left out for budget reasons — so Undrop
+  means: **force this pub into the NEXT plan** (it joins the mandatory tier
+  with starred + dinner; if it cannot fit, the plan says INFEASIBLE instead
+  of silently dropping it). Pins are ONE-SHOT: Plan tour spends them.
+  Excluding a pub clears its pending pin; Find and Clear all clear all pins.
+- **Clear all resets the start ENTIRELY** — a found-pub start AND a
+  hand-picked map-point start (both were already nulled in the store; the
+  report confirmed no dangling state).
+- **The route line is visit-invariant.** On the crawl, the yellow line is
+  the FULL planned tour — check-ins and skips shrink the "to go" counts but
+  never the drawn line (the old bug drew the remaining route, so every
+  visited pub visibly left the line). Visited markers still keep their
+  number and darken. The line changes only when the route STRUCTURE changes
+  (Plan tour, star/exclude/undrop, Clear all).
+- **"Re-plan now" on the crawl.** The on-crawl "Plan changed" notice carries
+  its own re-plan button — the SAME code path as the Plan pane's Plan tour
+  button (no new mid-crawl semantics), so a star/exclude/undrop edit no
+  longer forces a trip to Plan mode to re-apply.
+- **Solve basis: Drive is the default** and the only source of truth
+  (`state.solveBasis`) — no hardcoded crow anywhere; crow remains the
+  automatic fallback when road times are unavailable.
+- **No GPS auto check-in exists** — removed in v0.4.11; the stale README
+  prose describing it is cleaned up here. The crawl's big button is the only
+  way in.
+- **Service worker: ONE reload serves a new shell.** The install retries a
+  flaky shell fetch once and proceeds anyway (a single failed entry used to
+  reject the whole install, so the stale shell survived every reload); the
+  page reloads itself once when an update takes control (only for real
+  updates, only once per load), and every load checks `registration.update()`
+  (the browser's own check is throttled to ~24 h). CACHE → `tspiy-v31`.
 
 ## v0.4.11: no GPS, two solvers (TSP default), the start pub is stop 1, numbered map markers
 
@@ -282,12 +320,9 @@ npm start          # python3 -m http.server 8080
 # or: python3 -m http.server 8080
 ```
 
-Open <http://localhost:8080>. Geolocation needs a secure context, so use
-`localhost` (or HTTPS) — `file://` won't give you live location. If GPS is
-unavailable (or you just want to simulate), **Set on map** in On the crawl
-mode drops your position by hand; it overrides GPS until you press **Use GPS**.
-With GPS active, pubs within ~1 km are listed under **Near you** — tap one to
-snap your position onto it (the GPS-drift fix).
+Open <http://localhost:8080> (any static server works — there is no build
+step). The app needs no geolocation: since v0.4.11 there is no GPS at all —
+"current location" on the crawl IS the current tour stop.
 
 ## Test
 
@@ -309,19 +344,22 @@ arrivals, slack, too-early/too-late infeasibility, midnight wrap, fallback legs,
 **pool exclusion for role-locked pubs (start/dinner leave the visitable pool;
 removing the role returns it)**; dinner start/point/move/remove semantics; the
 on-crawl `dinnerSlack` classifier; the v0.1→v0.2, v0.4, v0.4.1 and **v0.4.2**
-state migrations; and the km/mi distance formatting.
+state migrations; the km/mi distance formatting; and the **v0.4.12** round —
+undrop-pin semantics, the visit-invariant route line (`routePubsAll`), and
+the service worker's install retry / activate-claim (driven through stubbed
+worker globals).
 
 ## How it works
 
 | File | Role |
 |---|---|
-| `js/geo.js` | haversine distance, speed-based time estimates, formatting, clocks, geolocation watch, circle→polygon, `geo:` navigate-URI builder |
+| `js/geo.js` | haversine distance, speed-based time estimates, formatting, clocks, circle→polygon, `geo:` navigate-URI builder |
 | `js/route.js` | open-path TSP + closed-circuit solver (`solveCircuit`: depot pinned, dinner a free node constrained by a hard arrival window, true reversal gain on asymmetric matrices), **orienteering `planTour`** (greedy insertion + 2-opt selecting the max-pub-count subset within a finish-by budget), dwell-inclusive windowed forward simulation (`simulateRoute`: start dwell, dinner window, `lastDepartMin`), drop suggestions |
 | `js/matrix.js` | OSRM Table API road-time matrix: validated, cached per pub-set in localStorage, crow fallback on any failure |
 | `js/overpass.js` | Overpass API lookup of `amenity=pub/bar` inside a polygon (nodes + ways, with mirror fallback) |
 | `js/store.js` | app state + localStorage persistence; `routeIds` is the source of truth; start point (with pub role), dinner reservation, star protection, **candidate-pool exclusion (`excludedIds`) + finish-by (`endTime`)**, v0.4.2 migration |
 | `js/oncrawl.js` | live view model: next hop = head of the remaining route, alternatives, skip/visit, drop suggestion, display re-rooting, **dinner slack classifier** |
-| `js/map.js` | Leaflet wiring: drawing, markers (S/D specials), circuit line, selection lines + labels, position, locate control |
+| `js/map.js` | Leaflet wiring: drawing, markers (S/D specials), circuit line, selection lines + labels |
 | `js/app.js` | UI wiring for the two screens |
 | `sw.js` | app-shell offline cache (tiles/Overpass/OSRM deliberately not cached) |
 
@@ -332,20 +370,20 @@ OSRM failure falls back to Crow with a visible hint — planning never blocks on
 the network. Starred (★) pubs are "must visits": protected from removal until
 un-starred, red on the map.
 
-On the crawl, four boxes are always visible: **Route** (progress, remaining
-distance/time + basis note), **Current location** (green — GPS ±m / manual /
-snapped to a pub), **Selected location** (blue — tap a pub on the map or pick
-one in the **Route from here** dropdown inside the orange **Next stop** box,
-which also holds the alternatives). The selected point gets a blue ring and
-lines to the next stop (bright) and alternatives (duller), labelled with their
-stats when zoomed in; it can be removed from the route (starred protected) or
-made your position with **I'm here**. Pubs already in the route can be removed
-from the Find-pubs dropdown too. Every travel stat states its basis:
-"straight-line crow estimates" or "OSRM driving times". With Drive, a leg
-between two POIs (position snapped to a pub, or any two route stops) uses the
-cached OSRM road matrix; from a free GPS/manual point that leg stays
-straight-line, computed at driving speed, labelled as such. The **km ⇄ mi**
-toggle (beside Plan tour) is persisted; minutes are always minutes.
+On the crawl, the boxes are always visible: **Route** (progress, remaining
+distance/time + basis note), **Current location** (green — the CURRENT TOUR
+STOP: the open stay, else the last logged stay, else the start stop),
+**Selected location** (blue — tap a pub on the map or pick one in the
+**Route from here** dropdown inside the orange **Next stop** box, which also
+holds the alternatives). The selected point gets a blue ring and lines to the
+next stop (bright) and alternatives (duller), labelled with their stats when
+zoomed in; it can be removed from the route (starred protected). Pubs already
+in the route can be removed from the Find-pubs dropdown too. Every travel
+stat states its basis: "straight-line crow estimates" or "OSRM driving
+times". With Drive, a leg between two route stops uses the cached OSRM road
+matrix; any leg the matrix cannot answer stays straight-line, computed at
+driving speed, labelled as such. The **km ⇄ mi** toggle (beside Plan tour) is
+persisted; minutes are always minutes.
 
 ## Known limits (by design, for now)
 
@@ -367,6 +405,4 @@ toggle (beside Plan tour) is persisted; minutes are always minutes.
   buttons are out of scope for v0.4.
 - **Drop suggestions** re-solve the route per candidate pub (crow) — fine for
   a few dozen pubs, would need caching beyond that.
-- **Auto "I'm here"** fires within ~40 m of the next stop; GPS jitter near a
-  venue can occasionally trigger it early. The manual button always works.
 - Pairwise-rating screen (phase 2) is not built yet.
