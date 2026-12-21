@@ -13,6 +13,10 @@ import {
   validateRoadResponse, pubSetKey, getRoadMatrix, MAX_STOPS,
 } from '../js/matrix.js';
 import {
+  routeGeomKey, roadGeometryPossible, cachedRouteGeometry, fetchRouteGeometry,
+  validateRouteGeometry, extractRouteLegs, matchRoadLeg, MAX_ROUTE_COORDS,
+} from '../js/geometry.js';
+import {
   state, migratePersisted, clearAll, toggleStar, isPinned, togglePin, includePub, excludePub, moveToFront,
   setDinner, removeDinner, isDinnerStopId, setEndTime,
   setStartPoint, clearStartPoint, setStartPlan, startPoiId, isRoleLocked,
@@ -323,6 +327,183 @@ await okAsync(`over ${MAX_STOPS} stops -> crow fallback reason, no network`, asy
   const r = await getRoadMatrix(over);
   assert.strictEqual(r.ok, false);
   assert.match(r.reason, /100/);
+});
+
+// ---- geometry.js (v0.5 item a) — road-accurate route geometry ---------------
+
+const geomNodes = [
+  { lat: 51.5, lng: -0.1 },
+  { lat: 51.51, lng: -0.11 },
+  { lat: 51.52, lng: -0.12 },
+];
+// A valid OSRM /route response: 2 legs, each a LineString of [lng,lat] pairs.
+const okRouteData = (legs) => ({
+  code: 'Ok',
+  routes: [{
+    legs: legs.map((coords) => ({ geometry: { type: 'LineString', coordinates: coords } })),
+  }],
+});
+
+ok('routeGeomKey: order-sensitive, precision-stable, empty when invalid', () => {
+  const k1 = routeGeomKey(geomNodes);
+  assert.ok(k1, 'valid sequence gets a key');
+  assert.strictEqual(k1, routeGeomKey(geomNodes), 'same sequence -> same key');
+  // 6-decimal rounding absorbs float noise below ~0.1 m
+  const jitter = geomNodes.map((n) => ({ lat: n.lat + 1e-8, lng: n.lng - 1e-8 }));
+  assert.strictEqual(routeGeomKey(jitter), k1, 'sub-decimetre jitter keeps the key');
+  const swapped = [...geomNodes].reverse();
+  assert.notStrictEqual(routeGeomKey(swapped), k1, 'ORDER matters — reversed sequence differs');
+  const moved = [{ lat: 51.5, lng: -0.1 }, { lat: 51.51, lng: -0.11 }, { lat: 99, lng: 99 }];
+  assert.notStrictEqual(routeGeomKey(moved), k1, 'a moved node changes the key');
+  assert.strictEqual(routeGeomKey([]), '', 'empty sequence -> no key');
+  assert.strictEqual(routeGeomKey([{ lat: 1, lng: 2 }]), '', 'single point -> no key');
+  assert.strictEqual(routeGeomKey([{ lat: NaN, lng: 0 }]), '', 'non-finite -> no key');
+  assert.strictEqual(routeGeomKey(null), '', 'null -> no key');
+});
+
+ok('roadGeometryPossible: cap boundary (100 ok, 101 not)', () => {
+  assert.strictEqual(roadGeometryPossible(geomNodes), true);
+  const cap = Array.from({ length: MAX_ROUTE_COORDS }, (_, i) => ({ lat: 50 + i * 1e-3, lng: -0.1 }));
+  assert.strictEqual(roadGeometryPossible(cap), true, `${MAX_ROUTE_COORDS} coords is allowed`);
+  assert.strictEqual(roadGeometryPossible([...cap, { lat: 60, lng: -0.1 }]), false, `${MAX_ROUTE_COORDS + 1} is not`);
+  assert.strictEqual(roadGeometryPossible([{ lat: 1, lng: 1 }]), false, 'one point is not');
+});
+
+ok('validateRouteGeometry: accepts a sane response', () => {
+  const data = okRouteData([
+    [[-0.1, 51.5], [-0.105, 51.505]],
+    [[-0.11, 51.51], [-0.115, 51.515]],
+  ]);
+  assert.strictEqual(validateRouteGeometry(data, 3), null);
+});
+
+ok('validateRouteGeometry: rejects garbage responses', () => {
+  assert.ok(validateRouteGeometry({ code: 'NoRoute' }, 3), 'non-Ok code');
+  assert.ok(validateRouteGeometry(null, 3), 'no response at all');
+  assert.ok(validateRouteGeometry({ code: 'Ok' }, 3), 'no routes');
+  assert.ok(validateRouteGeometry({ code: 'Ok', routes: [{}] }, 3), 'no legs');
+  // legs count must equal coords - 1
+  assert.ok(validateRouteGeometry(okRouteData([[[-0.1, 51.5]]]), 3), 'too few legs');
+  // a leg without a usable geometry
+  assert.ok(validateRouteGeometry({ code: 'Ok', routes: [{ legs: [{ geometry: null }] }] }, 2), 'null leg geometry');
+  assert.ok(validateRouteGeometry({ code: 'Ok', routes: [{ legs: [{ geometry: { type: 'LineString', coordinates: [[-0.1, 51.5]] } }] }] }, 2), 'single-point leg');
+  // non-finite / out-of-range coordinates
+  assert.ok(validateRouteGeometry(okRouteData([[[NaN, 51.5], [-0.1, 51.5]]]), 2), 'non-finite coordinate');
+  assert.ok(validateRouteGeometry(okRouteData([[[200, 51.5], [-0.1, 51.5]]]), 2), 'lng out of range');
+  assert.ok(validateRouteGeometry(okRouteData([[[0, 91], [-0.1, 51.5]]]), 2), 'lat out of range');
+  // the all-zero geometry the demo server can answer with code Ok
+  assert.ok(validateRouteGeometry(okRouteData([[[0, 0], [0, 0]]]), 2), 'all-zero geometry');
+});
+
+ok('extractRouteLegs: swaps OSRM [lng,lat] to app [lat,lng] per leg', () => {
+  const data = okRouteData([
+    [[-0.1, 51.5], [-0.105, 51.505]],
+    [[-0.11, 51.51], [-0.115, 51.515]],
+  ]);
+  const legs = extractRouteLegs(data);
+  assert.strictEqual(legs.length, 2);
+  assert.deepStrictEqual(legs[0], [[51.5, -0.1], [51.505, -0.105]], 'leg 0 lat/lng swapped');
+  assert.deepStrictEqual(legs[1], [[51.51, -0.11], [51.515, -0.115]], 'leg 1 lat/lng swapped');
+  assert.strictEqual(extractRouteLegs({ code: 'Ok' }), null, 'no routes -> null');
+});
+
+ok('matchRoadLeg: endpoint matching within tolerance, nearest wins, null when far', () => {
+  // Two legs; the query matches the second one's endpoints.
+  const legs = [
+    [[51.5, -0.1], [51.505, -0.105]],
+    [[51.51, -0.11], [51.515, -0.115]],
+  ];
+  const hit = matchRoadLeg(legs, { lat: 51.51, lng: -0.11 }, { lat: 51.515, lng: -0.115 });
+  assert.strictEqual(hit, legs[1], 'exact endpoints match leg 1');
+  // OSRM snaps: endpoints metres off still match (100 m tolerance)
+  const snapped = matchRoadLeg(legs, { lat: 51.51005, lng: -0.11005 }, { lat: 51.5149, lng: -0.11495 });
+  assert.strictEqual(snapped, legs[1], 'snapped endpoints still match');
+  // A query far from every leg -> null (never guessed)
+  assert.strictEqual(matchRoadLeg(legs, { lat: 52.0, lng: -0.1 }, { lat: 52.01, lng: -0.11 }), null);
+  // Degenerate inputs -> null
+  assert.strictEqual(matchRoadLeg([], { lat: 1, lng: 1 }, { lat: 2, lng: 2 }), null);
+  assert.strictEqual(matchRoadLeg(legs, null, { lat: 1, lng: 1 }), null);
+  assert.strictEqual(matchRoadLeg(legs, { lat: NaN, lng: 0 }, { lat: 1, lng: 1 }), null);
+});
+
+// Fake fetch helpers for the fetch tests (injectable fetchFn).
+const fakeRes = (data, ok = true) => ({ ok, status: ok ? 200 : 503, json: async () => data });
+const fakeFetch = (data) => async () => fakeRes(data);
+const badFetch = async () => { throw new Error('network down'); };
+
+await okAsync('fetchRouteGeometry: fetches, extracts, caches — second call is free', async () => {
+  const nodes = [{ lat: 53.0, lng: -0.5 }, { lat: 53.01, lng: -0.51 }];
+  let calls = 0;
+  const fetchFn = async () => { calls++; return fakeRes(okRouteData([[[-0.5, 53.0], [-0.505, 53.005]]])); };
+  const r1 = await fetchRouteGeometry(nodes, fetchFn);
+  assert.strictEqual(r1.ok, true);
+  assert.strictEqual(r1.source, 'network');
+  assert.strictEqual(calls, 1);
+  const r2 = await fetchRouteGeometry(nodes, fetchFn);
+  assert.strictEqual(r2.ok, true);
+  assert.strictEqual(r2.source, 'cache', 'same sequence hits the cache');
+  assert.strictEqual(calls, 1, 'no second network call');
+});
+
+await okAsync('fetchRouteGeometry: lon,lat on the wire — never lat-first', async () => {
+  const nodes = [{ lat: 51.5, lng: -0.123456 }];
+  // single node -> invalid sequence, but check the URL builder via a 2-node case
+  const pair = [{ lat: 51.5, lng: -0.1 }, { lat: 52.0, lng: 0.5 }];
+  let url = null;
+  const fetchFn = async (u) => { url = u; return fakeRes(okRouteData([[[-0.1, 51.5], [0.5, 52.0]]])); };
+  await fetchRouteGeometry(pair, fetchFn);
+  assert.match(url, /\/route\/v1\/driving\/-0\.1,51\.5;0\.5,52/, 'coords are lon,lat joined by ;');
+  assert.match(url, /geometries=geojson/, 'geojson geometry requested');
+  void nodes;
+});
+
+await okAsync('fetchRouteGeometry: over-cap sequence -> crow fallback, no fetch', async () => {
+  const over = Array.from({ length: MAX_ROUTE_COORDS + 1 }, (_, i) => ({ lat: 50 + i * 1e-3, lng: -0.1 }));
+  let calls = 0;
+  const r = await fetchRouteGeometry(over, async () => { calls++; return fakeRes(okRouteData([])); });
+  assert.strictEqual(r.ok, false);
+  assert.match(r.reason, /100/);
+  assert.strictEqual(calls, 0, 'no network call for an over-cap sequence');
+});
+
+await okAsync('fetchRouteGeometry: network failure -> cached failure, no retry', async () => {
+  const nodes = [{ lat: 54.0, lng: -0.6 }, { lat: 54.01, lng: -0.61 }];
+  let calls = 0;
+  const r1 = await fetchRouteGeometry(nodes, async () => { calls++; return badFetch(); });
+  assert.strictEqual(r1.ok, false);
+  assert.match(r1.reason, /network down/);
+  const r2 = await fetchRouteGeometry(nodes, async () => { calls++; return fakeRes(okRouteData([[[-0.6, 54.0], [-0.61, 54.01]]])); });
+  assert.strictEqual(r2.ok, false, 'the cached failure sticks for the session');
+  assert.strictEqual(calls, 1, 'a failed fetch is never retried within the session');
+});
+
+await okAsync('fetchRouteGeometry: garbage response -> cached failure (all-zero geometry)', async () => {
+  const nodes = [{ lat: 55.0, lng: -0.7 }, { lat: 55.01, lng: -0.71 }];
+  const r = await fetchRouteGeometry(nodes, fakeFetch(okRouteData([[[0, 0], [0, 0]]])));
+  assert.strictEqual(r.ok, false);
+  assert.match(r.reason, /all-zero/);
+  const r2 = await fetchRouteGeometry(nodes, fakeFetch(okRouteData([[[-0.7, 55.0], [-0.71, 55.01]]])));
+  assert.strictEqual(r2.ok, false, 'the garbage response is cached too — no retry');
+});
+
+await okAsync('fetchRouteGeometry: HTTP error -> failure, cached', async () => {
+  const nodes = [{ lat: 56.0, lng: -0.8 }, { lat: 56.01, lng: -0.81 }];
+  let calls = 0;
+  const r = await fetchRouteGeometry(nodes, async () => { calls++; return fakeRes(null, false); });
+  assert.strictEqual(r.ok, false);
+  assert.match(r.reason, /HTTP 503/);
+  const r2 = await fetchRouteGeometry(nodes, async () => { calls++; return fakeRes(okRouteData([[[-0.8, 56.0], [-0.81, 56.01]]])); });
+  assert.strictEqual(r2.ok, false);
+  assert.strictEqual(calls, 1);
+});
+
+await okAsync('cachedRouteGeometry: null when nothing cached, legs/reason after', async () => {
+  const nodes = [{ lat: 57.0, lng: -0.9 }, { lat: 57.01, lng: -0.91 }];
+  assert.strictEqual(cachedRouteGeometry(nodes), null, 'nothing cached yet');
+  await fetchRouteGeometry(nodes, fakeFetch(okRouteData([[[-0.9, 57.0], [-0.91, 57.01]]])));
+  const hit = cachedRouteGeometry(nodes);
+  assert.ok(hit && hit.legs, 'success cached');
+  assert.strictEqual(hit.legs[0][0][0], 57.0, 'cached legs carry lat/lng paths');
 });
 
 console.log('store.js: stars + candidate-pool mutations (v0.4.2)');

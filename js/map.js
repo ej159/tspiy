@@ -315,21 +315,31 @@ function escapeHtml(s) {
  * opts.start: the depot {lat,lng} — when given, the line is a CLOSED CIRCUIT:
  * start → pubs → … → back to start (v0.4). Without a start it stays an open
  * path. (v0.4.11: the dashed position→first-stop leg is gone with GPS.)
+ * opts.legs (v0.5 item a): the ROAD paths — one [[lat,lng],...] array per
+ * consecutive pair of the drawn sequence (pubs.length+1 with a start,
+ * pubs.length−1 without). When given with the right count, the line is drawn
+ * leg-by-leg along real roads; otherwise it stays the straight crow line (the
+ * fallback). Either way the visit-invariant yellow tour (v0.4.12) is untouched.
  */
 export function renderRoute(pubs, opts = {}) {
   layers.route.clearLayers();
   if (!pubs || pubs.length === 0) return;
-  const { start = null } = opts;
+  const { start = null, legs = null } = opts;
+  const style = { color: '#f2a33c', weight: 4, opacity: 0.9 };
+  const want = start && pubs.length >= 1 ? pubs.length + 1 : Math.max(0, pubs.length - 1);
+  const road = Array.isArray(legs) && legs.length === want
+    && legs.every((l) => Array.isArray(l) && l.length >= 2);
+  if (road) {
+    // v0.5 item a: road-accurate — one polyline per leg, same yellow style.
+    for (const leg of legs) L.polyline(leg, style).addTo(layers.route);
+    return;
+  }
   if (start && pubs.length >= 1) {
     // Circuit: depot → stops → back to the depot.
     const pts = [[start.lat, start.lng], ...pubs.map((p) => [p.lat, p.lng]), [start.lat, start.lng]];
-    L.polyline(pts, {
-      color: '#f2a33c', weight: 4, opacity: 0.9,
-    }).addTo(layers.route);
+    L.polyline(pts, style).addTo(layers.route);
   } else if (pubs.length >= 2) {
-    L.polyline(pubs.map((p) => [p.lat, p.lng]), {
-      color: '#f2a33c', weight: 4, opacity: 0.9,
-    }).addTo(layers.route);
+    L.polyline(pubs.map((p) => [p.lat, p.lng]), style).addTo(layers.route);
   }
 }
 
@@ -468,7 +478,11 @@ const TRAVELLED_COLOR = '#4a2d0a';
  * TOP of the yellow tour, UNDER the green active leg. An OVERLAY, never a
  * replacement — the v0.4.12 visit-invariant yellow line stays drawn
  * underneath (renderRoute is untouched). `legs`: [{from:{lat,lng},
- * to:{lat,lng}}, ...]; empty/null clears (planner, End crawl, Clear all).
+ * to:{lat,lng}, path?}, ...]; empty/null clears (planner, End crawl, Clear
+ * all). v0.5 item a: `path` — the leg's ROAD geometry ([[lat,lng],...],
+ * js/geometry.js matchRoadLeg) — when present the dark overlay rides the
+ * SAME road path as the yellow line above it (no misalignment); null keeps
+ * the straight from→to line (fallback / unmatched leg).
  * The done phase keeps its overlay — the completed progress shows under the
  * stats/confetti until the crawl is ended or cleared — and from v0.4.18 it
  * INCLUDES the walk-home leg (last stop → depot): Finish! darkens the
@@ -480,11 +494,16 @@ export function renderTravelledLegs(legs) {
   layers.travelled.clearLayers();
   if (!legs || !legs.length) return;
   for (const leg of legs) {
-    const { from, to } = leg;
+    const { from, to, path = null } = leg;
     if (!from || !to) continue;
     if (!Number.isFinite(from.lat) || !Number.isFinite(from.lng)
       || !Number.isFinite(to.lat) || !Number.isFinite(to.lng)) continue;
-    L.polyline([[from.lat, from.lng], [to.lat, to.lng]], {
+    // v0.5 item a: ride the leg's ROAD path when one matches, else the
+    // straight from→to line (fallback / unmatched leg).
+    const pts = Array.isArray(path) && path.length >= 2
+      ? path
+      : [[from.lat, from.lng], [to.lat, to.lng]];
+    L.polyline(pts, {
       color: TRAVELLED_COLOR, weight: 4, opacity: 1,
       interactive: false,
     }).addTo(layers.travelled);
@@ -499,12 +518,18 @@ export function renderTravelledLegs(legs) {
  * yellow route line. An OVERLAY, never a replacement — the v0.4.12
  * visit-invariant full tour stays drawn underneath (renderRoute is untouched).
  * `from`/`to` null clears the highlight (arrival, planner mode, clear all).
+ * v0.5 item a: `path` — the leg's ROAD geometry ([[lat,lng],...]): when given
+ * the green leg rides the SAME road path as the yellow line (no misalignment);
+ * null keeps the straight from→to line (fallback / unmatched leg).
  */
-export function renderTravelLeg(from, to) {
+export function renderTravelLeg(from, to, path = null) {
   layers.travel.clearLayers();
   if (!from || !to) return;
   if (!Number.isFinite(from.lat) || !Number.isFinite(to.lat)) return;
-  L.polyline([[from.lat, from.lng], [to.lat, to.lng]], {
+  const pts = Array.isArray(path) && path.length >= 2
+    ? path
+    : [[from.lat, from.lng], [to.lat, to.lng]];
+  L.polyline(pts, {
     color: RING_CURRENT, weight: 5, opacity: 0.95,
     interactive: false,
   }).addTo(layers.travel);

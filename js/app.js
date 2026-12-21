@@ -19,6 +19,7 @@ import {
 import { findPubs } from './overpass.js';
 import { planRoute, planTour, planFullTour, simulateRoute, MAX_PLAN_PUBS } from './route.js';
 import { getRoadMatrix, cachedMatrixFor, projectedMatrixFor } from './matrix.js';
+import { routeGeomKey, cachedRouteGeometry, fetchRouteGeometry, matchRoadLeg } from './geometry.js';
 import {
   haversine, travelMinutes, formatDistance, formatTime, formatClock, parseClock,
   wrapPastMidnight, circleToPolygon, pointInPolygon, geoHref,
@@ -691,6 +692,57 @@ function suggestionMatrixFor(pubs) {
   if (state.solveBasis !== 'drive' || !pubs.length) return null;
   const m = projectedMatrixFor(circuitNodes(), pubs) || cachedMatrixFor(pubs);
   return m && m.durations ? m.durations : null;
+}
+
+// v0.5 item a: the OSRM /route node sequence for the drawn circuit — depot →
+// stops → depot (the SAME sequence renderRoute draws), or the bare stops in
+// degraded mode (no start: the open path). Pure wiring around state.
+function circuitGeomNodes(pubs, start) {
+  return start && pubs.length ? [start, ...pubs, start] : pubs;
+}
+
+// v0.5 item a: road-accurate route geometry. ONE OSRM /route call per route
+// change (js/geometry.js caches by the ordered node sequence — successes AND
+// failures — so re-renders cost zero calls and a failed fetch is never retried
+// within the session). The render pass draws the crow line immediately and
+// swaps to the road line when the fetch lands (one re-render on success).
+let geomPendingKey = null; // in-flight key — never fetch the same sequence twice
+
+function ensureRouteGeometry(pubs, start) {
+  const nodes = circuitGeomNodes(pubs, start);
+  if (cachedRouteGeometry(nodes)) return; // hit — success or cached failure
+  const key = routeGeomKey(nodes);
+  if (!key || geomPendingKey === key) return;
+  geomPendingKey = key;
+  fetchRouteGeometry(nodes).then((res) => {
+    geomPendingKey = null;
+    // Success → swap the straight lines for the road paths (one re-render).
+    // Failure → stay crow; the negative cache stops any retry storm.
+    if (res.ok) render();
+  });
+}
+
+// The road-geometry legs of the circuit currently drawn (routeIds order — the
+// visit-invariant full tour), or null when no geometry is cached for it. The
+// dark travelled overlay and the green active leg ride THESE paths (endpoint-
+// matched via matchRoadLeg) so they never misalign with the yellow line.
+function currentRoadLegs() {
+  const stops = routeStops();
+  if (!stops.length) return null;
+  const g = cachedRouteGeometry(circuitGeomNodes(stops, startNode()));
+  return (g && g.legs) || null;
+}
+
+// v0.5 item a: draw the route line — road-accurate when the geometry cache
+// holds the circuit (kicking the one-per-route fetch when it doesn't), the crow
+// straight-line otherwise. Returns true when the drawn line is road-accurate
+// (drives the OSRM attribution's visibility).
+function drawRouteLine(pubs, start) {
+  ensureRouteGeometry(pubs, start);
+  const g = cachedRouteGeometry(circuitGeomNodes(pubs, start));
+  const legs = (g && g.legs) || null;
+  renderRoute(pubs, { start, legs });
+  return !!legs;
 }
 
 // Drop route stops that fall outside the current area (after a redraw or a
@@ -1372,8 +1424,10 @@ function renderPlanner() {
   // v0.4.2: NO route lines until the tour is planned — "the route between the
   // points should not be drawn until I press optimise". Markers stay; only the
   // connecting path waits for Plan tour (or the one-shot plan after Find).
-  if (state.routeSolved) renderRoute(route, { start }); // circuit closes at the depot
-  else renderRoute([]);
+  // v0.5 item a: road-accurate when the geometry cache holds the circuit.
+  const roadLine = state.routeSolved ? drawRouteLine(route, start) : false;
+  if (!state.routeSolved) renderRoute([]);
+  if (roadLine) $('#matrix-attr').hidden = false; // road geometry carries the OSM/OSRM attribution too
   // v0.4.11: the start PUB's marker carries the 'S' — skip the special S to
   // avoid the overlap; a map-point start keeps its special S.
   renderSpecial(startId ? null : start, state.dinner && !state.dinner.poiId ? state.dinner.point : null);
@@ -2111,7 +2165,10 @@ function renderOncrawl() {
   // yellow line stays fixed until the route STRUCTURE changes (Plan tour,
   // star/exclude/undrop, clear all). The old bug drew `remaining`, so every
   // check-in visibly removed the pub from the route.
-  renderRoute(vm.routePubsAll, { start: startNode() });
+  // v0.5 item a: road-accurate line when the geometry cache holds the circuit
+  // (one OSRM /route call per route change; crow straight-line fallback).
+  const roadLine = drawRouteLine(vm.routePubsAll, startNode());
+  if (roadLine) $('#crawl-attr').hidden = false; // road geometry carries the attribution too
   // v0.4.16: the DARK travelled legs — every travelled leg (consecutive stop
   // pairs, logged stays + the open stay — js/journey.js travelledLegs; a leg
   // darkens on ARRIVAL, matching the visited markers' check-in darkening)
@@ -2124,14 +2181,26 @@ function renderOncrawl() {
   // (End crawl / Clear all) or in the planner (next render pass). Drawn after
   // renderRoute and before renderTravelLeg — the per-pass add order keeps the
   // stacking sane: yellow base < dark travelled < green active.
-  renderTravelledLegs(travelledLegs(state));
+  // v0.5 item a: the overlays ride the SAME road paths as the yellow line —
+  // each travelled leg is endpoint-matched to its road leg (matchRoadLeg);
+  // an unmatched leg (no geometry, a mid-crawl re-plan) stays straight.
+  const roadLegs = currentRoadLegs();
+  renderTravelledLegs(travelledLegs(state).map((l) => ({
+    ...l,
+    path: roadLegs ? matchRoadLeg(roadLegs, l.from, l.to) : null,
+  })));
   // v0.4.15 item 5: the GREEN active leg — ONLY while the phase is TRAVEL,
   // the edge being travelled (the stop left → the stop arrived at) highlights
   // green ON TOP of the untouched yellow tour. Decision: it REVERTS on
   // arrival — the travelled route stays the plain yellow line and the green
   // ring marks the stop reached (one green signal at a time, no growing trail).
   const travelling = state.crawlPhase === 'travelling' && vm.here && vm.nextHop;
-  renderTravelLeg(travelling ? vm.here : null, travelling ? vm.nextHop : null);
+  renderTravelLeg(
+    travelling ? vm.here : null,
+    travelling ? vm.nextHop : null,
+    // v0.5 item a: the green leg rides the road path too (straight when none).
+    travelling && roadLegs ? matchRoadLeg(roadLegs, vm.here, vm.nextHop) : null,
+  );
   // Explicit S/D markers stay visible on-crawl. v0.4.11: when the start is a
   // PUB its marker already carries the 'S' (item 4) — the special S is
   // skipped to avoid the overlap; a map-point start keeps its special S.
