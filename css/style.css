@@ -419,7 +419,7 @@ main {
    number and the dot DARKENS; non-route pubs stay plain amber; the star
    stays red. */
 .pub-marker.starred .pub-dot { background: var(--red); }
-.pub-marker.visited .pub-dot { background: #8a5c1e; }
+.pub-marker.visited .pub-dot { background: #4a2d0a; }
 .pub-marker.starred.visited .pub-dot { background: #6e2f2f; }
 
 /* the number sits centred on the dot; light on the darkened (visited) dots */

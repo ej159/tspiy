@@ -455,9 +455,11 @@ function drawSelection() {
 // ---- travelled-edge darkening (v0.4.16) -------------------------------------
 
 // The visited-marker dark yellow — the SAME value as css's
-// `.pub-marker.visited .pub-dot { background: #8a5c1e; }` (v0.4.11): a
+// `.pub-marker.visited .pub-dot { background: #4a2d0a; }` (v0.4.11): a
 // travelled edge matches the darkened markers it connects. Not a new shade.
-const TRAVELLED_COLOR = '#8a5c1e';
+// v0.4.17: darkened from #8a5c1e — the old value read too subtle against the
+// bright yellow route on a phone screen (user request).
+const TRAVELLED_COLOR = '#4a2d0a';
 
 /**
  * The DARK travelled legs: each travelled leg (consecutive stop pairs —
