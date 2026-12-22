@@ -36,6 +36,9 @@ import {
   pairKey, validComparison, recordComparison, deriveOrder, nextPair, prefScore,
   openRankSession, closeStaleRankSession,
 } from '../js/ranking.js';
+import {
+  LOCK_MARGIN, pubStats, confidence, pairLocks, bands,
+} from '../js/rankinggraph.js';
 import { buildTourExport, parseTourImport, applyTourImport, TOUR_SCHEMA } from '../js/tourfile.js';
 import { readFileSync } from 'node:fs';
 
@@ -3484,6 +3487,162 @@ ok('nextPair: garbage comparisons never crash the chooser', () => {
   const junk = [null, 'x', { a: 'E', b: 'E', win: 'a' }, { a: 'E', win: 'a' }, { a: 'E', b: 'A', win: 'zzz' }];
   const p = nextPair(['A', 'E'], junk, 'E');
   assert.deepStrictEqual(p, { a: 'E', b: 'A' }, 'the one valid pair is still asked');
+});
+
+// ---- v0.7.0 item 1: the ranking graph layer (js/rankinggraph.js) -----------
+// Bands + pair locks ON TOP of the unchanged comparison engine.
+
+ok('rankinggraph: pairLocks — empty and garbage in, empty out', () => {
+  assert.deepStrictEqual(pairLocks([]), []);
+  assert.deepStrictEqual(pairLocks(null), []);
+  assert.deepStrictEqual(
+    pairLocks([null, 'x', { a: 'a', b: 'a', win: 'a' }, { a: 'a', b: 'b', win: 'zzz' }]),
+    [], 'malformed records are ignored');
+});
+
+ok('rankinggraph: pairLocks — aggregates every record of a pair (a/b sorted, wins per side)', () => {
+  const locks = pairLocks([
+    { a: 'a', b: 'b', win: 'a' },   // a wins (a listed first)
+    { a: 'b', b: 'a', win: 'a' },   // b wins (b listed first — same unordered pair)
+    { a: 'a', b: 'b', win: 'tie' },
+  ]);
+  assert.strictEqual(locks.length, 1, 'one pair, three records');
+  const e = locks[0];
+  assert.strictEqual(e.a, 'a');
+  assert.strictEqual(e.b, 'b', 'ids sorted a < b');
+  assert.strictEqual(e.w, 1, "a's wins");
+  assert.strictEqual(e.l, 1, "b's wins");
+  assert.strictEqual(e.t, 1);
+  assert.strictEqual(e.winner, null, 'even → no winner');
+  assert.strictEqual(e.locked, false);
+});
+
+ok('rankinggraph: pairLocks — margin ≥ LOCK_MARGIN locks; 1–0, 2–1 and ties do not', () => {
+  assert.strictEqual(LOCK_MARGIN, 2);
+  const margin = (comps) => pairLocks(comps)[0];
+  const locked20 = margin([{ a: 'x', b: 'y', win: 'a' }, { a: 'y', b: 'x', win: 'b' }]);
+  assert.ok(locked20.locked, 'x wins 2–0 → locked');
+  assert.strictEqual(locked20.winner, 'x');
+  assert.strictEqual(margin([{ a: 'x', b: 'y', win: 'a' }]).locked, false, '1–0 → not locked');
+  const m21 = margin([
+    { a: 'x', b: 'y', win: 'a' }, { a: 'x', b: 'y', win: 'b' }, { a: 'x', b: 'y', win: 'a' },
+  ]);
+  assert.strictEqual(m21.w, 2);
+  assert.strictEqual(m21.l, 1);
+  assert.strictEqual(m21.locked, false, '2–1 → margin 1, not locked');
+  assert.strictEqual(m21.winner, 'x');
+  const m31 = margin([
+    { a: 'x', b: 'y', win: 'a' }, { a: 'x', b: 'y', win: 'a' },
+    { a: 'x', b: 'y', win: 'b' }, { a: 'x', b: 'y', win: 'a' },
+  ]);
+  assert.ok(m31.locked, '3–1 → margin 2 → locked');
+  const ties = margin([{ a: 'x', b: 'y', win: 'tie' }, { a: 'x', b: 'y', win: 'tie' }]);
+  assert.strictEqual(ties.winner, null, 'all ties → no winner');
+  assert.strictEqual(ties.locked, false);
+  assert.strictEqual(ties.t, 2);
+});
+
+ok('rankinggraph: pubStats / confidence — per-pub records and the engine’s prefScore', () => {
+  const comps = [
+    { a: 'a', b: 'b', win: 'a' }, { a: 'a', b: 'c', win: 'a' }, { a: 'b', b: 'c', win: 'tie' },
+  ];
+  assert.deepStrictEqual(pubStats(comps, 'a'), { w: 2, l: 0, t: 0 });
+  assert.deepStrictEqual(pubStats(comps, 'b'), { w: 0, l: 1, t: 1 });
+  assert.deepStrictEqual(pubStats(comps, 'z'), { w: 0, l: 0, t: 0 }, 'unknown pub → zeros');
+  assert.deepStrictEqual(pubStats(null, ''), { w: 0, l: 0, t: 0 }, 'garbage id → zeros');
+  assert.strictEqual(confidence(comps, 'a'), 1);
+  assert.strictEqual(confidence(comps, 'b'), -0.5, '(0−1)/2');
+  assert.strictEqual(confidence(comps, 'z'), 0, 'no comparisons → neutral');
+});
+
+ok('rankinggraph: bands — empty everything → no bands', () => {
+  assert.deepStrictEqual(bands([], []), []);
+  assert.deepStrictEqual(bands(null, null), []);
+  assert.deepStrictEqual(bands([], ['a', 'b']), [{ pubs: ['a', 'b'], unranked: true }],
+    'ids without comparisons wait in the one unranked band, order kept');
+});
+
+ok('rankinggraph: bands — locked wins define the boundaries (a strong chain → singleton bands)', () => {
+  const comps = [
+    { a: 'a', b: 'b', win: 'a' }, { a: 'b', b: 'a', win: 'b' },  // a 2–0 b → locked
+    { a: 'b', b: 'c', win: 'a' }, { a: 'c', b: 'b', win: 'b' },  // b 2–0 c → locked
+  ];
+  assert.deepStrictEqual(bands(comps, ['a', 'b', 'c']), [
+    { pubs: ['a'], unranked: false },
+    { pubs: ['b'], unranked: false },
+    { pubs: ['c'], unranked: false },
+  ]);
+});
+
+ok('rankinggraph: bands — weak evidence alone never splits; the unranked pub waits last', () => {
+  const comps = [
+    { a: 'a', b: 'b', win: 'a' },   // a 1–0 b: weak
+    { a: 'b', b: 'c', win: 'a' },   // b 1–0 c: weak
+  ];
+  assert.deepStrictEqual(bands(comps, ['a', 'b', 'c']), [
+    { pubs: ['a', 'b', 'c'], unranked: false },
+  ], 'no locks → no boundaries, one band in total order');
+  const mixed = bands([{ a: 'a', b: 'b', win: 'a' }, { a: 'a', b: 'b', win: 'a' },
+    { a: 'b', b: 'c', win: 'a' }], ['a', 'b', 'c', 'd']);
+  assert.deepStrictEqual(mixed, [
+    { pubs: ['a'], unranked: false },      // a 2–0 b → locked: splits a off
+    { pubs: ['b', 'c'], unranked: false }, // b 1–0 c → weak: they stay together
+    { pubs: ['d'], unranked: true },       // never compared
+  ]);
+});
+
+ok('rankinggraph: bands — comparisons naming ids outside the universe are ignored', () => {
+  const comps = [{ a: 'a', b: 'z', win: 'a' }, { a: 'a', b: 'z', win: 'a' }];
+  assert.deepStrictEqual(bands(comps, ['a', 'b']), [{ pubs: ['a', 'b'], unranked: true }],
+    'the a–z records give the universe [a, b] nothing');
+  assert.deepStrictEqual(bands(comps), [
+    { pubs: ['a'], unranked: false },
+    { pubs: ['z'], unranked: false },
+  ], 'without ids the universe is the comparisons');
+});
+
+ok('rankinggraph: bands — ties never lock; a tie-only history stays one band', () => {
+  const comps = [{ a: 'a', b: 'b', win: 'tie' }, { a: 'a', b: 'b', win: 'tie' }];
+  assert.deepStrictEqual(bands(comps, ['a', 'b']), [{ pubs: ['a', 'b'], unranked: false }]);
+});
+
+ok('rankinggraph: bands — deterministic, garbage-safe, a clean partition', () => {
+  const comps = [null, 'x', 5, { a: 'a', b: 'b', win: 'a' }, { a: 'a', b: 'b', win: 'a' }];
+  const ids = ['a', 'b', null, '', 'c'];
+  const b1 = bands(comps, ids);
+  const b2 = bands(comps, ids);
+  assert.deepStrictEqual(b1, b2, 'deterministic');
+  assert.deepStrictEqual(b1, [
+    { pubs: ['a'], unranked: false },
+    { pubs: ['b'], unranked: false },  // 2–0 locked
+    { pubs: ['c'], unranked: true },
+  ]);
+});
+
+ok('rankinggraph: bands — the flattened ranked pubs are exactly deriveOrder’s total order', () => {
+  const comps = [
+    { a: 'a', b: 'b', win: 'a' }, { a: 'a', b: 'b', win: 'a' },  // a 2–0 b
+    { a: 'b', b: 'c', win: 'a' }, { a: 'b', b: 'c', win: 'a' },  // b 2–0 c
+  ];
+  const ids = ['a', 'b', 'c'];
+  const flat = bands(comps, ids).filter((x) => !x.unranked).flatMap((x) => x.pubs);
+  assert.deepStrictEqual(flat, deriveOrder(ids, comps), 'bands are deriveOrder’s order, cut at the locks');
+  // …and with weak-only evidence the single band IS the total order (over the
+  // compared pubs — unranked pubs are set aside by design, not interleaved).
+  const weak = [{ a: 'a', b: 'b', win: 'a' }];
+  const weakIds = ['a', 'b']; // both compared — no unranked pub to set aside
+  assert.deepStrictEqual(bands(weak, weakIds).flatMap((x) => x.pubs), deriveOrder(weakIds, weak));
+});
+
+ok('rankinggraph: bands — contradictory locked answers (a cycle) stay deterministic', () => {
+  const comps = [
+    { a: 'a', b: 'b', win: 'a' }, { a: 'a', b: 'b', win: 'a' },  // a 2–0 b
+    { a: 'b', b: 'a', win: 'a' }, { a: 'b', b: 'a', win: 'a' },  // b 2–0 a — both locked
+  ];
+  const b1 = bands(comps, ['a', 'b']);
+  assert.deepStrictEqual(b1, bands(comps, ['a', 'b']), 'deterministic');
+  const flat = b1.flatMap((x) => x.pubs).sort();
+  assert.deepStrictEqual(flat, ['a', 'b'], 'a clean partition of both ids');
 });
 
 ok('simulation: adaptive sessions build the hidden total order within a small budget', () => {

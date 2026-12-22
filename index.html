@@ -18,6 +18,7 @@
     <nav class="modes" aria-label="Mode">
       <button id="mode-planner" class="mode-btn active" type="button">Plan</button>
       <button id="mode-oncrawl" class="mode-btn" type="button">On the crawl</button>
+      <button id="mode-rank" class="mode-btn" type="button">Rank</button>
     </nav>
   </header>
 
@@ -219,25 +220,6 @@
 
         <div class="card loc-box" id="loc-box"></div>
 
-        <!-- v0.6 item 2: the pairwise-ranking prompt — opens at the stay
-             alarm (current pub vs another visited pub, one question at a
-             time, N configurable in Crawl settings), skippable and never
-             blocking the crawl. Inline card (no modal): the boxes are the
-             app's idiom, and a modal over a live crawl is a trap. -->
-        <div class="card" id="rank-card" hidden>
-          <div id="rank-body"></div>
-        </div>
-
-        <!-- v0.6 item 3: the RATINGS view — the derived total order of the
-             visited pubs (best first), live during the crawl. Shown once at
-             least one comparison exists (before that it would just restate
-             "Previous stops"); in the done phase the done card carries it. -->
-        <div class="card" id="rank-view-card" hidden>
-          <h2>🍻 Night's order</h2>
-          <ol id="rank-view-list" class="rank-order"></ol>
-          <div class="hint" id="rank-view-hint"></div>
-        </div>
-
         <!-- v0.4.15 item 2: the crawl-complete STATS screen — shown only in
              the terminal 'done' phase, computed from the ACTUAL stay/leg log
              (js/journey.js), never from the planned dwells. Item 6 hangs the
@@ -278,6 +260,23 @@
           <h2>Skipped — not now</h2>
           <div id="skipped-list" class="chip-row"></div>
         </div>
+      </div>
+
+      <!-- ============ RANK ============ -->
+      <!-- v0.7.0 item 1: the always-available ranking tab — the night's order
+           as BANDS (js/rankinggraph.js): each block is a run of pubs about the
+           same rank; boundaries come only from LOCKED (strongly supported)
+           wins, pubs with no comparisons wait at the bottom. Tap a pub, then
+           a pub in an ADJACENT band, to answer "who did you prefer?" — the
+           comparison record itself is the unchanged js/ranking.js engine.
+           Reachable with an empty tour: nothing to rank → say so. -->
+      <div id="rank-view" hidden>
+        <div class="card" id="rank-bands-card">
+          <h2>🍻 Night's order</h2>
+          <div id="rank-bands"></div>
+          <div class="hint" id="rank-hint"></div>
+        </div>
+        <div class="card" id="rank-compare" hidden></div>
       </div>
     </section>
   </main>

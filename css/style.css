@@ -135,11 +135,30 @@ main {
 .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .row.spread { justify-content: space-between; }
 
-/* v0.6 item 2: the ranking prompt's answer buttons — three equal columns
-   that wrap on narrow screens (the two pub names get the room). */
+/* v0.7.0 item 1: the rank tab's head-to-head answer buttons — three equal
+   columns that wrap on narrow screens (the two pub names get the room). */
 .rank-choices .btn { flex: 1 1 0; min-width: 120px; }
 
-/* v0.6 item 3: the ratings view — the night's order as a ranked list. */
+/* v0.7.0 item 1: the RANK tab — stacked band blocks. Each block is a run of
+   pubs about the same rank (chips); boundaries come only from locked wins
+   (js/rankinggraph.js). .picked = the first pick of a head-to-head, .pair =
+   the pending pair; the unranked band waits muted at the bottom. */
+.rank-band { margin: 10px 0; }
+.rank-band-head {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  color: var(--muted);
+  margin-bottom: 5px;
+}
+.rank-band.unranked .rank-band-head { opacity: 0.75; }
+.rank-band.unranked .rank-pub { opacity: 0.55; }
+.rank-pub { border-radius: 999px; padding: 5px 11px; font-size: 13px; }
+.rank-pub.picked { border-color: var(--amber); color: var(--amber); }
+.rank-pub.pair { border-color: var(--blue); color: var(--blue); }
+
+/* v0.6 item 3: the ratings view — the night's order as a ranked list
+   (the done card still carries it; the Rank tab's bands replaced the live one). */
 .rank-order { margin: 6px 0; padding-left: 22px; }
 .rank-order li { padding: 2px 0; }
 

@@ -33,8 +33,9 @@ import {
 } from './oncrawl.js';
 import { journeyLog, crawlStats, travelledLegs, buildJourneyJson, buildJourneyGpx, resolveStop, rankedStops } from './journey.js';
 import {
-  recordComparison, nextPair, openRankSession, closeStaleRankSession, prefScore,
+  recordComparison, openRankSession, closeStaleRankSession, prefScore,
 } from './ranking.js';
+import { bands } from './rankinggraph.js'; // v0.7.0 item 1: the ranking graph layer (bands over the engine)
 import { launchConfetti } from './confetti.js';
 import { buildTourExport, parseTourImport, applyTourImport } from './tourfile.js';
 import {
@@ -64,6 +65,8 @@ let dinnerFormOpen = false; // planner: dinner card shows the picker even with n
 let solving = false;        // a Drive solve is in flight
 let matrixHint = null;      // visible "road times unavailable — using crow" hint
 let selectedPoiId = null;   // on-crawl: pub picked for the Location card
+let rankPick = null;        // v0.7.0 item 1: rank tab — the pub picked for a head-to-head
+let rankPair = null;        // v0.7.0 item 1: rank tab — the pending {a, b} awaiting an answer
 let crawlStartMinutes = nowMinutes(); // crawl start time (default: now, editable)
 let lastPlan = null;        // v0.4.2: the last Plan tour's report (transient):
                             // { droppedIds, reason, violation, feasible, fellBack } —
@@ -142,6 +145,7 @@ $('#radius-slider').addEventListener('input', (e) => {
 });
 $('#mode-planner').addEventListener('click', () => setMode('planner'));
 $('#mode-oncrawl').addEventListener('click', () => setMode('oncrawl'));
+$('#mode-rank').addEventListener('click', () => setMode('rank')); // v0.7.0 item 1: the always-available Rank tab
 $('#pub-search').addEventListener('input', (e) => {
   pubFilter = e.target.value;
   render();
@@ -441,6 +445,11 @@ function setMode(mode) {
   disarmEnd(); // v0.5 item f: switching views cancels a pending end-crawl arm
   pickStart = false;
   pickDinner = false;
+  rankPick = null; // v0.7.0 item 1: a half-done comparison does not survive a view switch
+  rankPair = null;
+  // v0.7.0 item 1: 'rank' is NOT gated on the tour — the Rank tab is reachable
+  // with an empty route (nothing to rank → it says so). Only On the crawl needs
+  // a route.
   if (mode === 'oncrawl' && state.routeIds.length === 0) {
     findMessage = '';
     render();
@@ -1029,29 +1038,42 @@ function onPanelClick(e) {
     case 'more-time':
       giveMoreTime(Number(el.dataset.min));
       break;
-    // v0.6 item 2: the alarm-time ranking prompt — one question at a time,
-    // current pub vs another VISITED pub. The answer persists immediately
-    // (the comparison record + the session's asked list); Skip closes the
-    // session for this stop. The crawl never blocks on either.
+    // v0.7.0 item 1: the rank tab's head-to-head. Tap a pub (rank-pick) → tap
+    // a pub in an ADJACENT band (or anyone while everything sits in ONE band —
+    // the bootstrap) → answer "who did you prefer?". The record goes through
+    // the UNCHANGED engine (recordComparison); the bands re-derive on render.
+    case 'rank-pick': {
+      if (rankPick === id) { rankPick = null; rankPair = null; render(); break; } // tap again: cancel
+      if (rankPick && !rankPair) {
+        // Second pick: an opponent for the first — must sit in an ADJACENT band
+        // (bands() over the visited set; one band total → anyone may be picked).
+        const bs = bands(state.comparisons, state.visitedIds);
+        const bi = bs.findIndex((b) => b.pubs.includes(rankPick));
+        const bj = bs.findIndex((b) => b.pubs.includes(id));
+        if (bs.length > 1 && !(bi >= 0 && bj >= 0 && Math.abs(bi - bj) === 1)) {
+          flashHint('Compare across a band boundary — pick a pub from the band above or below.');
+          break;
+        }
+        rankPair = { a: rankPick, b: id };
+        render();
+        break;
+      }
+      rankPick = id;
+      rankPair = null;
+      render();
+      break;
+    }
     case 'rank-answer': {
-      const s = state.rankSession;
-      if (!s || state.crawlPhase !== 'drinking' || !state.checkIn || state.checkIn.id !== s.stopId) break;
-      const otherId = el.dataset.id;
-      const win = el.dataset.win === 'b' ? 'b' : el.dataset.win === 'a' ? 'a' : 'tie';
-      if (recordComparison(state, s.stopId, otherId, win, Date.now())) {
-        s.pairs.push([s.stopId, otherId]);
+      if (!rankPair) break;
+      const win = el.dataset.win === 'a' || el.dataset.win === 'b' ? el.dataset.win : 'tie';
+      if (recordComparison(state, rankPair.a, rankPair.b, win, Date.now())) {
+        rankPick = null;
+        rankPair = null;
         save();
         render();
       }
       break;
     }
-    case 'rank-skip':
-      if (state.rankSession) {
-        state.rankSession.skipped = true;
-        save();
-        render();
-      }
-      break;
     // v0.4.15 item 6: the journey-log exports — the ACTUAL log (visited
     // stops in order with times/durations, js/journey.js) as JSON or GPX
     // 1.1. Blob + object URL download (vanilla); the buttons live on the
@@ -1490,14 +1512,18 @@ function doClearAll() {
 
 function render() {
   const planner = state.mode === 'planner';
+  const rank = state.mode === 'rank'; // v0.7.0 item 1: the third view
   // The area layer is cheap to rebuild and stays in sync with mode/draft state:
   // drag handles only exist while planning and not mid-draw.
   showArea(state.area, { editable: planner && !drawMode });
   $('#mode-planner').classList.toggle('active', planner);
-  $('#mode-oncrawl').classList.toggle('active', !planner);
+  $('#mode-oncrawl').classList.toggle('active', !planner && !rank);
+  $('#mode-rank').classList.toggle('active', rank);
   $('#planner-view').hidden = !planner;
-  $('#oncrawl-view').hidden = planner;
+  $('#oncrawl-view').hidden = planner || rank;
+  $('#rank-view').hidden = !rank;
   if (planner) renderPlanner();
+  else if (rank) renderRankView();
   else renderOncrawl();
 }
 
@@ -2182,14 +2208,12 @@ function renderOncrawl() {
 
   // v0.4.8: keep the crawl-settings controls in sync (never mid-typing).
   setInput($('#set-stayalarm'), String(state.crawlSettings.stayAlarmMin));
-  setInput($('#set-rankq'), String(state.crawlSettings.rankQuestions));
 
-  // v0.6 item 2: the ranking prompt — a session that outlived its stop (the
-  // user left, the crawl finished, the stay was un-visiting away) closes
-  // here; the prompt renders from the live session (renderRankCard below).
+  // v0.7.0 item 1: the ranking prompt card and the live ratings view are GONE —
+  // the Rank tab carries the night's order now (bands, js/rankinggraph.js).
+  // The (still alarm-opened) session is closed here when it outlives its stop;
+  // v0.7.0 item 3 retires the session mechanism altogether.
   closeStaleRankSession(state);
-  renderRankCard();
-  renderRankView();
 
   // v0.4.2: live dinner status — late / too early / on track, with the slack.
   renderDinnerStatus(vm);
@@ -2528,55 +2552,72 @@ function renderLocationBox(vm) {
     </div>`;
 }
 
-// v0.6 item 2: the ranking prompt card — visible while a rank session is
-// LIVE (opened at the stay alarm): one question at a time, the current pub
-// vs one other VISITED pub, two tappable names + "about the same", with the
-// question counter ("3 of 5"). The next question is the adaptive choice from
-// nextPair (binary insertion into the current total order — see js/ranking.js).
-// Hidden when: no session, session skipped for this stop, the stop changed,
-// the budget is spent, or nothing is left worth asking. Never blocks the
-// crawl — Skip and leaving the stop both stand it down.
-function renderRankCard() {
-  const card = $('#rank-card');
-  if (!card) return;
-  const s = state.rankSession;
-  const live = s && !s.skipped && state.crawlPhase === 'drinking'
-    && state.checkIn && state.checkIn.id === s.stopId && s.pairs.length < s.budget;
-  const pair = live ? nextPair(state.visitedIds || [], state.comparisons, s.stopId) : null;
-  if (!pair) { card.hidden = true; return; }
-  card.hidden = false;
-  const cur = resolveStop(state, s.stopId);
-  const other = resolveStop(state, pair.b);
-  $('#rank-body').innerHTML = `
-    <div class="row spread">
-      <strong>🍻 Time to leave — rank your night</strong>
-      <span class="hint">${s.pairs.length + 1} of ${s.budget}</span>
-    </div>
-    <div class="hint">At ${esc(cur.name)}: which did you prefer?</div>
-    <div class="row rank-choices">
-      <button class="btn" type="button" data-action="rank-answer" data-id="${esc(other.id)}" data-win="b" title="Prefer ${esc(other.name)}">🍺 ${esc(other.name)}</button>
-      <button class="btn ghost" type="button" data-action="rank-answer" data-win="tie" title="About the same">≈ Same</button>
-      <button class="btn" type="button" data-action="rank-answer" data-id="${esc(other.id)}" data-win="a" title="Prefer ${esc(cur.name)}">🍺 ${esc(cur.name)}</button>
-    </div>
-    <div class="row"><button class="btn tiny ghost" type="button" data-action="rank-skip">Skip — I just want to leave</button></div>`;
-}
-
-// v0.6 item 3: the RATINGS view during the crawl — the derived total order of
-// the visited pubs (best first), same derivation as the JSON export
-// (journey.rankedStops). Shown once at least one comparison exists; before
-// that it would just restate "Previous stops" (visit order, no signal). In the
-// done phase the done card carries the ranking instead (no duplication).
+// v0.7.0 item 1: the RANK tab — the night's order as BANDS (js/rankinggraph.js
+// bands(): consecutive runs of deriveOrder's total order that no LOCKED win
+// straddles; pubs with no comparisons wait, muted, in the trailing band). Tap
+// a pub → tap a pub in an ADJACENT band (or anyone, with a single band — the
+// bootstrap) → "who did you prefer?" — the answer goes through the UNCHANGED
+// comparison engine (recordComparison) and the bands re-derive live. The old
+// alarm prompt (#rank-card) and the live ratings card (#rank-view-card) are
+// replaced by this tab; the done card's night's order (rankedStops) is untouched.
 function renderRankView() {
-  const card = $('#rank-view-card');
-  if (!card) return;
-  const comps = state.comparisons || [];
-  const live = comps.length > 0 && state.crawlPhase !== 'done';
-  card.hidden = !live;
-  if (!live) return;
-  const ranked = rankedStops(state);
-  $('#rank-view-list').innerHTML = ranked.map((s) => `<li>${esc(s.name)}</li>`).join('');
-  $('#rank-view-hint').textContent =
-    `best first — from ${comps.length} comparison${comps.length === 1 ? '' : 's'}`;
+  const bs = bands(state.comparisons, state.visitedIds);
+  const wrap = $('#rank-bands');
+  const hint = $('#rank-hint');
+  // -- the pending head-to-head, when one is picked --
+  const cmp = $('#rank-compare');
+  if (rankPair) {
+    const A = resolveStop(state, rankPair.a);
+    const B = resolveStop(state, rankPair.b);
+    cmp.hidden = false;
+    cmp.innerHTML = `
+      <div class="sub-title">Does ${esc(A.name)} beat ${esc(B.name)}?</div>
+      <div class="row rank-choices">
+        <button class="btn" type="button" data-action="rank-answer" data-win="a" title="${esc(A.name)} beats ${esc(B.name)}">🍺 ${esc(A.name)}</button>
+        <button class="btn ghost" type="button" data-action="rank-answer" data-win="tie" title="About the same">≈ Same</button>
+        <button class="btn" type="button" data-action="rank-answer" data-win="b" title="${esc(B.name)} beats ${esc(A.name)}">🍺 ${esc(B.name)}</button>
+      </div>
+      <div class="hint">The answer records a comparison — the bands re-derive straight away.</div>`;
+  } else {
+    cmp.hidden = true;
+    cmp.innerHTML = '';
+  }
+  // -- nothing to rank (yet) --
+  if (!bs.length) {
+    wrap.innerHTML = '';
+    hint.textContent = 'Nothing to rank yet — start a crawl and check in at pubs; '
+      + 'the comparisons you make there build the night’s order here, any time.';
+    return;
+  }
+  // -- the bands, best first --
+  wrap.innerHTML = bs.map((band, i) => {
+    const label = band.unranked
+      ? 'Not compared yet'
+      : (i === 0 ? 'Band 1 · best' : `Band ${i + 1}`);
+    const rows = band.pubs.map((id) => {
+      const s = resolveStop(state, id);
+      const cls = rankPair && (rankPair.a === id || rankPair.b === id) ? ' pair'
+        : rankPick === id ? ' picked' : '';
+      return `<button class="btn tiny rank-pub${cls}" type="button" data-action="rank-pick" data-id="${esc(id)}">${esc(s.name)}</button>`;
+    }).join('');
+    return `<div class="rank-band${band.unranked ? ' unranked' : ''}">
+      <div class="rank-band-head">${esc(label)}</div>
+      <div class="chip-row">${rows}</div>
+    </div>`;
+  }).join('');
+  // -- the hint line --
+  const nComps = (state.comparisons || []).length;
+  if (bs.length === 1 && bs[0].pubs.length === 1) {
+    hint.textContent = 'One pub so far — check in at more pubs on the crawl to compare them.';
+  } else if (rankPick) {
+    const picked = resolveStop(state, rankPick);
+    hint.textContent = bs.length > 1
+      ? `Comparing ${picked.name} — tap a pub in the band above or below (tap it again to cancel).`
+      : `Comparing ${picked.name} — tap another pub to compare (tap it again to cancel).`;
+  } else {
+    hint.textContent = `${nComps} comparison${nComps === 1 ? '' : 's'} · best band first — `
+      + 'tap a pub, then a pub in an adjacent band, to ask who did you prefer.';
+  }
 }
 
 // v0.4.15 item 2: the crawl-complete STATS screen — shown ONLY in the
