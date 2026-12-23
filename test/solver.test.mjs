@@ -39,6 +39,7 @@ import {
   LOCK_MARGIN, pubStats, pairLocks, bands, winArrows,
 } from '../js/rankinggraph.js';
 import { buildTourExport, parseTourImport, applyTourImport, TOUR_SCHEMA } from '../js/tourfile.js';
+import { matchCandidate, nameScore, tokenizeName, MIN_SCORE } from '../js/placematch.js';
 import { readFileSync } from 'node:fs';
 
 let passed = 0;
@@ -3788,6 +3789,92 @@ ok('simulation: adaptive sessions build the hidden total order within a small bu
   }
   assert.deepStrictEqual(deriveOrder(st.visitedIds, st.comparisons), truth, 'exact total order from ≤3 questions per alarm');
   assert.ok(questions <= 11, 'question count ' + questions + ' — adaptive, not brute force');
+});
+
+console.log('placematch.js: v0.8.0 pub↔candidate matching (pure)');
+
+const CAND = (name, extra = {}) => ({ placeId: `pid-${name}`, name, ...extra });
+
+ok('placematch: normalisation — case, punctuation, "&"→and, standalone "the" dropped', () => {
+  assert.deepStrictEqual(tokenizeName('The Rose & Crown!'), ['rose', 'and', 'crown']);
+  assert.deepStrictEqual(tokenizeName('  THE FALCON  '), ['falcon']);
+  assert.deepStrictEqual(tokenizeName('Kelly\'s Arms'), ['kellys', 'arms'], 'apostrophes drop, both sides alike');
+  assert.deepStrictEqual(tokenizeName(null), [], 'null → no tokens');
+  assert.deepStrictEqual(tokenizeName('   '), []);
+  // "theme" keeps its "the" — only the STANDALONE token drops.
+  assert.deepStrictEqual(tokenizeName('The Theme Pub'), ['theme', 'pub']);
+});
+
+ok('placematch: exact match (case/punctuation-insensitive) scores 1 and wins', () => {
+  const pub = { id: 'p1', name: 'The Falcon' };
+  const cands = [CAND('falcon pub ltd'), CAND('THE FALCON')];
+  const m = matchCandidate(pub, true, cands);
+  assert.strictEqual(m, cands[1], 'the exact canonical match wins');
+  assert.strictEqual(nameScore('The Falcon', 'THE FALCON'), 1);
+});
+
+ok('placematch: fuzzy containment — "The Rose" matches "Rose & Crown" (the spec case)', () => {
+  const pub = { id: 'p1', name: 'The Rose' };
+  const cands = [CAND('Rose & Crown'), CAND('The King\'s Head')];
+  const m = matchCandidate(pub, true, cands);
+  assert.strictEqual(m, cands[0], 'the pub name is contained in the candidate name');
+  // "&" ≡ "and" — the same pub matches both spellings.
+  assert.ok(nameScore('The Rose', 'Rose & Crown') >= MIN_SCORE);
+  assert.ok(nameScore('The Rose', 'Rose and Crown') >= MIN_SCORE);
+  assert.strictEqual(nameScore('The Rose', 'Rose & Crown'), nameScore('The Rose', 'Rose and Crown'),
+    '& and "and" normalise alike');
+  // The classic variant: "The Old Bell" ⊆ "Old Bell Inn".
+  assert.ok(matchCandidate({ name: 'The Old Bell' }, true, [CAND('Old Bell Inn')]));
+});
+
+ok('placematch: wrong-town rejection — found=false rejects even a perfect name', () => {
+  const pub = { id: 'p1', name: 'The Rose' };
+  const cands = [CAND('The Rose', { rating: 4.9 })];
+  assert.strictEqual(matchCandidate(pub, false, cands), null,
+    'nothing within 2 km (the Worker\'s gate) → no match, whatever the name says');
+  // found undefined (older contract) → no gate, name matching proceeds.
+  assert.ok(matchCandidate(pub, undefined, cands), 'a missing found flag does not block a name match');
+});
+
+ok('placematch: null/garbage candidates and names → null, never a crash', () => {
+  assert.strictEqual(matchCandidate({ name: 'The Rose' }, true, []), null, 'empty list');
+  assert.strictEqual(matchCandidate({ name: 'The Rose' }, true, null), null, 'null list');
+  assert.strictEqual(matchCandidate({ name: 'The Rose' }, true, 'nope'), null, 'non-array');
+  const garbage = [null, undefined, 42, 'The Rose', { noName: 1 }, { name: null }, { name: '   ' }];
+  assert.strictEqual(matchCandidate({ name: 'The Rose' }, true, garbage), null, 'all-garbage list');
+  // A garbage entry sitting BEFORE the real match is skipped, not fatal.
+  const m = matchCandidate({ name: 'The Rose' }, true, [null, 7, CAND('The Rose')]);
+  assert.ok(m, 'the valid candidate after garbage still matches');
+  // A pub with no usable name never matches.
+  assert.strictEqual(matchCandidate({ name: null }, true, [CAND('The Rose')]), null);
+  assert.strictEqual(matchCandidate(null, true, [CAND('The Rose')]), null);
+});
+
+ok('placematch: below-threshold names → null (no confident match)', () => {
+  assert.strictEqual(matchCandidate({ name: 'The Rose' }, true, [CAND('Falcon Hotel')]), null);
+  // The blend case: one shared token + edit distance — "Red Lion" vs "Red Line
+  // Hotel" scores ≈0.375 (0.5·⅓ Jaccard + 0.5·~0.5 edit), under 0.55.
+  assert.strictEqual(matchCandidate({ name: 'The Red Lion' }, true, [CAND('Red Line Hotel')]), null);
+});
+
+ok('placematch: best-of — the strongest candidate wins over weaker ones', () => {
+  const pub = { name: 'The Falcon' };
+  const weak = CAND('Falcon & Dragon');
+  const strong = CAND('The Falcon');
+  const m = matchCandidate(pub, true, [weak, strong]);
+  assert.strictEqual(m, strong, 'the exact match beats the partial one');
+});
+
+ok('placematch: deterministic tie-break — equal scores keep the FIRST candidate, repeatable', () => {
+  const pub = { name: 'The Falcon' };
+  const first = CAND('The Falcon', { placeId: 'first' });
+  const second = CAND('The Falcon', { placeId: 'second' });
+  const cands = [first, second];
+  assert.strictEqual(matchCandidate(pub, true, cands), first, 'ties keep the Worker\'s order');
+  // Same input twice → same answer (no randomness, no clocks).
+  assert.strictEqual(matchCandidate(pub, true, cands), matchCandidate(pub, true, cands));
+  // Reversed order → the other one wins (order matters, deterministically).
+  assert.strictEqual(matchCandidate(pub, true, [second, first]), second);
 });
 
 console.log('\n' + passed + ' checks passed' + (process.exitCode ? ' (with failures)' : ''));
