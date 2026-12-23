@@ -33,7 +33,7 @@ import {
 } from './oncrawl.js';
 import { journeyLog, crawlStats, travelledLegs, buildJourneyJson, buildJourneyGpx, resolveStop, rankedStops } from './journey.js';
 import {
-  recordComparison, openRankSession, closeStaleRankSession, prefScore,
+  recordComparison, prefScore,
 } from './ranking.js';
 import { bands, bandEdges, confidence, pubStats } from './rankinggraph.js'; // v0.7.0: the ranking graph layer (bands + chart edges over the engine)
 import { launchConfetti } from './confetti.js';
@@ -291,15 +291,6 @@ $('#set-stayalarm').addEventListener('change', (e) => {
   render();
 });
 
-// v0.6 item 2: the per-alarm ranking-question budget N (default 5, range
-// 1..20) — same clamped-inline pattern as the stay alarm, right beside it.
-$('#set-rankq').addEventListener('change', (e) => {
-  const n = Number(e.target.value);
-  state.crawlSettings.rankQuestions = Number.isFinite(n) ? Math.min(20, Math.max(1, Math.round(n))) : 5;
-  save();
-  render();
-});
-
 // v0.4.15 item 7: tour import — file picker → parse + validate (version,
 // shape, pub references) → apply ONLY a fully-valid file, so a bad or
 // mismatched file is refused with a clear reason and NEVER corrupts state
@@ -402,16 +393,9 @@ setInterval(() => {
     el.classList.toggle('alarm', t.alarm);
     if (t.alarm && !prevStayAlarm) {
       beepAlarm(); // onset only, once per alarm
-      // v0.6 item 2: the ranking prompt hangs off the alarm onset — open the
-      // session (null when a prompt must NOT open: first stop with no other
-      // visited pub, a session already live, not drinking). The crawl never
-      // blocks on it: Skip or leaving the stop stands it down.
-      const s = openRankSession(state);
-      if (s) {
-        state.rankSession = s;
-        save();
-        render();
-      }
+      // v0.7.0 item 3: the v0.6 alarm-onset ranking prompt is retired — the
+      // Rank tab carries comparisons any time. The beep and the red pulse
+      // (the .alarm class above) stay: they ARE the stay alarm.
     }
     prevStayAlarm = t.alarm;
   } else {
@@ -1455,11 +1439,10 @@ function endCrawl() {
   state.crawlStartedAt = null; // v0.5 item b: the elapsed clock resets too
   state.crawlPhase = 'start'; // v0.4.10: ending the crawl resets the machine —
   // a new crawl begins at Start (Clear all resets it too).
-  // v0.6: this crawl's ranking comparisons + any live prompt go with it — the
-  // order was per-crawl. The CROSS-CRAWL preference memory (state.pubPrefs,
-  // item 4) survives: past nights keep informing future plans.
+  // v0.6: this crawl's ranking comparisons go with it — the order was
+  // per-crawl. The CROSS-CRAWL preference memory (state.pubPrefs, item 4)
+  // survives: past nights keep informing future plans.
   state.comparisons = [];
-  state.rankSession = null;
   selectedPoiId = null;
   markerKey = '';
   save();
@@ -2211,11 +2194,9 @@ function renderOncrawl() {
   // v0.4.8: keep the crawl-settings controls in sync (never mid-typing).
   setInput($('#set-stayalarm'), String(state.crawlSettings.stayAlarmMin));
 
-  // v0.7.0 item 1: the ranking prompt card and the live ratings view are GONE —
-  // the Rank tab carries the night's order now (bands, js/rankinggraph.js).
-  // The (still alarm-opened) session is closed here when it outlives its stop;
-  // v0.7.0 item 3 retires the session mechanism altogether.
-  closeStaleRankSession(state);
+  // v0.7.0 item 3: the ranking prompt card and the live ratings view are GONE —
+  // the Rank tab carries the night's order now (bands + chart,
+  // js/rankinggraph.js), and the alarm session mechanism is retired with them.
 
   // v0.4.2: live dinner status — late / too early / on track, with the slack.
   renderDinnerStatus(vm);

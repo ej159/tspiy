@@ -34,7 +34,6 @@ import { pubPopupHtml } from '../js/map.js'; // pure popup builder — node-safe
 import { resolveStop, journeyLog, crawlStats, travelledLegs, buildJourneyJson, buildJourneyGpx, rankedStops } from '../js/journey.js';
 import {
   pairKey, validComparison, recordComparison, deriveOrder, nextPair, prefScore,
-  openRankSession, closeStaleRankSession,
 } from '../js/ranking.js';
 import {
   LOCK_MARGIN, pubStats, confidence, pairLocks, bands, bandEdges,
@@ -853,8 +852,8 @@ ok('v0.4.8 migration: stay fields and crawl settings default sanely', () => {
   assert.deepStrictEqual(out.visitLog, []);
   assert.strictEqual(out.checkIn, null);
   assert.strictEqual(out.travelDue, null);
-  assert.deepStrictEqual(out.crawlSettings, { stayAlarmMin: 5, rankQuestions: 5 },
-    'defaults: 5 min alarm — dwellMin retired in v0.4.9, autoCheckin retired in v0.4.11, rankQuestions added in v0.6');
+  assert.deepStrictEqual(out.crawlSettings, { stayAlarmMin: 5 },
+    'defaults: 5 min alarm — dwellMin retired in v0.4.9, autoCheckin retired in v0.4.11, rankQuestions retired in v0.7.0');
   assert.strictEqual(out.dwellPerStop, 20, 'v0.4.9: per-stop dwell defaults to 20 (top level)');
   const bad = migratePersisted({
     routeIds: ['a'],
@@ -883,8 +882,8 @@ ok('v0.4.11 migration: position fields stripped, solver defaults to tsp (a saved
   assert.strictEqual(out.position, undefined, 'position is gone');
   assert.strictEqual(out.positionError, undefined);
   assert.strictEqual(out.manualPos, undefined);
-  assert.deepStrictEqual(out.crawlSettings, { stayAlarmMin: 7, rankQuestions: 5 },
-    'autoCheckin stripped with GPS, the stay alarm survives, rankQuestions defaults in v0.6');
+  assert.deepStrictEqual(out.crawlSettings, { stayAlarmMin: 7 },
+    'autoCheckin stripped with GPS, the stay alarm survives, rankQuestions retired in v0.7.0');
   assert.strictEqual(out.solver, 'tsp', 'the full-tour planner is the default');
   assert.strictEqual(migratePersisted({ solver: 'op' }).solver, 'op', 'a saved OP choice survives');
   assert.strictEqual(migratePersisted({ solver: 'banana' }).solver, 'tsp', 'garbage → default');
@@ -899,7 +898,6 @@ ok('clear all: the start and the crawl progress go with it (v0.4.8 item 1)', () 
   assert.ok(state.startPoint, 'start set');
   assert.strictEqual(state.visitLog.length, 1, 'a stay logged');
   state.comparisons = [{ a: 'a', b: 'b', win: 'a', at: 1 }]; // v0.6
-  state.rankSession = { stopId: 'a', budget: 5, pairs: [] };
   state.pubPrefs = { a: { w: 1, l: 0, t: 0 } };
   clearAll();
   assert.strictEqual(state.startPoint, null, 'the start is gone after clear all');
@@ -912,36 +910,38 @@ ok('clear all: the start and the crawl progress go with it (v0.4.8 item 1)', () 
   // preference memory survives, like crawlSettings (past nights keep informing
   // future plans).
   assert.deepStrictEqual(state.comparisons, [], 'comparisons are per-crawl');
-  assert.strictEqual(state.rankSession, null, 'the live prompt goes too');
   assert.deepStrictEqual(state.pubPrefs, { a: { w: 1, l: 0, t: 0 } }, 'pubPrefs survive');
 });
 
-ok('v0.6 migration: ranking record defaults, garbage drops, session validated', () => {
+ok('v0.6 migration: ranking record defaults, garbage drops', () => {
   // Old saves have nothing → defaults.
   const out = migratePersisted({ routeIds: ['a'] });
   assert.deepStrictEqual(out.comparisons, []);
-  assert.strictEqual(out.rankSession, null);
-  assert.strictEqual(out.crawlSettings.rankQuestions, 5, 'default N');
   // Garbage comparisons drop; well-formed ones survive.
   const junk = migratePersisted({
     comparisons: [null, 'x', { a: 'a', b: 'a', win: 'a' }, { a: 'a', b: 'b', win: 'zzz' },
       { a: 'a', b: 'b', win: 'tie' }, { a: 'a', b: 'b', win: 'a', at: 5 }],
   });
   assert.strictEqual(junk.comparisons.length, 2, 'only the two well-formed records survive');
-  // rankSession: validated shape, or null.
-  const s = migratePersisted({
-    rankSession: { stopId: 'a', budget: 99, pairs: [['a', 'b'], ['x'], null, ['c', 'd']], skipped: true },
-  }).rankSession;
-  assert.deepStrictEqual(s, { stopId: 'a', budget: 20, pairs: [['a', 'b'], ['c', 'd']], skipped: true },
-    'budget clamped, malformed pairs dropped, the skip flag kept');
-  assert.strictEqual(migratePersisted({ rankSession: { stopId: '', budget: 5, pairs: [] } }).rankSession, null,
-    'empty stopId → null');
-  assert.strictEqual(migratePersisted({ rankSession: 'live' }).rankSession, null, 'garbage → null');
-  // rankQuestions: validated 1..20, default 5.
-  assert.strictEqual(migratePersisted({ crawlSettings: { rankQuestions: 9 } }).crawlSettings.rankQuestions, 9);
-  assert.strictEqual(migratePersisted({ crawlSettings: { rankQuestions: 0 } }).crawlSettings.rankQuestions, 5,
-    'out of range → default (the UI clamps; the migration does not invent)');
-  assert.strictEqual(migratePersisted({ crawlSettings: { rankQuestions: 'x' } }).crawlSettings.rankQuestions, 5);
+});
+
+ok('v0.7.0 migration: the retired prompt state is cleaned, the ranking record survives', () => {
+  const out = migratePersisted({
+    routeIds: ['a'],
+    rankSession: { stopId: 'a', budget: 5, pairs: [['a', 'b']] }, // v0.6 prompt state
+    crawlSettings: { stayAlarmMin: 6, rankQuestions: 9 },          // retired N-setting
+    comparisons: [{ a: 'a', b: 'b', win: 'a', at: 1 }],
+    pubPrefs: { a: { w: 1, l: 0, t: 0 } },
+  });
+  assert.strictEqual(out.rankSession, undefined, 'the retired prompt state is gone');
+  assert.strictEqual(out.crawlSettings.rankQuestions, undefined, 'the retired setting is gone');
+  assert.strictEqual(out.crawlSettings.stayAlarmMin, 6, 'the live setting survives');
+  assert.deepStrictEqual(out.comparisons, [{ a: 'a', b: 'b', win: 'a', at: 1 }],
+    'comparisons survive the retirement');
+  assert.deepStrictEqual(out.pubPrefs, { a: { w: 1, l: 0, t: 0 } },
+    'pubPrefs survive the retirement');
+  // Garbage-rankSession saves clean up just the same.
+  assert.strictEqual(migratePersisted({ rankSession: 'live' }).rankSession, undefined);
 });
 
 ok('v0.6 migration: pubPrefs validated — garbage drops, pseudo-stop keys and zeros out', () => {
@@ -3712,7 +3712,7 @@ ok('simulation: adaptive sessions build the hidden total order within a small bu
   // comes out EXACT — 6 pubs in ≤ 11 questions instead of all 15 pairs.
   const truth = ['p1', 'p2', 'p3', 'p4', 'p5', 'p6'];
   const BUDGET = 3;
-  const st = { comparisons: [], pubPrefs: {}, visitedIds: [], crawlSettings: { rankQuestions: BUDGET } };
+  const st = { comparisons: [], pubPrefs: {}, visitedIds: [] };
   let questions = 0;
   for (const pub of truth) {
     st.visitedIds.push(pub);
@@ -3728,25 +3728,6 @@ ok('simulation: adaptive sessions build the hidden total order within a small bu
   }
   assert.deepStrictEqual(deriveOrder(st.visitedIds, st.comparisons), truth, 'exact total order from ≤3 questions per alarm');
   assert.ok(questions <= 11, 'question count ' + questions + ' — adaptive, not brute force');
-});
-
-ok('session: openRankSession gates on the alarm conditions; closeStaleRankSession follows the stop', () => {
-  const base = { crawlPhase: 'drinking', checkIn: { id: 'a', at: 1 }, visitedIds: ['a'], rankSession: null, crawlSettings: { rankQuestions: 5 } };
-  assert.strictEqual(openRankSession({ ...base, visitedIds: ['a'] }), null, 'first stop — no others, skip gracefully');
-  const s = openRankSession({ ...base, visitedIds: ['a', 'b'] });
-  assert.deepStrictEqual(s, { stopId: 'a', budget: 5, pairs: [] });
-  assert.strictEqual(openRankSession({ ...base, visitedIds: ['a', 'b'], rankSession: s }), null, 'one session at a time');
-  assert.strictEqual(openRankSession({ ...base, crawlPhase: 'travelling', checkIn: null, visitedIds: ['a', 'b'] }), null, 'not drinking');
-  assert.strictEqual(openRankSession({ ...base, visitedIds: ['a', 'b'], crawlSettings: { rankQuestions: 3 } }).budget, 3);
-  assert.strictEqual(openRankSession({ ...base, visitedIds: ['a', 'b'], crawlSettings: { rankQuestions: 99 } }).budget, 20, 'clamped');
-  assert.strictEqual(openRankSession({ ...base, visitedIds: ['a', 'b'], crawlSettings: { rankQuestions: 0 } }).budget, 1, 'clamped');
-  assert.strictEqual(openRankSession({ ...base, visitedIds: ['a', 'b'], crawlSettings: { rankQuestions: 'x' } }).budget, 5, 'garbage → default');
-  // stale-close: the stop changed / the crawl left Drinking
-  const live = { rankSession: { stopId: 'a', budget: 5, pairs: [] }, crawlPhase: 'drinking', checkIn: { id: 'a', at: 1 } };
-  assert.strictEqual(closeStaleRankSession(live), false, 'same stop — stands');
-  assert.strictEqual(closeStaleRankSession({ ...live, checkIn: { id: 'b', at: 2 } }), true, 'stop changed — closed');
-  assert.strictEqual(closeStaleRankSession({ ...live, crawlPhase: 'done', checkIn: null }), true, 'crawl finished — closed');
-  assert.strictEqual(closeStaleRankSession({ rankSession: null }), false, 'no session — no-op');
 });
 
 console.log('\n' + passed + ' checks passed' + (process.exitCode ? ' (with failures)' : ''));

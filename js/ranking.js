@@ -8,12 +8,13 @@
 // order breaks ties deterministically (see deriveOrder).
 //
 // ADAPTIVE SELECTION (nextPair): merge-insertion / binary-search style. The
-// current pub at the stay alarm is placed into the order of the already-visited
-// pubs by comparing it against the MIDPOINT of its candidate window — each
-// answer halves the window, so placing n pubs costs O(n log n) questions and
-// every question is maximally informative for the total order. Within the
-// per-alarm budget the caller stops when nextPair returns null (nothing left
-// worth asking) or the budget is spent.
+// pub being ranked is placed into the order of the already-compared pubs by
+// comparing it against the MIDPOINT of its candidate window — each answer
+// halves the window, so placing n pubs costs O(n log n) questions and every
+// question is maximally informative for the total order. A caller stops when
+// nextPair returns null (nothing left worth asking). v0.7.0: nextPair backs
+// the Rank tab's suggested pair (the v0.6 alarm session that used to call it
+// is retired — comparisons happen on the Rank tab, any time).
 //
 // DETERMINISM: the same comparisons always derive the same order. Tie-break
 // rule (deriveOrder): Kahn topological sort of the "beat" graph with priority
@@ -206,39 +207,4 @@ export function prefScore(rec) {
   const n = w + l + t;
   if (!n) return 0;
   return (w - l) / n;
-}
-
-// ---- the alarm session (v0.6 item 2) ----------------------------------------
-//
-// A session hangs off the stay alarm: when the alarm ONSET fires at a stop,
-// openRankSession hands back { stopId, budget, pairs } (or null when a prompt
-// must NOT open — not drinking, no open stay, no OTHER visited pub yet (the
-// first stop — skip gracefully), or a session already open). `budget` is the
-// configurable N (crawlSettings.rankQuestions, clamped 1..20); `pairs` lists
-// the pairs asked THIS session (progress; persisted — a reload mid-prompt
-// loses nothing). The prompt renders while the session is live; it closes
-// itself (closeStaleRankSession) when the stop changes or the crawl leaves
-// Drinking — the user can always just leave.
-
-export function openRankSession(state) {
-  if (state.crawlPhase !== 'drinking' || !state.checkIn) return null;
-  if (state.rankSession) return null;
-  const id = state.checkIn.id;
-  if (typeof id !== 'string' || !id) return null;
-  if (!(state.visitedIds || []).some((x) => x !== id)) return null; // first stop: nothing to compare
-  const n = Number(state.crawlSettings && state.crawlSettings.rankQuestions);
-  const budget = Number.isFinite(n) ? Math.min(20, Math.max(1, Math.round(n))) : 5;
-  return { stopId: id, budget, pairs: [] };
-}
-
-// Drop a session that no longer belongs to the crawl: the stop changed (the
-// user left — Hit the Road / Arrived elsewhere), the crawl ended (Finish!),
-// or the open stay was un-visiting away. Returns true when it closed. Pure
-// state mutation; called on every on-crawl render.
-export function closeStaleRankSession(state) {
-  const s = state.rankSession;
-  if (!s) return false;
-  if (state.crawlPhase === 'drinking' && state.checkIn && state.checkIn.id === s.stopId) return false;
-  state.rankSession = null;
-  return true;
 }
