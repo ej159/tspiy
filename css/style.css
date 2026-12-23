@@ -613,6 +613,26 @@ main {
 .attr { font-size: 11px; color: var(--muted); margin-top: 6px; }
 .attr a { color: var(--muted); text-decoration: underline; }
 
+/* v0.8.0: Google ratings badges (feature-gated — rendered only when a
+   Worker URL is set). Contrast on --card: amber 7.4:1, muted 5.6:1 (AA).
+   The credit (.attr in lists, .g-attr in popups) is plain text, translate
+   "no", never wrapped or localised (NOTES §5). */
+.g-slot { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 6px; }
+.g-stars { color: var(--amber); font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.g-count { color: var(--muted); font-size: 11px; }
+.g-closed {
+  color: var(--amber);
+  border: 1px solid var(--amber);
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.g-none { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.g-dash { color: var(--muted); font-size: 13px; }
+.popup-ratings { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.g-attr { font-size: 11px; color: var(--muted); }
+
 /* star toggles + indicators */
 .star-btn { padding: 2px 7px; font-size: 14px; line-height: 1.2; color: var(--muted); }
 .star-btn.on { color: var(--red); border-color: var(--red); }

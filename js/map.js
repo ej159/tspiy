@@ -213,7 +213,8 @@ function pubIcon(cls, label) {
 /**
  * Render pub markers.
  * opts: { starredIds:[], labels:Map<id,string>|null, visitedIds:[string]|null,
- *         dinnerId, startId, onClick(pub), onRoleAction(pub, role) }
+ *         dinnerId, startId, onClick(pub), onRoleAction(pub, role),
+ *         popupExtras(pub)→{nameHtml,ratingsHtml}|null, onPopupOpen(pub, el) }
  * v0.4.11 item 4 (supersedes v0.4.4's "no numbers" for route pubs): every pub
  * named by `labels` wears its number ('S' for stop 1, 2, 3, … for the rest);
  * visited pubs keep their number and DARKEN (`.visited`); non-route pubs stay
@@ -229,6 +230,7 @@ export function renderPois(pois, opts = {}) {
   const {
     starredIds = [], labels = null, visitedIds = null,
     dinnerId = null, startId = null, onClick, onRoleAction,
+    popupExtras = null, onPopupOpen = null, // v0.8.0: Google ratings (caller-gated)
   } = opts;
   const labelOf = labels instanceof Map ? labels : new Map(labels || []);
   const visited = visitedIds instanceof Set ? visitedIds : new Set(visitedIds || []);
@@ -254,8 +256,14 @@ export function renderPois(pois, opts = {}) {
         zIndexOffset: label ? 1000 : 0,
       });
     }
-    marker.bindPopup(pubPopupHtml(pub, { isStart, isDinner, isStarred: starred.has(pub.id) }));
+    // v0.8.0: popupExtras(pub) returns {nameHtml, ratingsHtml} when the Google
+    // ratings feature is on (null/undefined → the plain v0.4.x popup, zero
+    // change). onPopupOpen(pub, el) lets the caller lazily fetch + fill an
+    // open popup in place when its rating lands after the bind.
+    const extra = popupExtras ? (popupExtras(pub) || {}) : {};
+    marker.bindPopup(pubPopupHtml(pub, { isStart, isDinner, isStarred: starred.has(pub.id), ...extra }));
     bindRoleButtons(marker, pub, onRoleAction);
+    if (onPopupOpen) marker.on('popupopen', () => onPopupOpen(pub, marker.getPopup().getElement()));
     if (onClick) marker.on('click', () => onClick(pub));
     marker.addTo(layers.pois);
   }
@@ -267,12 +275,21 @@ export function renderPois(pois, opts = {}) {
  * ☆/★ must-visit star toggle. A pure string builder so tests can assert the
  * markup without Leaflet. A role the pub already holds shows active
  * (aria-pressed); tapping it clears the role (the star un-stars).
+ *
+ * v0.8.0 (Google ratings, caller-gated): `nameHtml` replaces the plain name
+ * with ready markup (a Google Maps link once a match lands; data-pubname lets
+ * an open popup refresh it in place). `ratingsHtml` (a string) adds the badge
+ * slot — empty until the fetch settles, filled in place on popupopen. Both
+ * absent (feature off) → the popup is byte-identical to before.
  */
-export function pubPopupHtml(pub, { isStart = false, isDinner = false, isStarred = false } = {}) {
+export function pubPopupHtml(pub, { isStart = false, isDinner = false, isStarred = false, nameHtml = null, ratingsHtml = null } = {}) {
   const label = pub.name || 'Unnamed ' + (pub.amenity || 'pub');
-  let html = `<strong>${escapeHtml(label)}</strong>`;
+  let html = `<strong${nameHtml ? ' data-pubname' : ''}>${nameHtml || escapeHtml(label)}</strong>`;
   if (pub.amenity) html += `<br><span class="popup-badge">${escapeHtml(pub.amenity)}</span>`;
   if (pub.openingHours) html += `<br><span class="popup-hours">${escapeHtml(pub.openingHours)}</span>`;
+  if (typeof ratingsHtml === 'string') {
+    html += `<br><span class="popup-ratings" data-gratings>${ratingsHtml}</span>`;
+  }
   const btn = (role, emoji, held, title) =>
     `<button type="button" class="popup-role-btn${held ? ' is-active' : ''}" data-role="${role}"` +
     ` title="${title}" aria-label="${title}" aria-pressed="${held}">${emoji}</button>`;

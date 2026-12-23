@@ -36,6 +36,7 @@ import {
   recordComparison, undoComparison, deriveOrder, nextPair, pairKey, validComparison, prefScore,
 } from './ranking.js';
 import { bands, winArrows, pubStats } from './rankinggraph.js'; // v0.7.0: the ranking graph layer (bands + win arrows over the engine)
+import { ensureRatings, ratingsEntry } from './placeratings.js'; // v0.8.0: Google ratings — session cache + lazy fetch
 import { launchConfetti } from './confetti.js';
 import { buildTourExport, parseTourImport, applyTourImport } from './tourfile.js';
 import {
@@ -1629,6 +1630,10 @@ function renderPlanner() {
       dinnerId,
       startId,
       onRoleAction: popupRoleAction,
+      // v0.8.0: Google ratings — both hooks self-gate on the Worker URL;
+      // with the feature off the popup is byte-identical to pre-v0.8.0.
+      popupExtras: popupExtrasFor,
+      onPopupOpen: popupRatingsOpened,
       onClick: (pub) => {
         // Marker click toggles CANDIDACY (v0.4.2 OP planner): tap a candidate
         // to exclude it from the next Plan tour, tap an excluded pub to
@@ -1812,6 +1817,122 @@ function renderPlanReport() {
   el.hidden = !html;
 }
 
+// ---- Google ratings (v0.8.0 item 4) -----------------------------------------
+// Feature gate: state.ratingsWorkerUrl. EMPTY = fully off — every helper below
+// returns plain/nothing, no fetch is ever kicked, and the popups stay
+// byte-identical to pre-v0.8.0. Settled entries come from js/placeratings.js
+// (session cache); the badge itself is display-only (a closed pub is TOLD,
+// never auto-excluded — spec).
+
+let ratingsRenderPending = false;
+// Coalesce settle-triggered re-renders (many pubs can settle in one burst).
+function scheduleRatingsRender() {
+  if (ratingsRenderPending) return;
+  ratingsRenderPending = true;
+  setTimeout(() => { ratingsRenderPending = false; render(); }, 0);
+}
+
+// Lazy per-pub fetch — called when a row/popup renders without a settled
+// entry. ONE request per pub (placeratings dedupes); on settle the matched
+// placeId rides onto the pub (persisted — placeIds are TOS-exempt) and the
+// view re-renders. Never rejects (failures are cached entries, shown as a dash).
+function ensureRatingsRendered(pub) {
+  const url = state.ratingsWorkerUrl;
+  if (!url) return Promise.resolve(null);
+  return ensureRatings(pub, url).then((entry) => {
+    if (entry && entry.status === 'match' && entry.match.placeId) {
+      const p = pubById(pub.id);
+      if (p && !p.placeId) { p.placeId = entry.match.placeId; save(); }
+    }
+    scheduleRatingsRender();
+    return entry;
+  });
+}
+
+// A row's ratings entry — settled badge, or kick the lazy fetch (deduped).
+// Feature off → null, nothing kicks.
+function rowRatings(pub) {
+  const entry = ratingsEntry(pub.id);
+  if (!entry && state.ratingsWorkerUrl) ensureRatingsRendered(pub);
+  return entry;
+}
+
+// The settled badge: ★ rating (count), closed badge, "not found", or a muted
+// dash (infra failure — NOT "not found"). '' while nothing is known yet.
+function ratingsBadge(entry) {
+  if (!entry) return '';
+  if (entry.status === 'error') {
+    return '<span class="g-dash" title="Ratings lookup failed — no retry this session">—</span>';
+  }
+  if (entry.status === 'notFound') return '<span class="g-none">not found</span>';
+  const m = entry.match;
+  if (!m) return '';
+  let h = '';
+  if (m.rating != null) {
+    h += `<span class="g-stars" title="Google rating">★ ${Number(m.rating).toFixed(1)}`;
+    if (m.userRatingsTotal != null) {
+      h += ` <span class="g-count">(${Number(m.userRatingsTotal).toLocaleString()})</span>`;
+    }
+    h += '</span>';
+  }
+  // businessStatus: match case-insensitively on the substring (NOTES §3 —
+  // wording may change; missing/unknown = assume open). DISPLAY ONLY.
+  if (typeof m.businessStatus === 'string'
+      && m.businessStatus.toUpperCase().includes('CLOSED_PERMANENTLY')) {
+    h += '<span class="g-closed" title="Reported permanently closed on Google Maps — kept in the tour, your call">Permanently closed</span>';
+  }
+  return h;
+}
+
+// The pub's name as inner HTML — a Google Maps link when a confident match
+// carries an http(s) mapsUrl (spec item 2), else plain escaped text. mapsUrl
+// comes from the Worker (trust boundary): only http(s) URLs become hrefs.
+function nameInner(pub, entry, fallback) {
+  const name = esc(pub.name || fallback);
+  const m = entry && entry.status === 'match' ? entry.match : null;
+  const url = m && typeof m.mapsUrl === 'string' ? m.mapsUrl : null;
+  if (!url || !/^https?:\/\//i.test(url)) return name;
+  return `<a href="${esc(url)}" target="_blank" rel="noopener" title="Open this pub in Google Maps">${name}</a>`;
+}
+
+// The popup's ratings block: badge + the per-popup "Google Maps" credit
+// (shown only when a match renders — Google content on display; NOTES §5:
+// one credit per visual container that shows ratings).
+function popupRatingsInner(entry) {
+  const attr = entry && entry.status === 'match'
+    ? '<span class="g-attr" translate="no">Google Maps</span>'
+    : '';
+  return ratingsBadge(entry) + attr;
+}
+
+// renderPois hook: the popup's extras for a pub — null when the feature is
+// off (the plain popup, zero DOM change). Bind-time only: a pending entry
+// renders an empty slot that popupopen fills in place.
+function popupExtrasFor(pub) {
+  if (!state.ratingsWorkerUrl) return null;
+  const entry = ratingsEntry(pub.id);
+  return {
+    nameHtml: nameInner(pub, entry, `Unnamed ${pub.amenity || 'pub'}`),
+    ratingsHtml: popupRatingsInner(entry),
+  };
+}
+
+// renderPois hook: a popup opened without a settled rating kicks the lazy
+// fetch and fills its badge + name link IN PLACE when the entry lands (the
+// bind-time HTML predates the match). Cached entries refresh immediately.
+function popupRatingsOpened(pub, el) {
+  if (!state.ratingsWorkerUrl || !el) return;
+  const refresh = () => {
+    const entry = ratingsEntry(pub.id);
+    const slot = el.querySelector('[data-gratings]');
+    if (slot) slot.innerHTML = popupRatingsInner(entry);
+    const nameEl = el.querySelector('[data-pubname]');
+    if (nameEl) nameEl.innerHTML = nameInner(pub, entry, `Unnamed ${pub.amenity || 'pub'}`);
+  };
+  if (ratingsEntry(pub.id)) { refresh(); return; }
+  ensureRatingsRendered(pub).then(refresh);
+}
+
 function renderRouteSummary(route) {
   const el = $('#route-summary');
   if (route.length === 0) {
@@ -1844,16 +1965,22 @@ function renderRouteList(route) {
   // must-visit (mandatory in every plan). S and F are the SAME point (the
   // depot): the circuit starts and ends there, so both endpoints appear in
   // the list — pubs keep the stop numbering (1..n), S/F are the endpoints.
+  // v0.8.0: Google ratings — feature-gated (workerUrl ''); rows with a
+  // settled entry show the badge, a pending one kicks the lazy fetch.
+  const ratingsOn = !!state.ratingsWorkerUrl;
   const start = startNode();
   let html = '';
   if (start) {
     const startPub = startPoiId() ? pubById(startPoiId()) : null;
+    const sEntry = startPub && ratingsOn ? rowRatings(startPub) : null;
     const sName = startPub
-      ? esc(startPub.name || 'Unnamed pub')
+      ? nameInner(startPub, sEntry, 'Unnamed pub')
       : 'Your start point';
+    const sBadge = ratingsBadge(sEntry);
     html += `<div class="route-row route-endpoint">
       <span class="route-num endpoint-s">S</span>
       <span class="route-name">${sName}</span>
+      ${sBadge ? `<span class="g-slot">${sBadge}</span>` : ''}
       <span class="route-leg hint">start &amp; finish — same point</span>
     </div>`;
   }
@@ -1864,12 +1991,15 @@ function renderRouteList(route) {
     // estimate (legStats; the card's summary line above quotes the basis).
     const leg = prev ? formatDistance(legStats(prev, pub, prev).km, state.units) : '';
     prev = pub;
-    const name = esc(pub.name || `Unnamed ${pub.amenity || 'pub'}`);
+    const entry = ratingsOn ? rowRatings(pub) : null;
+    const name = nameInner(pub, entry, `Unnamed ${pub.amenity || 'pub'}`);
+    const badge = ratingsBadge(entry);
     const starred = isStarred(pub.id);
     return `<div class="route-row">
       <span class="route-num">${i + 1}</span>
       ${starBtn(pub)}
       <span class="route-name">${name}</span>
+      ${badge ? `<span class="g-slot">${badge}</span>` : ''}
       <span class="route-leg">${leg}</span>
       <span class="route-btns">
         <button class="btn tiny" type="button" data-action="remove-pub" data-id="${esc(pub.id)}" ${starred ? 'disabled title="Un-star to remove"' : 'title="Exclude — stays a candidate in the dropdown"'} aria-label="Exclude from the tour">✕</button>
@@ -1886,6 +2016,9 @@ function renderRouteList(route) {
       <span class="route-leg">${backLeg}</span>
     </div>`;
   }
+  // v0.8.0: one "Google Maps" credit per list showing ratings (NOTES §5 —
+  // text only, translate="no", never wrapped or localised).
+  if (ratingsOn) html += '<div class="attr" translate="no">Google Maps</div>';
   el.innerHTML = html;
 }
 
@@ -2290,14 +2423,22 @@ function renderOncrawl() {
     altWrap.hidden = false;
     $('#alt-list').innerHTML = vm.alternatives.map((a) => {
       const leg = vm.here ? legStats(vm.here, a.pub, vm.here) : null;
+      // v0.8.0: Google ratings — feature-gated; pending entries kick the
+      // lazy fetch (settled ones render straight from the session cache).
+      const entry = state.ratingsWorkerUrl ? rowRatings(a.pub) : null;
+      const name = nameInner(a.pub, entry, 'Unnamed pub');
+      const badge = ratingsBadge(entry);
       return `
       <div class="alt-row">
         ${starBtn(a.pub)}
-        <span class="alt-name">${esc(a.pub.name || 'Unnamed pub')}</span>
+        <span class="alt-name">${name}</span>
+        ${badge ? `<span class="g-slot">${badge}</span>` : ''}
         ${leg ? `<span class="alt-meta">${formatDistance(leg.km, state.units)} · ${formatTime(leg.min)} ${leg.mode === 'drive' ? 'drive' : 'walk'}</span>` : ''}
         <button class="btn tiny" type="button" data-action="force-next" data-id="${esc(a.pub.id)}">Go next</button>
       </div>`;
-    }).join('');
+    }).join('')
+      // v0.8.0: one credit per list showing ratings (NOTES §5).
+      + (state.ratingsWorkerUrl ? '<div class="attr" translate="no">Google Maps</div>' : '');
   }
 
   // "Route from here" dropdown: tap a name to make that pub the selected
@@ -2371,6 +2512,9 @@ function renderOncrawl() {
       dinnerId,
       startId,
       onRoleAction: popupRoleAction,
+      // v0.8.0: Google ratings — both hooks self-gate on the Worker URL.
+      popupExtras: popupExtrasFor,
+      onPopupOpen: popupRatingsOpened,
       onClick: (pub) => {
         selectedPoiId = pub.id; // show it in the (blue) Selected Location box
         render();

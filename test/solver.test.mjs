@@ -1536,6 +1536,33 @@ ok('popup star button reflects the starred state', () => {
   assert.ok(starBtn.includes('Unstar'), 'held star → the button un-stars');
 });
 
+ok('popup markup: feature off → byte-identical, no ratings slots', () => {
+  const html = pubPopupHtml(POPUP_PUB, {});
+  assert.ok(!html.includes('data-gratings'), 'no ratings slot when the feature is off');
+  assert.ok(!html.includes('data-pubname'), 'the name stays plain');
+  assert.ok(html.includes('<strong>The Popup</strong>'), 'the plain name is escaped as before');
+});
+
+ok('popup markup: ratings slot + name link render when passed (v0.8.0)', () => {
+  const html = pubPopupHtml(POPUP_PUB, {
+    nameHtml: '<a href="https://maps.google.com/?cid=1" target="_blank" rel="noopener">The Popup</a>',
+    ratingsHtml: '<span class="g-stars">★ 4.3</span><span class="g-attr" translate="no">Google Maps</span>',
+  });
+  assert.match(html, /<strong data-pubname><a href="https:\/\/maps\.google\.com\/\?cid=1"/,
+    'the name becomes a Maps link, marked for in-place refresh');
+  assert.ok(html.includes('<span class="popup-ratings" data-gratings>'),
+    'the ratings slot is present and addressable');
+  assert.ok(html.includes('translate="no"'), 'the credit is never translated');
+  // The slot sits before the role buttons (name → ratings → buttons).
+  assert.ok(html.indexOf('data-gratings') < html.indexOf('popup-roles'));
+});
+
+ok('popup markup: an empty ratingsHtml still opens the slot (pending entry)', () => {
+  const html = pubPopupHtml(POPUP_PUB, { ratingsHtml: '' });
+  assert.ok(html.includes('data-gratings></span>'),
+    'the slot renders empty and popupopen fills it in place');
+});
+
 ok('popup star toggle == list star toggle; the star survives a role set after it', () => {
   clearAll();
   state.pois = [{ id: 'a', lat: 0, lng: 0 }, { id: 'b', lat: 1, lng: 1 }];
