@@ -33,10 +33,10 @@ import {
 import { pubPopupHtml } from '../js/map.js'; // pure popup builder — node-safe (no top-level Leaflet use)
 import { resolveStop, journeyLog, crawlStats, travelledLegs, buildJourneyJson, buildJourneyGpx, rankedStops } from '../js/journey.js';
 import {
-  pairKey, validComparison, recordComparison, deriveOrder, nextPair, prefScore,
+  pairKey, validComparison, recordComparison, undoComparison, deriveOrder, nextPair, prefScore,
 } from '../js/ranking.js';
 import {
-  LOCK_MARGIN, pubStats, confidence, pairLocks, bands, bandEdges,
+  LOCK_MARGIN, pubStats, pairLocks, bands, winArrows,
 } from '../js/rankinggraph.js';
 import { buildTourExport, parseTourImport, applyTourImport, TOUR_SCHEMA } from '../js/tourfile.js';
 import { readFileSync } from 'node:fs';
@@ -3425,6 +3425,61 @@ ok('recordComparison: validates, records, folds pubPrefs; pseudo-stops stay out 
   assert.ok(Number.isFinite(noTime.at) && noTime.at > 0, 'missing timestamp falls back to now');
 });
 
+ok('undoComparison — removes the last record and reverses its pubPrefs fold', () => {
+  const st = { comparisons: [], pubPrefs: {} };
+  recordComparison(st, 'a', 'b', 'a', 1);   // index 0: a beats b
+  recordComparison(st, 'c', 'd', 'tie', 2); // index 1: c–d tie
+  assert.strictEqual(undoComparison(st), true, 'the LAST record (the c–d tie) is removed');
+  assert.strictEqual(st.comparisons.length, 1);
+  assert.deepStrictEqual(st.comparisons[0], { a: 'a', b: 'b', win: 'a', at: 1 },
+    'the a–b win remains');
+  assert.deepStrictEqual(st.pubPrefs.a, { w: 1, l: 0, t: 0 }, "a's win is untouched");
+  assert.deepStrictEqual(st.pubPrefs.b, { w: 0, l: 1, t: 0 }, "b's loss is untouched");
+  assert.strictEqual(st.pubPrefs.c, undefined, "the undone tie's fold is reversed");
+  assert.strictEqual(st.pubPrefs.d, undefined);
+});
+
+ok('undoComparison — by index; out of range and empty are no-ops', () => {
+  const st = { comparisons: [], pubPrefs: {} };
+  recordComparison(st, 'a', 'b', 'a', 1);
+  recordComparison(st, 'a', 'b', 'a', 2); // a second win for a
+  assert.deepStrictEqual(st.pubPrefs.a, { w: 2, l: 0, t: 0 });
+  // Undo the FIRST record (index 0): a drops to one win, b to one loss.
+  assert.strictEqual(undoComparison(st, 0), true);
+  assert.deepStrictEqual(st.pubPrefs.a, { w: 1, l: 0, t: 0 }, "one of a's two wins reversed");
+  assert.deepStrictEqual(st.pubPrefs.b, { w: 0, l: 1, t: 0 });
+  assert.strictEqual(st.comparisons.length, 1);
+  assert.strictEqual(undoComparison(st, 5), false, 'index past the end');
+  assert.strictEqual(undoComparison(st, -5), false, 'index before the start');
+  assert.strictEqual(undoComparison({ comparisons: [], pubPrefs: {} }), false, 'nothing to undo');
+  assert.strictEqual(undoComparison(null), false, 'no state');
+});
+
+ok('undoComparison — cross-crawl pubPrefs entries survive (the fold is subtractive)', () => {
+  // pubPrefs is CROSS-CRAWL memory: an earlier crawl's entry must NOT be
+  // rebuilt away when this crawl's record is undone.
+  const st = { comparisons: [], pubPrefs: { z: { w: 3, l: 0, t: 0 } } };
+  recordComparison(st, 'a', 'b', 'a', 1);
+  assert.deepStrictEqual(st.pubPrefs.z, { w: 3, l: 0, t: 0 }, 'the old entry stands before the undo');
+  undoComparison(st);
+  assert.deepStrictEqual(st.pubPrefs.z, { w: 3, l: 0, t: 0 },
+    'the old entry SURVIVES — undo subtracts only its own record');
+  assert.strictEqual(st.pubPrefs.a, undefined);
+});
+
+ok('undoComparison — ties and pseudo-stop records undo cleanly', () => {
+  const st = { comparisons: [], pubPrefs: {} };
+  recordComparison(st, '@dinner', 'a', 'a', 1); // pseudo-stop beats a → a's loss folds
+  assert.deepStrictEqual(st.pubPrefs.a, { w: 0, l: 1, t: 0 });
+  assert.ok(!('@dinner' in st.pubPrefs), 'the pseudo-stop was never folded');
+  assert.strictEqual(undoComparison(st), true);
+  assert.strictEqual(st.pubPrefs.a, undefined, "a's loss reversed");
+  recordComparison(st, 'x', 'y', 'tie', 2); // a tie folds t on both sides
+  undoComparison(st);
+  assert.strictEqual(st.pubPrefs.x, undefined);
+  assert.strictEqual(st.pubPrefs.y, undefined);
+});
+
 ok('prefScore: net wins over comparisons, ties pull to neutral', () => {
   assert.strictEqual(prefScore(null), 0);
   assert.strictEqual(prefScore({}), 0);
@@ -3542,7 +3597,7 @@ ok('rankinggraph: pairLocks — margin ≥ LOCK_MARGIN locks; 1–0, 2–1 and t
   assert.strictEqual(ties.t, 2);
 });
 
-ok('rankinggraph: pubStats / confidence — per-pub records and the engine’s prefScore', () => {
+ok('rankinggraph: pubStats — per-pub records across every comparison', () => {
   const comps = [
     { a: 'a', b: 'b', win: 'a' }, { a: 'a', b: 'c', win: 'a' }, { a: 'b', b: 'c', win: 'tie' },
   ];
@@ -3550,9 +3605,6 @@ ok('rankinggraph: pubStats / confidence — per-pub records and the engine’s p
   assert.deepStrictEqual(pubStats(comps, 'b'), { w: 0, l: 1, t: 1 });
   assert.deepStrictEqual(pubStats(comps, 'z'), { w: 0, l: 0, t: 0 }, 'unknown pub → zeros');
   assert.deepStrictEqual(pubStats(null, ''), { w: 0, l: 0, t: 0 }, 'garbage id → zeros');
-  assert.strictEqual(confidence(comps, 'a'), 1);
-  assert.strictEqual(confidence(comps, 'b'), -0.5, '(0−1)/2');
-  assert.strictEqual(confidence(comps, 'z'), 0, 'no comparisons → neutral');
 });
 
 ok('rankinggraph: bands — empty everything → no bands', () => {
@@ -3645,65 +3697,64 @@ ok('rankinggraph: bands — contradictory locked answers (a cycle) stay determin
   assert.deepStrictEqual(flat, ['a', 'b'], 'a clean partition of both ids');
 });
 
-// ---- v0.7.0 item 2: the chart's edges (js/rankinggraph.js bandEdges) -------
-// Adjacent-band pairs only, winner-first records, no directionless edges.
+// ---- v0.7.0: the chart's arrows (js/rankinggraph.js winArrows) --------------
+// Confirmed design: EVERY win is an arrow between ANY two bands; a tie places
+// no arrow; a win that contradicts the consensus order (a later answer
+// overrode it, or a cycle-break loser) is flagged dashed.
 
-ok('rankinggraph: bandEdges — locked chains edge the adjacent bands, in order', () => {
-  assert.deepStrictEqual(bandEdges([], []), []);
-  assert.deepStrictEqual(bandEdges(null, null), []);
-  // One band has nothing adjacent — weak evidence draws no edges.
-  assert.deepStrictEqual(bandEdges([{ a: 'a', b: 'b', win: 'a' }], ['a', 'b']), []);
-  // a 2–0 b, b 2–0 c → bands [a],[b],[c]: the two boundary pairs.
-  const comps = [
-    { a: 'a', b: 'b', win: 'a' }, { a: 'b', b: 'a', win: 'b' },
-    { a: 'b', b: 'c', win: 'a' }, { a: 'c', b: 'b', win: 'b' },
-  ];
-  const edges = bandEdges(comps, ['a', 'b', 'c']);
-  assert.deepStrictEqual(
-    edges.map((e) => [e.a, e.b, e.from, e.to, e.winner, e.w, e.l, e.locked]),
-    [['a', 'b', 0, 1, 'a', 2, 0, true], ['b', 'c', 1, 2, 'b', 2, 0, true]],
-  );
+ok('rankinggraph: winArrows — empty and garbage in, no arrows out', () => {
+  assert.deepStrictEqual(winArrows([], []), []);
+  assert.deepStrictEqual(winArrows(null, null), []);
+  // A tie is the only record → no arrow (ties carry no direction).
+  assert.deepStrictEqual(winArrows([{ a: 'a', b: 'b', win: 'tie' }], ['a', 'b']), []);
 });
 
-ok('rankinggraph: bandEdges — same-band, two-apart and unranked pairs get no edge', () => {
-  // a 2–0 b locked → [a],[b,c]; b 1–0 c weak: b–c share a band → no edge.
-  // d never compared → the unranked band; no edge touches it.
-  const comps = [
-    { a: 'a', b: 'b', win: 'a' }, { a: 'a', b: 'b', win: 'a' },
-    { a: 'b', b: 'c', win: 'a' },
-  ];
-  assert.deepStrictEqual(bandEdges(comps, ['a', 'b', 'c', 'd']).map((e) => [e.a, e.b]),
-    [['a', 'b']], 'only the boundary pair');
-  // A 4-chain: neighbours edge; a–c / b–d (two bands apart) do not.
-  const chain = [
-    { a: 'a', b: 'b', win: 'a' }, { a: 'b', b: 'a', win: 'b' },
-    { a: 'b', b: 'c', win: 'a' }, { a: 'c', b: 'b', win: 'b' },
-    { a: 'c', b: 'd', win: 'a' }, { a: 'd', b: 'c', win: 'b' },
-  ];
-  assert.deepStrictEqual(bandEdges(chain, ['a', 'b', 'c', 'd']).map((e) => [e.a, e.b]),
-    [['a', 'b'], ['b', 'c'], ['c', 'd']]);
+ok('rankinggraph: winArrows — a single win is one solid arrow between the bands', () => {
+  const arrows = winArrows([{ a: 'a', b: 'b', win: 'a' }], ['a', 'b']);
+  assert.deepStrictEqual(arrows, [
+    { a: 'a', b: 'b', winner: 'a', from: 0, to: 0, dashed: false },
+  ], 'one band so far → from === to; the win agrees with the order → solid');
 });
 
-ok('rankinggraph: bandEdges — directionless pairs (even / all-tie) draw no edge', () => {
-  // Contradictory 2–2: the pair record is even → no winner → no direction.
-  const cycle = [
+ok('rankinggraph: winArrows — an overruled answer is dashed, the last one solid', () => {
+  // a beats b, then b beats a: the LAST answer wins the order, so the first
+  // record contradicts it (dashed) and the second agrees (solid).
+  const arrows = winArrows([
+    { a: 'a', b: 'b', win: 'a' }, { a: 'a', b: 'b', win: 'b' },
+  ], ['a', 'b']);
+  assert.deepStrictEqual(arrows, [
+    { a: 'a', b: 'b', winner: 'a', from: 0, to: 0, dashed: true },
+    { a: 'a', b: 'b', winner: 'b', from: 0, to: 0, dashed: false },
+  ]);
+});
+
+ok('rankinggraph: winArrows — a cycle-break loser is dashed, the rest solid', () => {
+  // a>b, b>c, c>a: a 3-cycle. deriveOrder appends by priority → [a,b,c];
+  // c>a contradicts it (a sits above c) → dashed; a>b and b>c agree.
+  const arrows = winArrows([
+    { a: 'a', b: 'b', win: 'a' }, { a: 'b', b: 'c', win: 'a' }, { a: 'c', b: 'a', win: 'a' },
+  ], ['a', 'b', 'c']);
+  assert.deepStrictEqual(arrows.map((x) => [x.winner, x.dashed]),
+    [['a', false], ['b', false], ['c', true]]);
+});
+
+ok('rankinggraph: winArrows — every win is an arrow, ANY two bands (not just adjacent)', () => {
+  // a 2–0 b and b 2–0 c lock the bands [a],[b],[c]; a 1–0 win of a over c then
+  // draws an arrow spanning TWO bands (0 → 2), and the chain stays consistent.
+  const arrows = winArrows([
     { a: 'a', b: 'b', win: 'a' }, { a: 'a', b: 'b', win: 'a' },
-    { a: 'b', b: 'a', win: 'a' }, { a: 'b', b: 'a', win: 'a' },
-  ];
-  assert.deepStrictEqual(bandEdges(cycle, ['a', 'b']), []);
-  // All ties: w = l = 0 → no winner; no lock → one band → no edges.
-  const ties = [{ a: 'a', b: 'b', win: 'tie' }, { a: 'a', b: 'b', win: 'tie' }];
-  assert.deepStrictEqual(bandEdges(ties, ['a', 'b']), []);
-  // Ties ride along on a locked edge's record but never decide it.
-  const mixed = [
-    { a: 'a', b: 'b', win: 'a' }, { a: 'a', b: 'b', win: 'a' },
-    { a: 'a', b: 'b', win: 'tie' },
-  ];
-  const edges = bandEdges(mixed, ['a', 'b']);
-  assert.strictEqual(edges.length, 1);
-  assert.strictEqual(edges[0].winner, 'a');
-  assert.strictEqual(edges[0].locked, true);
-  assert.strictEqual(edges[0].t, 1, 'the tie is counted on the edge record');
+    { a: 'b', b: 'c', win: 'a' }, { a: 'b', b: 'c', win: 'a' },
+    { a: 'a', b: 'c', win: 'a' },
+  ], ['a', 'b', 'c']);
+  assert.ok(arrows.some((x) => x.from === 0 && x.to === 2),
+    'the a-beats-c arrow spans two bands (0 → 2)');
+  assert.ok(arrows.every((x) => !x.dashed), 'a consistent chain draws nothing dashed');
+  assert.strictEqual(arrows.length, 5, 'one arrow per win record');
+});
+
+ok('rankinggraph: winArrows — a record naming a stranger to the universe draws no arrow', () => {
+  const arrows = winArrows([{ a: 'a', b: 'b', win: 'a' }], ['a']);
+  assert.deepStrictEqual(arrows, [], 'b is outside the universe → no arrow');
 });
 
 ok('simulation: adaptive sessions build the hidden total order within a small budget', () => {

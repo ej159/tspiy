@@ -19,7 +19,7 @@
 // 'unranked' band. Pseudo-stops (@dinner / @start) are ordinary ids here —
 // they rank in THIS crawl's order exactly like rankedStops does.
 
-import { deriveOrder, validComparison, pairKey, prefScore } from './ranking.js';
+import { deriveOrder, validComparison, pairKey } from './ranking.js';
 
 // Wins-minus-losses a pair needs before its result counts as LOCKED (strong
 // enough to define a band boundary). 2: a single 1–0 is not "consistently".
@@ -42,12 +42,6 @@ export function pubStats(comparisons, id) {
     }
   }
   return s;
-}
-
-// A pub's confidence in [-1, 1] — the engine's own prefScore over its record
-// (1 = won everything, −1 = lost everything, 0 = neutral / no comparisons).
-export function confidence(comparisons, id) {
-  return prefScore(pubStats(comparisons, id));
 }
 
 // Every compared pair, aggregated: { a, b, winner, w, l, t, locked }.
@@ -151,30 +145,47 @@ export function bands(comparisons, ids = null) {
   return out;
 }
 
-// The CHART's edges (v0.7.0 item 2): compared pairs whose pubs sit in
-// ADJACENT bands — the chart joins neighbours only (a long-range line would
-// cut across bands it does not explain). Same-band pairs and pairs two or
-// more bands apart get no edge. A tie-only pair (no winner — even wins or all
-// ties) gets no edge either: it carries no direction to draw. Output entries:
-// { a, b, winner, w, l, t, locked, from, to } — a/b as pairLocks sorts them,
-// from/to the ascending band indices. Label for the drawing: the winner-first
-// record — winner === a ? `${w}–${l}` : `${l}–${w}`. Deterministic.
-export function bandEdges(comparisons, ids = null) {
+// The CHART's arrows (v0.7.0, CONFIRMED design): EVERY win is an arrow between
+// the winner's and the loser's pubs — ANY two bands, not just adjacent ones (a
+// long arrow is fine; it explains the bands it spans). A TIE places NO arrow —
+// it carries no direction to draw. A win that CONTRADICTS the stronger
+// consensus — deriveOrder's total order places the loser ABOVE the winner (a
+// later answer overrode it, or it is a cycle-break loser) — is flagged
+// `dashed`; the renderer draws those dashed. Output: one entry per well-formed
+// WIN record, in record order — { a, b, winner, from, to, dashed }: a/b the
+// record's ids, winner the preferred id, from/to the winner's/loser's band
+// indices (equal when both sit in one band). Records naming a stranger to the
+// universe place no arrow. Deterministic.
+export function winArrows(comparisons, ids = null) {
   const bs = bands(comparisons, ids);
-  if (bs.length < 2) return [];
+  if (!bs.length) return [];
   const bandOf = new Map();
-  bs.forEach((b, i) => { for (const id of b.pubs) bandOf.set(id, i); });
+  const universe = [];
+  const seen = new Set();
+  bs.forEach((b, i) => {
+    for (const id of b.pubs) {
+      bandOf.set(id, i);
+      if (!seen.has(id)) { seen.add(id); universe.push(id); }
+    }
+  });
+  // The consensus order over the universe (deriveOrder: last answer wins,
+  // cycles broken deterministically). Unranked pubs ride along neutral; every
+  // arrow's winner and loser are ranked, so both always have a position.
+  const comps = (comparisons || []).filter(
+    (c) => validComparison(c) && seen.has(c.a) && seen.has(c.b));
+  const order = deriveOrder(universe, comps);
+  const pos = new Map(order.map((id, i) => [id, i]));
   const out = [];
-  for (const e of pairLocks(comparisons)) {
-    const ia = bandOf.get(e.a);
-    const ib = bandOf.get(e.b);
-    if (ia === undefined || ib === undefined) continue; // stranger to the universe
-    if (Math.abs(ia - ib) !== 1) continue;               // neighbours only
-    if (!e.winner) continue;                             // tie-only: no direction
-    out.push({
-      a: e.a, b: e.b, winner: e.winner, w: e.w, l: e.l, t: e.t,
-      locked: e.locked, from: Math.min(ia, ib), to: Math.max(ia, ib),
-    });
+  for (const c of comps) {
+    if (c.win === 'tie') continue; // a tie places no arrow
+    const winner = c.win === 'a' ? c.a : c.b;
+    const loser = c.win === 'a' ? c.b : c.a;
+    const from = bandOf.get(winner);
+    const to = bandOf.get(loser);
+    if (from === undefined || to === undefined) continue;
+    // Contradicts the consensus: the loser sits ABOVE the winner in the order.
+    const dashed = pos.get(loser) < pos.get(winner);
+    out.push({ a: c.a, b: c.b, winner, from, to, dashed });
   }
   return out;
 }

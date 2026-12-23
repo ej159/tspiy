@@ -39,6 +39,26 @@ export function validComparison(c) {
     && (c.win === 'a' || c.win === 'b' || c.win === 'tie');
 }
 
+// Apply one pub's w/l/t change to state.pubPrefs (dw/dl/dt are ADDED — undo
+// passes negatives). '@' pseudo-stops are skipped: they can never be future
+// candidates, their comparisons count for THIS crawl's order only. A pub whose
+// counts all reach zero is removed (records never leave zeros behind; an undo
+// that empties a pub cleans up after itself). SHARED by recordComparison (+)
+// and undoComparison (−) so the fold and its exact inverse can never diverge.
+function applyPrefs(state, id, dw, dl, dt) {
+  if (typeof id !== 'string' || !id || id.startsWith('@')) return;
+  if (!state.pubPrefs || typeof state.pubPrefs !== 'object') state.pubPrefs = {};
+  const p = state.pubPrefs[id];
+  const r = p && typeof p === 'object'
+    ? { w: Math.max(0, Number(p.w) || 0), l: Math.max(0, Number(p.l) || 0), t: Math.max(0, Number(p.t) || 0) }
+    : { w: 0, l: 0, t: 0 };
+  const w = r.w + dw;
+  const l = r.l + dl;
+  const t = r.t + dt;
+  if (w <= 0 && l <= 0 && t <= 0) delete state.pubPrefs[id];
+  else state.pubPrefs[id] = { w: Math.max(0, w), l: Math.max(0, l), t: Math.max(0, t) };
+}
+
 // Record one comparison into state.comparisons (persisted — a reload mid-
 // prompt loses nothing) AND fold it into the cross-crawl preference memory
 // state.pubPrefs (v0.6 item 4: pub id → {w,l,t} win/loss/tie counts that
@@ -54,18 +74,31 @@ export function recordComparison(state, aId, bId, win, now) {
   const rec = { a: aId, b: bId, win, at: Number.isFinite(now) ? now : Date.now() };
   state.comparisons.push(rec);
   if (!state.pubPrefs || typeof state.pubPrefs !== 'object') state.pubPrefs = {};
-  const fold = (id, dw, dl, dt) => {
-    if (id.startsWith('@')) return; // pseudo-stop: this crawl only
-    const p = state.pubPrefs[id];
-    const r = p && typeof p === 'object'
-      ? { w: Math.max(0, Number(p.w) || 0), l: Math.max(0, Number(p.l) || 0), t: Math.max(0, Number(p.t) || 0) }
-      : { w: 0, l: 0, t: 0 };
-    state.pubPrefs[id] = { w: r.w + dw, l: r.l + dl, t: r.t + dt };
-  };
-  if (win === 'a') { fold(aId, 1, 0, 0); fold(bId, 0, 1, 0); }
-  else if (win === 'b') { fold(aId, 0, 1, 0); fold(bId, 1, 0, 0); }
-  else { fold(aId, 0, 0, 1); fold(bId, 0, 0, 1); }
+  if (win === 'a') { applyPrefs(state, aId, 1, 0, 0); applyPrefs(state, bId, 0, 1, 0); }
+  else if (win === 'b') { applyPrefs(state, aId, 0, 1, 0); applyPrefs(state, bId, 1, 0, 0); }
+  else { applyPrefs(state, aId, 0, 0, 1); applyPrefs(state, bId, 0, 0, 1); }
   return rec;
+}
+
+// Undo the comparison at `index` (default -1 = the LAST one; a negative index
+// counts from the end). Splices the record out, then UNDOES its pubPrefs fold —
+// the exact net effect of recordComparison for that one record. The fold is
+// SUBTRACTIVE on purpose: pubPrefs is CROSS-CRAWL memory (earlier crawls'
+// comparisons keep their counts), so undo subtracts only this record's
+// contribution rather than rebuilding from the (per-crawl) comparisons list.
+// Returns true when a record was removed, false when the index was out of range
+// or there was nothing to undo. Pure state mutation, recordComparison's twin.
+export function undoComparison(state, index = -1) {
+  if (!state || !Array.isArray(state.comparisons)) return false;
+  const n = state.comparisons.length;
+  if (!n) return false;
+  const i = index < 0 ? n + index : index;
+  if (i < 0 || i >= n) return false;
+  const [rec] = state.comparisons.splice(i, 1);
+  if (rec.win === 'a') { applyPrefs(state, rec.a, -1, 0, 0); applyPrefs(state, rec.b, 0, -1, 0); }
+  else if (rec.win === 'b') { applyPrefs(state, rec.a, 0, -1, 0); applyPrefs(state, rec.b, -1, 0, 0); }
+  else { applyPrefs(state, rec.a, 0, 0, -1); applyPrefs(state, rec.b, 0, 0, -1); }
+  return true;
 }
 
 // The TOTAL ORDER over `ids` from the recorded comparisons — best first.
