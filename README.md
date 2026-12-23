@@ -14,6 +14,17 @@ re-solves behind your back, and visiting a stop never changes the drawn route.
 No build step: vanilla ES modules + [Leaflet 1.9.4](https://leafletjs.com/) from a
 pinned CDN. Installable as a PWA.
 
+## Google ratings (optional, v0.8.0)
+
+Star ratings, "permanently closed" badges and Google Maps links beside pubs —
+through YOUR OWN Cloudflare Worker (bring your own Google Places API key).
+Off by default: paste the Worker URL into **Plan pane → Google ratings ▾** to
+switch it on. Ratings are fetched live per session and never stored — only the
+matched place ID is kept (exportable with a tour). Deploy it per
+[proxy/setup-guide.md](proxy/setup-guide.md); the Worker source, the research
+notes behind it and a no-network self-check (`node proxy/selftest.mjs`) live
+in [proxy/](proxy/).
+
 ## v0.4.12: six bug fixes + in-place re-plan — no auto-plan after Find, undrop/star on dropped pubs, visit-invariant route line, one-reload shell updates
 
 - **Find no longer plans.** Find pubs fills the candidate pool and stops
