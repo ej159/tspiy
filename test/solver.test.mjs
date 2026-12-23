@@ -40,6 +40,7 @@ import {
 } from '../js/rankinggraph.js';
 import { buildTourExport, parseTourImport, applyTourImport, TOUR_SCHEMA } from '../js/tourfile.js';
 import { matchCandidate, nameScore, tokenizeName, MIN_SCORE } from '../js/placematch.js';
+import { abbrCode, codesForPubs } from '../js/abbr.js';
 import { ensureRatings, ratingsEntry, dropRatingsCache, resetRatingsStore } from '../js/placeratings.js';
 import { readFileSync } from 'node:fs';
 
@@ -4114,6 +4115,100 @@ await okAsync('placeratings: garbage sessionStorage entries are dropped on load 
   assert.strictEqual(ratingsEntry('node/4').status, 'error');
   delete globalThis.sessionStorage;
   resetRatingsStore();
+});
+
+console.log('abbr.js: v0.9.0 deterministic pub abbreviation codes (item 1)');
+
+ok('abbr: the standard — articles dropped, first two letters of the first two words', () => {
+  assert.strictEqual(abbrCode('The Dun Cow'), 'DuCo');
+  assert.strictEqual(abbrCode('Kings Arms'), 'KiAr');
+  assert.strictEqual(abbrCode('The Old Bell'), 'OlBe');
+  assert.strictEqual(abbrCode('A Kings Head'), 'KiHe'); // leading 'A' is an article too
+  assert.strictEqual(abbrCode('The Duck & Dog'), 'DuDo');
+});
+
+ok('abbr: one word → its first two letters', () => {
+  assert.strictEqual(abbrCode('Anchor'), 'An');
+  assert.strictEqual(abbrCode('Ol'), 'Ol');
+});
+
+ok('abbr: punctuation is a separator', () => {
+  assert.strictEqual(abbrCode("St. James's"), 'StJa'); // → [st, james, s]
+  assert.strictEqual(abbrCode('The Duck & Dog'), 'DuDo');
+});
+
+ok('abbr: zero clean words → the RAW name’s first letters; none → P+hash(id)', () => {
+  assert.strictEqual(abbrCode('The'), 'Th'); // article-only name
+  assert.strictEqual(abbrCode('A'), 'A');
+  assert.strictEqual(abbrCode('The A'), 'Th'); // all articles dropped → raw 'The A'
+  const c = abbrCode('!!!', 'node/42');
+  assert.match(c, /^P[a-z0-9]+$/, 'the id fallback is P + base36 digits');
+  assert.strictEqual(c, abbrCode('— ??', 'node/42'), 'the fallback derives from the ID, not the name');
+  assert.notStrictEqual(c, abbrCode('!!!', 'node/43'), 'different ids → different fallbacks');
+});
+
+ok('abbr ladder: v2 rescues the second pub on a shared v1 base', () => {
+  const m = codesForPubs([
+    { id: '1', name: 'Dunk Cow' },
+    { id: '2', name: 'The Dun Cow' },
+  ]);
+  // alphabetical by FULL name: 'dunk cow' < 'the dun cow' → Dunk Cow keeps v1
+  assert.strictEqual(m.get('1'), 'DuCo');
+  // The Dun Cow walks to v2: w1[0:2] + w2[1:3] = Du + Ow
+  assert.strictEqual(m.get('2'), 'DuOw');
+});
+
+ok('abbr ladder: v3 when v2 is unavailable (second word < 3 letters)', () => {
+  const m = codesForPubs([
+    { id: 'a', name: 'Dun Co' },
+    { id: 'b', name: 'Dunk Co' },
+  ]);
+  assert.strictEqual(m.get('a'), 'DuCo');
+  assert.strictEqual(m.get('b'), 'UnCo'); // v3 = w1[1:3] + w2[0:2]
+});
+
+ok('abbr ladder: v4 = v1 + alphabetical ordinal when v1–v3 are all taken', () => {
+  const m = codesForPubs([
+    { id: 'x', name: 'Dunk Co' },
+    { id: 'y', name: 'Dun Co' },
+    { id: 'z', name: 'Dunce Co' },
+  ]);
+  // alphabetical: 'Dun Co' < 'Dunce Co' < 'Dunk Co'
+  assert.strictEqual(m.get('y'), 'DuCo');  // first keeps the standard code
+  assert.strictEqual(m.get('z'), 'UnCo'); // second takes v3
+  assert.strictEqual(m.get('x'), 'DuCo3'); // third: v1–v3 taken → v1 + ordinal 3
+});
+
+ok('abbr: codes are order-independent, unique, and cover pseudo-stop names', () => {
+  const pubs = [
+    { id: '1', name: 'The Dun Cow' },
+    { id: '2', name: 'Dunk Cow' },
+    { id: '3', name: 'Kings Arms' },
+    { id: '4', name: 'The Kings Arms' }, // same v1 base as 3 → the ladder runs
+    { id: '5', name: 'Anchor' },
+    { id: '6', name: 'The Old Bell, est. 1899' },
+    { id: '7', name: '!!!' },
+    { id: '@dinner', name: 'Dinner (map point)' },
+    { id: '@start', name: 'Start' },
+  ];
+  const m1 = codesForPubs(pubs);
+  const m2 = codesForPubs([...pubs].reverse());
+  assert.deepStrictEqual([...m1.entries()].sort(), [...m2.entries()].sort(),
+    'the same map whatever the input order');
+  const codes = [...m1.values()];
+  assert.strictEqual(new Set(codes).size, codes.length, 'every code unique');
+  assert.strictEqual(m1.get('3'), 'KiAr'); // 'kings arms' sorts before 'the kings arms'
+  assert.strictEqual(m1.get('@start'), 'St');
+  assert.strictEqual(m1.get('@dinner'), 'DiMa');
+  assert.strictEqual(m1.get('6'), 'OlBe');
+  assert.match(m1.get('7'), /^P/);
+});
+
+ok('abbr: degenerate inputs — empty set, missing/non-string names', () => {
+  assert.strictEqual(codesForPubs([]).size, 0);
+  const m = codesForPubs([{ id: 'q', name: null }, { id: 'r' }]);
+  assert.match(m.get('q'), /^P/, 'a null name falls to the id fallback');
+  assert.match(m.get('r'), /^P/, 'a missing name falls to the id fallback');
 });
 
 console.log('\n' + passed + ' checks passed' + (process.exitCode ? ' (with failures)' : ''));

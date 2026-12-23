@@ -36,6 +36,7 @@ import {
   recordComparison, undoComparison, deriveOrder, nextPair, pairKey, validComparison, prefScore,
 } from './ranking.js';
 import { bands, winArrows, pubStats } from './rankinggraph.js'; // v0.7.0: the ranking graph layer (bands + win arrows over the engine)
+import { codesForPubs } from './abbr.js'; // v0.9.0: deterministic pub codes for the Rank tab's matrix axes + graph nodes
 import { ensureRatings, ratingsEntry } from './placeratings.js'; // v0.8.0: Google ratings — session cache + lazy fetch
 import { launchConfetti } from './confetti.js';
 import { buildTourExport, parseTourImport, applyTourImport } from './tourfile.js';
@@ -2763,13 +2764,15 @@ function rankPanelHtml(universe) {
     </div>`;
 }
 
-// v0.7.0: the comparison matrix — rows × columns are the universe's stops,
-// numbered (the stop-number axes). A cell is the LATEST comparison between the
-// two stops (re-answering REPLACES it): green = the row beat the column, red =
-// the column beat the row, grey = a tie, dark = never compared. The current
-// stop's axes are amber; the suggested pair (nextPair) carries a dashed outline.
-// Tap a cell → load that pair into A/B. ~28px cells, scrollable when wide.
-function rankMatrixHtml(universe) {
+// v0.7.0: the comparison matrix — rows × columns are the universe's stops.
+// v0.9.0 item 1: the axes show each stop's derived pub code (js/abbr.js)
+// instead of the stop number — the stop number + full name ride in the axis
+// title. A cell is the LATEST comparison between the two stops (re-answering
+// REPLACES it): green = the row beat the column, red = the column beat the
+// row, grey = a tie, dark = never compared. The current stop's axes are amber;
+// the suggested pair (nextPair) carries a dashed outline. Tap a cell → load
+// that pair into A/B. ~28px cells, scrollable when wide.
+function rankMatrixHtml(universe, codes) {
   const n = universe.length;
   const cur = state.checkIn && state.checkIn.id;
   const latest = new Map(); // pair key → the last record for that pair
@@ -2781,11 +2784,14 @@ function rankMatrixHtml(universe) {
   const sug = nextPair(universe, state.comparisons, curId);
   const sugKey = sug ? pairKey(sug.a, sug.b) : null;
   const name = (i) => resolveStop(state, universe[i]).name;
+  // v0.9.0 item 1: axis = the derived code; the title carries stop number + name.
+  const code = (i) => codes.get(universe[i]) || String(i + 1);
+  const axisTitle = (i) => esc(`Stop ${i + 1} · ${name(i)}`);
   let h = '<div class="rank-mx-scroll"><table class="rank-mx"><thead><tr><th class="rank-mx-corner"></th>';
-  for (let j = 0; j < n; j++) h += `<th class="rank-mx-num${universe[j] === cur ? ' cur' : ''}">${j + 1}</th>`;
+  for (let j = 0; j < n; j++) h += `<th class="rank-mx-num${universe[j] === cur ? ' cur' : ''}" title="${axisTitle(j)}">${esc(code(j))}</th>`;
   h += '</tr></thead><tbody>';
   for (let i = 0; i < n; i++) {
-    h += `<tr><th class="rank-mx-num${universe[i] === cur ? ' cur' : ''}">${i + 1}</th>`;
+    h += `<tr><th class="rank-mx-num${universe[i] === cur ? ' cur' : ''}" title="${axisTitle(i)}">${esc(code(i))}</th>`;
     for (let j = 0; j < n; j++) {
       if (i === j) { h += '<td class="rank-mx-cell dark"></td>'; continue; }
       const key = pairKey(universe[i], universe[j]);
@@ -2849,8 +2855,11 @@ function renderRankView() {
       + 'the comparisons you make there build the night’s order here, any time.';
     return;
   }
+  // v0.9.0 item 1: short derived codes for the matrix axes + graph nodes —
+  // recomputed per render from the universe's (id, name) pairs, never stored.
+  const codes = codesForPubs(universe.map((id) => ({ id, name: resolveStop(state, id).name })));
   $('#rank-ab').innerHTML = rankPanelHtml(universe);
-  $('#rank-matrix').innerHTML = rankMatrixHtml(universe);
+  $('#rank-matrix').innerHTML = rankMatrixHtml(universe, codes);
   $('#rank-list').innerHTML = rankListHtml(universe);
   // -- the hint --
   const nComps = (state.comparisons || []).length;
@@ -2864,7 +2873,7 @@ function renderRankView() {
     hint.textContent = `${nComps} comparison${nComps === 1 ? '' : 's'} · `
       + 'tap a matrix cell, a pub in the list, or a graph node to start comparing.';
   }
-  drawRankChart(bs, universe);
+  drawRankChart(bs, universe, codes);
 }
 
 // v0.7.0: the ranking GRAPH — hand-rolled SVG (no d3). One node per pub, x =
@@ -2874,8 +2883,10 @@ function renderRankView() {
 // draws nothing. No confidence layer (the spec dropped it). Tap a node → load it
 // into A/B; hover → the #rank-tip record. A fixed viewBox scales the graph to the
 // card width, so no resize re-render is needed. The pure data (bands/winArrows)
-// is unit-tested in Node — only the pixels live here.
-function drawRankChart(bs, universe) {
+// is unit-tested in Node — only the pixels live here. v0.9.0 item 1: each node
+// wears its derived pub code (js/abbr.js) beside the circle; the tooltip adds
+// the stop number to the full name.
+function drawRankChart(bs, universe, codes) {
   const card = $('#rank-chart-card');
   const wrap = $('#rank-chart-wrap');
   const tip = $('#rank-tip');
@@ -2942,18 +2953,23 @@ function drawRankChart(bs, universe) {
   bs.forEach((band, i) => {
     labels += `<text x="${bandX(i).toFixed(1)}" y="${H - 12}" text-anchor="middle" font-size="10" fill="${C_MUTED}">${esc(band.unranked ? 'not ranked' : `Band ${i + 1}`)}</text>`;
   });
-  // -- nodes on top (tap → load, hover → tooltip; the record rides in data-*) --
+  // -- nodes on top (tap → load, hover → tooltip; the record + stop number ride
+  // in data-*). v0.9.0 item 1: each node also wears its derived code (js/abbr.js)
+  // beside the circle — the full name stays in the tooltip. --
+  const stopNum = new Map(universe.map((id, i) => [id, i + 1]));
   let dots = '';
+  let codeLabels = '';
   for (const nd of nodes) {
-    dots += `<circle data-id="${esc(nd.id)}" data-name="${esc(nd.name)}" data-w="${nd.w}" data-l="${nd.l}" data-t="${nd.t}" `
+    dots += `<circle data-id="${esc(nd.id)}" data-name="${esc(nd.name)}" data-num="${stopNum.get(nd.id) || ''}" data-w="${nd.w}" data-l="${nd.l}" data-t="${nd.t}" `
       + `cx="${nd.x.toFixed(1)}" cy="${nd.y.toFixed(1)}" r="${nd.r}" fill="${nd.unranked ? C_MUTED : C_BLUE}" stroke="${C_CARD}" stroke-width="2"/>`;
+    codeLabels += `<text x="${(nd.x + nd.r + 3).toFixed(1)}" y="${(nd.y + 3.5).toFixed(1)}" font-size="9" fill="${C_MUTED}" aria-hidden="true" pointer-events="none">${esc(codes.get(nd.id) || '')}</text>`;
   }
   host.innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Ranking graph — pubs by band, every win an arrow">
     <defs>
       <marker id="ar-s" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="4" markerHeight="4" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="${C_GREEN}"/></marker>
       <marker id="ar-d" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="4" markerHeight="4" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="${C_MUTED}"/></marker>
     </defs>
-    ${arrows}${labels}${dots}
+    ${arrows}${labels}${dots}${codeLabels}
   </svg>`;
 }
 
@@ -2972,7 +2988,9 @@ function drawRankChart(bs, universe) {
     const rec = w + l + t === 0
       ? 'not compared yet'
       : `${w}W · ${l}L${t ? ` · ${t}T` : ''}`;
-    tip.innerHTML = `<strong>${esc(c.dataset.name)}</strong> · ${rec}`;
+    // v0.9.0 item 1: the tooltip carries the stop number next to the name.
+    const stop = c.dataset.num ? ` · stop ${esc(c.dataset.num)}` : '';
+    tip.innerHTML = `<strong>${esc(c.dataset.name)}</strong>${stop} · ${rec}`;
     tip.hidden = false;
     // Position over the node, in wrap-local pixels; flip below near the top.
     const wr = wrap.getBoundingClientRect();
