@@ -37,7 +37,7 @@ import {
   openRankSession, closeStaleRankSession,
 } from '../js/ranking.js';
 import {
-  LOCK_MARGIN, pubStats, confidence, pairLocks, bands,
+  LOCK_MARGIN, pubStats, confidence, pairLocks, bands, bandEdges,
 } from '../js/rankinggraph.js';
 import { buildTourExport, parseTourImport, applyTourImport, TOUR_SCHEMA } from '../js/tourfile.js';
 import { readFileSync } from 'node:fs';
@@ -3643,6 +3643,67 @@ ok('rankinggraph: bands — contradictory locked answers (a cycle) stay determin
   assert.deepStrictEqual(b1, bands(comps, ['a', 'b']), 'deterministic');
   const flat = b1.flatMap((x) => x.pubs).sort();
   assert.deepStrictEqual(flat, ['a', 'b'], 'a clean partition of both ids');
+});
+
+// ---- v0.7.0 item 2: the chart's edges (js/rankinggraph.js bandEdges) -------
+// Adjacent-band pairs only, winner-first records, no directionless edges.
+
+ok('rankinggraph: bandEdges — locked chains edge the adjacent bands, in order', () => {
+  assert.deepStrictEqual(bandEdges([], []), []);
+  assert.deepStrictEqual(bandEdges(null, null), []);
+  // One band has nothing adjacent — weak evidence draws no edges.
+  assert.deepStrictEqual(bandEdges([{ a: 'a', b: 'b', win: 'a' }], ['a', 'b']), []);
+  // a 2–0 b, b 2–0 c → bands [a],[b],[c]: the two boundary pairs.
+  const comps = [
+    { a: 'a', b: 'b', win: 'a' }, { a: 'b', b: 'a', win: 'b' },
+    { a: 'b', b: 'c', win: 'a' }, { a: 'c', b: 'b', win: 'b' },
+  ];
+  const edges = bandEdges(comps, ['a', 'b', 'c']);
+  assert.deepStrictEqual(
+    edges.map((e) => [e.a, e.b, e.from, e.to, e.winner, e.w, e.l, e.locked]),
+    [['a', 'b', 0, 1, 'a', 2, 0, true], ['b', 'c', 1, 2, 'b', 2, 0, true]],
+  );
+});
+
+ok('rankinggraph: bandEdges — same-band, two-apart and unranked pairs get no edge', () => {
+  // a 2–0 b locked → [a],[b,c]; b 1–0 c weak: b–c share a band → no edge.
+  // d never compared → the unranked band; no edge touches it.
+  const comps = [
+    { a: 'a', b: 'b', win: 'a' }, { a: 'a', b: 'b', win: 'a' },
+    { a: 'b', b: 'c', win: 'a' },
+  ];
+  assert.deepStrictEqual(bandEdges(comps, ['a', 'b', 'c', 'd']).map((e) => [e.a, e.b]),
+    [['a', 'b']], 'only the boundary pair');
+  // A 4-chain: neighbours edge; a–c / b–d (two bands apart) do not.
+  const chain = [
+    { a: 'a', b: 'b', win: 'a' }, { a: 'b', b: 'a', win: 'b' },
+    { a: 'b', b: 'c', win: 'a' }, { a: 'c', b: 'b', win: 'b' },
+    { a: 'c', b: 'd', win: 'a' }, { a: 'd', b: 'c', win: 'b' },
+  ];
+  assert.deepStrictEqual(bandEdges(chain, ['a', 'b', 'c', 'd']).map((e) => [e.a, e.b]),
+    [['a', 'b'], ['b', 'c'], ['c', 'd']]);
+});
+
+ok('rankinggraph: bandEdges — directionless pairs (even / all-tie) draw no edge', () => {
+  // Contradictory 2–2: the pair record is even → no winner → no direction.
+  const cycle = [
+    { a: 'a', b: 'b', win: 'a' }, { a: 'a', b: 'b', win: 'a' },
+    { a: 'b', b: 'a', win: 'a' }, { a: 'b', b: 'a', win: 'a' },
+  ];
+  assert.deepStrictEqual(bandEdges(cycle, ['a', 'b']), []);
+  // All ties: w = l = 0 → no winner; no lock → one band → no edges.
+  const ties = [{ a: 'a', b: 'b', win: 'tie' }, { a: 'a', b: 'b', win: 'tie' }];
+  assert.deepStrictEqual(bandEdges(ties, ['a', 'b']), []);
+  // Ties ride along on a locked edge's record but never decide it.
+  const mixed = [
+    { a: 'a', b: 'b', win: 'a' }, { a: 'a', b: 'b', win: 'a' },
+    { a: 'a', b: 'b', win: 'tie' },
+  ];
+  const edges = bandEdges(mixed, ['a', 'b']);
+  assert.strictEqual(edges.length, 1);
+  assert.strictEqual(edges[0].winner, 'a');
+  assert.strictEqual(edges[0].locked, true);
+  assert.strictEqual(edges[0].t, 1, 'the tie is counted on the edge record');
 });
 
 ok('simulation: adaptive sessions build the hidden total order within a small budget', () => {

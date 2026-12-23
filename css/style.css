@@ -157,6 +157,25 @@ main {
 .rank-pub.picked { border-color: var(--amber); color: var(--amber); }
 .rank-pub.pair { border-color: var(--blue); color: var(--blue); }
 
+/* v0.7.0 item 2: the ranking chart — canvas card. The wrap is the tooltip's
+   positioning context; the canvas sets its own inline size from its measured
+   width (drawRankChart), so no width here. */
+#rank-chart-wrap { position: relative; }
+#rank-chart { display: block; touch-action: manipulation; }
+#rank-tip {
+  position: absolute;
+  transform: translate(-50%, -100%);
+  background: var(--card-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 4px 9px;
+  font-size: 12px;
+  white-space: nowrap;
+  pointer-events: none; /* the tip must never steal the tap it describes */
+  z-index: 5;
+}
+#rank-tip.below { transform: translate(-50%, 0); }
+
 /* v0.6 item 3: the ratings view — the night's order as a ranked list
    (the done card still carries it; the Rank tab's bands replaced the live one). */
 .rank-order { margin: 6px 0; padding-left: 22px; }

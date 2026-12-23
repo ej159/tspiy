@@ -277,6 +277,20 @@
           <div class="hint" id="rank-hint"></div>
         </div>
         <div class="card" id="rank-compare" hidden></div>
+
+        <!-- v0.7.0 item 2: the ranking chart — rank (best → worst, left to
+             right) × confidence (top = most preferred). Nodes share an x
+             within a band; edges ONLY between adjacent bands, labelled with
+             the win–loss record (solid = a locked win, dashed = weak).
+             Tap/hover a node → name + record. Hand-rolled canvas — no d3. -->
+        <div class="card" id="rank-chart-card" hidden>
+          <h2>Ranking chart</h2>
+          <div id="rank-chart-wrap">
+            <canvas id="rank-chart" aria-label="Ranking chart — pubs by band (left = best) and confidence (top = most preferred)"></canvas>
+            <div id="rank-tip" hidden></div>
+          </div>
+          <div class="hint">left = best · top = most preferred · lines join adjacent bands — solid = a locked win</div>
+        </div>
       </div>
     </section>
   </main>

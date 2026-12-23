@@ -35,7 +35,7 @@ import { journeyLog, crawlStats, travelledLegs, buildJourneyJson, buildJourneyGp
 import {
   recordComparison, openRankSession, closeStaleRankSession, prefScore,
 } from './ranking.js';
-import { bands } from './rankinggraph.js'; // v0.7.0 item 1: the ranking graph layer (bands over the engine)
+import { bands, bandEdges, confidence, pubStats } from './rankinggraph.js'; // v0.7.0: the ranking graph layer (bands + chart edges over the engine)
 import { launchConfetti } from './confetti.js';
 import { buildTourExport, parseTourImport, applyTourImport } from './tourfile.js';
 import {
@@ -146,6 +146,8 @@ $('#radius-slider').addEventListener('input', (e) => {
 $('#mode-planner').addEventListener('click', () => setMode('planner'));
 $('#mode-oncrawl').addEventListener('click', () => setMode('oncrawl'));
 $('#mode-rank').addEventListener('click', () => setMode('rank')); // v0.7.0 item 1: the always-available Rank tab
+// v0.7.0 item 2: keep the ranking chart crisp across rotation / resize.
+window.addEventListener('resize', () => { if (state.mode === 'rank') render(); });
 $('#pub-search').addEventListener('input', (e) => {
   pubFilter = e.target.value;
   render();
@@ -2618,6 +2620,175 @@ function renderRankView() {
     hint.textContent = `${nComps} comparison${nComps === 1 ? '' : 's'} · best band first — `
       + 'tap a pub, then a pub in an adjacent band, to ask who did you prefer.';
   }
+  drawRankChart(bs);
+}
+
+// v0.7.0 item 2: the RANKING CHART — hand-rolled canvas (no d3, like
+// confetti.js). x = band (best left, right), y = confidence in [-1, 1] (top =
+// most preferred); edges ONLY between adjacent bands (js/rankinggraph.js
+// bandEdges), labelled with the winner-first win–loss record — solid = a
+// locked win, dashed = weak evidence. Nodes share an x within a band; exact
+// confidence ties fan out horizontally so overlapping nodes stay tappable.
+// Tap/hover a node → the #rank-tip tooltip (name + record). The card shows
+// once at least one pub is ranked; the pure data (bands/edges/confidence) is
+// unit-tested in Node — only the pixels live here.
+let rankChartNodes = []; // last-drawn node hit areas, CSS px: {id, x, y, r, name, w, l, t}
+
+function drawRankChart(bs) {
+  const card = $('#rank-chart-card');
+  const ranked = bs.some((b) => !b.unranked);
+  card.hidden = !ranked;
+  const tip = $('#rank-tip');
+  tip.hidden = true; // a redraw invalidates any open tooltip
+  rankChartNodes = [];
+  if (!ranked) return;
+  const canvas = $('#rank-chart');
+  const wrap = $('#rank-chart-wrap');
+  const W = Math.max(240, Math.round(wrap.clientWidth) || 320);
+  const H = 240;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = Math.round(W * dpr);
+  canvas.height = Math.round(H * dpr);
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  // Theme colours from the CSS tokens — one source of truth, no duplicates.
+  const css = getComputedStyle(document.documentElement);
+  const col = (name, fb) => (css.getPropertyValue(name) || '').trim() || fb;
+  const C_BLUE = col('--blue', '#4f9ddc');
+  const C_MUTED = col('--muted', '#9a9ab0');
+  const C_GREEN = col('--green', '#58c98a');
+  const C_TEXT = col('--text', '#ececf1');
+  const C_CARD = col('--card', '#232338');
+  const C_LINE = col('--line', '#33334d');
+
+  const padL = 18, padR = 18, padT = 16, padB = 24;
+  const n = bs.length;
+  const bandX = (i) => (n === 1 ? W / 2 : padL + (i * (W - padL - padR)) / (n - 1));
+  const yOf = (conf) => padT + (1 - (conf + 1) / 2) * (H - padT - padB);
+
+  // -- nodes: one per pub, positioned by band (x) and confidence (y) --
+  const nodes = [];
+  bs.forEach((band, i) => {
+    const placed = band.pubs.map((id) => ({ id, conf: confidence(state.comparisons, id) }));
+    // Fan exact-confidence ties apart so they don't stack into one untappable blob.
+    const count = new Map();
+    for (const p of placed) count.set(p.conf, (count.get(p.conf) || 0) + 1);
+    const seen = new Map();
+    for (const p of placed) {
+      const k = seen.get(p.conf) || 0;
+      seen.set(p.conf, k + 1);
+      const total = count.get(p.conf);
+      const x = bandX(i) + (total > 1 ? (k - (total - 1) / 2) * 14 : 0);
+      const s = pubStats(state.comparisons, p.id);
+      nodes.push({
+        id: p.id, x, y: yOf(p.conf), r: 7,
+        name: resolveStop(state, p.id).name, w: s.w, l: s.l, t: s.t,
+        unranked: band.unranked,
+      });
+    }
+  });
+  const nodeOf = new Map(nodes.map((nd) => [nd.id, nd]));
+
+  // -- the faint "even" line at confidence 0 --
+  ctx.strokeStyle = C_LINE;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(padL - 6, yOf(0));
+  ctx.lineTo(W - padR + 6, yOf(0));
+  ctx.stroke();
+
+  // -- edges (adjacent bands only): solid = locked, dashed = weak --
+  for (const e of bandEdges(state.comparisons, state.visitedIds)) {
+    const A = nodeOf.get(e.a);
+    const B = nodeOf.get(e.b);
+    if (!A || !B) continue;
+    ctx.strokeStyle = e.locked ? C_GREEN : C_MUTED;
+    ctx.lineWidth = e.locked ? 2 : 1.5;
+    ctx.setLineDash(e.locked ? [] : [5, 4]);
+    ctx.beginPath();
+    ctx.moveTo(A.x, A.y);
+    ctx.lineTo(B.x, B.y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    // Winner-first record at the midpoint, haloed so lines never eat the text.
+    const label = e.winner === e.a ? `${e.w}–${e.l}` : `${e.l}–${e.w}`;
+    const mx = (A.x + B.x) / 2;
+    const my = (A.y + B.y) / 2;
+    ctx.font = '10px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = C_CARD;
+    ctx.strokeText(label, mx, my);
+    ctx.fillStyle = C_TEXT;
+    ctx.fillText(label, mx, my);
+  }
+
+  // -- band labels along the bottom --
+  ctx.font = '9px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillStyle = C_MUTED;
+  bs.forEach((band, i) => {
+    ctx.fillText(band.unranked ? 'not ranked' : `Band ${i + 1}`, bandX(i), H - 8);
+  });
+
+  // -- nodes on top --
+  for (const nd of nodes) {
+    ctx.beginPath();
+    ctx.arc(nd.x, nd.y, nd.r, 0, Math.PI * 2);
+    ctx.fillStyle = nd.unranked ? C_MUTED : C_BLUE;
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = C_CARD;
+    ctx.stroke();
+  }
+  rankChartNodes = nodes;
+}
+
+// Hit-test the chart nodes for the tooltip (CSS px, canvas-local coords).
+function rankChartHit(e) {
+  const rect = $('#rank-chart').getBoundingClientRect();
+  const x = e.clientX - rect.left;
+  const y = e.clientY - rect.top;
+  let best = null;
+  for (const nd of rankChartNodes) {
+    const d = Math.hypot(nd.x - x, nd.y - y);
+    if (d <= nd.r + 5 && (!best || d < best.d)) best = { nd, d };
+  }
+  return best ? best.nd : null;
+}
+
+// v0.7.0 item 2: the chart's tooltip — tap (touch) or hover (mouse) a node →
+// name + record; tap/hover empty canvas or leave → hide. One-shot wiring;
+// the nodes it hit-tests are whatever drawRankChart drew last.
+{
+  const chart = $('#rank-chart');
+  const tip = $('#rank-tip');
+  const showTip = (nd) => {
+    const rec = nd.w + nd.l + nd.t === 0
+      ? 'not compared yet'
+      : `${nd.w}W · ${nd.l}L${nd.t ? ` · ${nd.t}T` : ''}`;
+    tip.innerHTML = `<strong>${esc(nd.name)}</strong> · ${rec}`;
+    tip.hidden = false;
+    // Clamp inside the wrap; flip below the node near the top edge.
+    const below = nd.y < 42;
+    tip.classList.toggle('below', below);
+    tip.style.left = Math.min(Math.max(nd.x, 56), chart.clientWidth - 56) + 'px';
+    tip.style.top = (below ? nd.y + 13 : nd.y - 13) + 'px';
+  };
+  chart.addEventListener('click', (e) => {
+    const nd = rankChartHit(e);
+    if (nd) showTip(nd); else tip.hidden = true;
+  });
+  chart.addEventListener('mousemove', (e) => {
+    const nd = rankChartHit(e);
+    if (nd) showTip(nd); else tip.hidden = true;
+  });
+  chart.addEventListener('mouseleave', () => { tip.hidden = true; });
 }
 
 // v0.4.15 item 2: the crawl-complete STATS screen — shown ONLY in the

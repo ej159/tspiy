@@ -150,3 +150,31 @@ export function bands(comparisons, ids = null) {
   if (unranked.length) out.push({ pubs: unranked, unranked: true });
   return out;
 }
+
+// The CHART's edges (v0.7.0 item 2): compared pairs whose pubs sit in
+// ADJACENT bands — the chart joins neighbours only (a long-range line would
+// cut across bands it does not explain). Same-band pairs and pairs two or
+// more bands apart get no edge. A tie-only pair (no winner — even wins or all
+// ties) gets no edge either: it carries no direction to draw. Output entries:
+// { a, b, winner, w, l, t, locked, from, to } — a/b as pairLocks sorts them,
+// from/to the ascending band indices. Label for the drawing: the winner-first
+// record — winner === a ? `${w}–${l}` : `${l}–${w}`. Deterministic.
+export function bandEdges(comparisons, ids = null) {
+  const bs = bands(comparisons, ids);
+  if (bs.length < 2) return [];
+  const bandOf = new Map();
+  bs.forEach((b, i) => { for (const id of b.pubs) bandOf.set(id, i); });
+  const out = [];
+  for (const e of pairLocks(comparisons)) {
+    const ia = bandOf.get(e.a);
+    const ib = bandOf.get(e.b);
+    if (ia === undefined || ib === undefined) continue; // stranger to the universe
+    if (Math.abs(ia - ib) !== 1) continue;               // neighbours only
+    if (!e.winner) continue;                             // tie-only: no direction
+    out.push({
+      a: e.a, b: e.b, winner: e.winner, w: e.w, l: e.l, t: e.t,
+      locked: e.locked, from: Math.min(ia, ib), to: Math.max(ia, ib),
+    });
+  }
+  return out;
+}
