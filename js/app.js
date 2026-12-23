@@ -292,6 +292,16 @@ $('#set-stayalarm').addEventListener('change', (e) => {
   render();
 });
 
+// v0.8.0 item 1: the Google-ratings Worker URL (Plan pane → "Google ratings ▾").
+// Trimmed on save; '' = the feature is fully off. A change re-renders so the
+// badges and the "Google Maps" credits appear/disappear with it. The input is
+// synced from state in renderPlanner (setInput never clobbers a focused field).
+$('#set-worker-url').addEventListener('change', (e) => {
+  state.ratingsWorkerUrl = e.target.value.trim();
+  save();
+  render();
+});
+
 // v0.4.15 item 7: tour import — file picker → parse + validate (version,
 // shape, pub references) → apply ONLY a fully-valid file, so a bad or
 // mismatched file is refused with a clear reason and NEVER corrupts state
@@ -1575,6 +1585,10 @@ function renderPlanner() {
       : '';
     list.innerHTML = head + shown.map(pubRow).join('');
   }
+
+  // v0.8.0 item 1: keep the Google-ratings Worker URL input in sync (the
+  // change listener above owns edits; setInput never clobbers a focused field).
+  setInput($('#set-worker-url'), state.ratingsWorkerUrl);
 
   // clear-all button: two-step arm/confirm
   const clearBtn = $('#btn-clear-all');

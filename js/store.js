@@ -87,6 +87,11 @@ export const state = {
   // preference, so it survives End crawl / Clear all like crawlSettings; old
   // saves have no key → the default (off) applies via Object.assign in load().
   rankVisitedOnly: false,
+  // v0.8.0: the Cloudflare Worker URL for the Google-ratings lookup (Plan pane →
+  // "Google ratings ▾"). '' = the feature is FULLY OFF — no fetches, no badges,
+  // no attribution anywhere. A setup preference like units/crawlSettings: it is
+  // NOT in clearAll's reset list, so it survives End crawl and Clear all.
+  ratingsWorkerUrl: '',
   // v0.4.10 item 4, v0.4.11 item 3: the four-state crawl machine. ONE big
   // button (in the green Current-location box) moves the crawl: 'start'
   // --Start--> 'drinking' AT STOP 1 (the start pub; no travel leg)
@@ -361,6 +366,7 @@ export function migratePersisted(data) {
   migrateV050(data);
   migrateV060(data);
   migrateV070(data);
+  migrateV080(data);
   return data;
 }
 
@@ -578,6 +584,15 @@ function migrateV070(data) {
   delete data.rankSession;
   const cs = data.crawlSettings;
   if (cs && typeof cs === 'object' && !Array.isArray(cs)) delete cs.rankQuestions;
+}
+
+// v0.8.0 item 1: the Google-ratings Worker URL. Old saves have no key → ''
+// (feature fully off). Garbage → '' too; a saved string is trimmed (the input
+// trims on save as well — this keeps a hand-edited save honest).
+function migrateV080(data) {
+  data.ratingsWorkerUrl = typeof data.ratingsWorkerUrl === 'string'
+    ? data.ratingsWorkerUrl.trim()
+    : '';
 }
 
 function validPoint(p) {

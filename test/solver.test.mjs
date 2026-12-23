@@ -944,6 +944,15 @@ ok('v0.7.0 migration: the retired prompt state is cleaned, the ranking record su
   assert.strictEqual(migratePersisted({ rankSession: 'live' }).rankSession, undefined);
 });
 
+ok('v0.8.0 migration: the ratings Worker URL defaults off, trims, garbage → off', () => {
+  assert.strictEqual(migratePersisted({ routeIds: ['a'] }).ratingsWorkerUrl, '',
+    'old saves have no key → the feature is fully off');
+  assert.strictEqual(migratePersisted({ ratingsWorkerUrl: '  https://x.workers.dev  ' }).ratingsWorkerUrl,
+    'https://x.workers.dev', 'a saved URL is trimmed');
+  assert.strictEqual(migratePersisted({ ratingsWorkerUrl: 42 }).ratingsWorkerUrl, '', 'garbage → off');
+  assert.strictEqual(migratePersisted({ ratingsWorkerUrl: null }).ratingsWorkerUrl, '');
+});
+
 ok('v0.6 migration: pubPrefs validated — garbage drops, pseudo-stop keys and zeros out', () => {
   const out = migratePersisted({
     pubPrefs: {

@@ -183,6 +183,17 @@
           <button class="btn primary wide" type="button" data-action="start-crawl" id="btn-start-crawl" disabled>Start crawl →</button>
         </div>
 
+        <!-- v0.8.0 item 1: the Google-ratings lookup setting. EMPTY = the
+             feature is fully off (no fetches, no badges, no attribution).
+             Setup: see proxy/setup-guide.md in the repo. -->
+        <details id="ratings-settings">
+          <summary>Google ratings ▾</summary>
+          <label class="field">Ratings lookup proxy URL
+            <input type="url" id="set-worker-url" class="input" placeholder="https://tspiy-places.your-subdomain.workers.dev" autocomplete="off" spellcheck="false">
+          </label>
+          <div class="hint">Paste the URL of your Cloudflare Worker (deploy it per <strong>proxy/setup-guide.md</strong>) to show Google star ratings, closed-pub badges and Maps links next to pubs. Leave it empty to keep the feature off. Ratings are fetched live per session and never stored; only the matched place ID is kept.</div>
+        </details>
+
         <button class="btn ghost wide" type="button" data-action="clear-all" id="btn-clear-all">Clear all</button>
       </div>
 
