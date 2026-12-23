@@ -214,13 +214,18 @@ function pubIcon(cls, label) {
  * Render pub markers.
  * opts: { starredIds:[], labels:Map<id,string>|null, visitedIds:[string]|null,
  *         dinnerId, startId, onClick(pub), onRoleAction(pub, role),
- *         popupExtras(pub)→{nameHtml,ratingsHtml}|null, onPopupOpen(pub, el) }
+ *         popupExtras(pub)→{nameHtml,ratingsHtml}|null, onPopupOpen(pub, el),
+ *         offRouteView:'show'|'dim'|'hide' }
  * v0.4.11 item 4 (supersedes v0.4.4's "no numbers" for route pubs): every pub
  * named by `labels` wears its number ('S' for stop 1, 2, 3, … for the rest);
  * visited pubs keep their number and DARKEN (`.visited`); non-route pubs stay
  * plain amber. The star stays red. The pub whose id matches `dinnerId` keeps
  * the distinctive "D" reservation marker (no candidacy toggle — the
  * reservation is managed from the dinner card).
+ * v0.9.0 item 3: `offRouteView` governs the found pubs with NO stop identity
+ * (no route number, no 'S' — the dinner reservation is exempt): 'show' (the
+ * default) renders them as before, 'dim' fades them (`.dim`, still tappable),
+ * 'hide' drops them from the map.
  * Every popup carries the v0.4.3 role buttons (▶️ start / 🍽️ dinner),
  * dispatched through onRoleAction — the same role-assignment path as the
  * list pickers.
@@ -231,6 +236,7 @@ export function renderPois(pois, opts = {}) {
     starredIds = [], labels = null, visitedIds = null,
     dinnerId = null, startId = null, onClick, onRoleAction,
     popupExtras = null, onPopupOpen = null, // v0.8.0: Google ratings (caller-gated)
+    offRouteView = 'show', // v0.9.0 item 3: 'show' | 'dim' | 'hide'
   } = opts;
   const labelOf = labels instanceof Map ? labels : new Map(labels || []);
   const visited = visitedIds instanceof Set ? visitedIds : new Set(visitedIds || []);
@@ -238,6 +244,11 @@ export function renderPois(pois, opts = {}) {
   for (const pub of pois) {
     const isDinner = !!(dinnerId && pub.id === dinnerId);
     const isStart = !!(startId && pub.id === startId);
+    // v0.9.0 item 3: a found pub with NO stop identity is OFF-ROUTE (the start
+    // pub wears 'S', route pubs their number — both stay; the dinner
+    // reservation keeps its D marker and is never touched).
+    const offRoute = !isDinner && !labelOf.has(pub.id);
+    if (offRoute && offRouteView === 'hide') continue;
     let marker;
     if (isDinner) {
       marker = L.marker([pub.lat, pub.lng], {
@@ -249,8 +260,8 @@ export function renderPois(pois, opts = {}) {
       // A numbered (route) marker sits above the plain dots; the number also
       // carries the z-order the old routeIndex drove (v0.4.4).
       const label = labelOf.get(pub.id) || null;
-      const cls = [starred.has(pub.id) ? 'starred' : '', visited.has(pub.id) ? 'visited' : '']
-        .filter(Boolean).join(' ');
+      const cls = [starred.has(pub.id) ? 'starred' : '', visited.has(pub.id) ? 'visited' : '',
+        offRoute && offRouteView === 'dim' ? 'dim' : ''].filter(Boolean).join(' ');
       marker = L.marker([pub.lat, pub.lng], {
         icon: pubIcon(cls, label),
         zIndexOffset: label ? 1000 : 0,

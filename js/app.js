@@ -10,7 +10,7 @@
 // until Plan tour; dropped pubs get per-row undrop/star actions.
 
 import {
-  state, save, load, clearAll, pubById,
+  state, save, load, clearAll, pubById, refindPool,
   isStarred, toggleStar, isPinned, togglePin, includePub, excludePub, moveToFront, markRouteStale,
   DINNER_ID, START_ID, DEFAULT_DWELL_START, DEFAULT_DWELL_DINNER,
   setStartPoint, clearStartPoint, setStartPlan, setEndTime, setDinner, removeDinner,
@@ -1132,6 +1132,12 @@ function onPanelClick(e) {
       save();
       render();
       break;
+    // v0.9.0 item 3: the off-route map visibility — 'show' | 'dim' | 'hide'.
+    case 'off-route-view':
+      state.offRouteView = mode === 'dim' || mode === 'hide' ? mode : 'show';
+      save();
+      render();
+      break;
     case 'plan': doPlanTour(); break;
     case 'start-crawl': setMode('oncrawl'); break;
     case 'browse-prev': browseStops(-1); break;
@@ -1405,11 +1411,17 @@ async function doFindPubs() {
       ? state.area.points
       : circleToPolygon(state.area.center, state.area.radius);
     const pois = await findPubs(polygon);
-    state.pois = pois;
+    // v0.9.0 item 3 (Find-chain audit): the pool is replaced wholesale, but
+    // two things belong to the PUB, not the search — the star (must-visit
+    // intent) and the Google placeId (ratings identity; Overpass never returns
+    // one). store.refindPool carries both by id; a pub the new pool does not
+    // carry loses them. (The old code wiped the stars on EVERY Find.)
+    const adopted = refindPool(pois, state.pois, state.starredIds);
+    state.pois = adopted.pois;
+    state.starredIds = adopted.starredIds;
     // v0.4.12: FIND FILLS THE POOL ONLY — planning (route lines, the
     // dropped-pub report) is the user's action: press Plan tour. The v0.4.2
     // auto-plan drew lines before anyone asked for them.
-    state.starredIds = [];
     state.excludedIds = [];
     state.pinnedIds = []; // v0.4.12: a fresh pool spends any pending undrop pins
     state.visitedIds = [];
@@ -1421,14 +1433,14 @@ async function doFindPubs() {
     // The dinner reservation survives Find when its stop survives: a POI dinner
     // must still be a known pub, else the reservation is dropped. A hand-picked
     // dinner point is independent of the pub set and joins as an extra node.
-    if (state.dinner && state.dinner.poiId && !pois.some((p) => p.id === state.dinner.poiId)) {
+    if (state.dinner && state.dinner.poiId && !adopted.pois.some((p) => p.id === state.dinner.poiId)) {
       state.dinner = null;
     }
     // v0.4.8 item 1: a start that WAS a found pub leaves with its pub (a role
     // must not dangle at a removed pub). A hand-picked map-point start is
     // independent of the pub set — like a hand-picked dinner point, it stays.
     if (state.startPoint && state.startPoint.poiId
-        && !pois.some((p) => p.id === state.startPoint.poiId)) {
+        && !adopted.pois.some((p) => p.id === state.startPoint.poiId)) {
       state.startPoint = null;
     }
     loading = false;
@@ -1572,6 +1584,11 @@ function renderPlanner() {
   $('#find-message').textContent = loading
     ? 'Searching Overpass…'
     : (!state.pois.length && findMessage ? findMessage : '');
+  // v0.9.0 item 3: keep the off-route visibility control in sync (the click
+  // handler owns edits; this runs on every planner render, load included).
+  document.querySelectorAll('[data-action="off-route-view"]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.mode === state.offRouteView);
+  });
   const shown = filteredPubs();
   const q = pubFilter.trim();
   const list = $('#pub-list');
@@ -1622,7 +1639,7 @@ function renderPlanner() {
   // startId/dinnerId in the key: the popup's active role buttons must refresh
   // when a role is set or cleared (v0.4.3). v0.4.11: visitedIds joins the key
   // — the visited darkening must refresh with it.
-  const key = `planner|${route.map((p) => p.id).join(',')}|${state.starredIds.join(',')}|${state.pois.length}|${state.visitedIds.join(',')}|${dinnerId || ''}|${startId || ''}`;
+  const key = `planner|${route.map((p) => p.id).join(',')}|${state.starredIds.join(',')}|${state.pois.length}|${state.visitedIds.join(',')}|${dinnerId || ''}|${startId || ''}|${state.offRouteView}`;
   if (key !== markerKey) {
     renderPois(state.pois, {
       starredIds: state.starredIds,
@@ -1630,6 +1647,7 @@ function renderPlanner() {
       visitedIds: state.visitedIds,
       dinnerId,
       startId,
+      offRouteView: state.offRouteView, // v0.9.0 item 3
       onRoleAction: popupRoleAction,
       // v0.8.0: Google ratings — both hooks self-gate on the Worker URL;
       // with the feature off the popup is byte-identical to pre-v0.8.0.
@@ -2504,7 +2522,7 @@ function renderOncrawl() {
   // marker must refresh when a role is set or cleared from the popup (v0.4.3).
   // v0.4.11: the stable route order, the start stop and visitedIds join the
   // key — the numbers and the visited darkening must refresh with them.
-  const key = `oncrawl|${state.routeIds.join(',')}|${vm.startStop?.id || ''}|${state.visitedIds.join(',')}|${state.starredIds.join(',')}|${dinnerId || ''}|${startId || ''}`;
+  const key = `oncrawl|${state.routeIds.join(',')}|${vm.startStop?.id || ''}|${state.visitedIds.join(',')}|${state.starredIds.join(',')}|${dinnerId || ''}|${startId || ''}|${state.offRouteView}`;
   if (key !== markerKey) {
     renderPois(state.pois, {
       starredIds: state.starredIds,
@@ -2512,6 +2530,7 @@ function renderOncrawl() {
       visitedIds: state.visitedIds,
       dinnerId,
       startId,
+      offRouteView: state.offRouteView, // v0.9.0 item 3
       onRoleAction: popupRoleAction,
       // v0.8.0: Google ratings — both hooks self-gate on the Worker URL.
       popupExtras: popupExtrasFor,

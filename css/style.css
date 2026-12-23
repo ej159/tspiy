@@ -554,6 +554,10 @@ main {
 .pub-marker.visited .pub-dot { background: #4a2d0a; }
 .pub-marker.starred.visited .pub-dot { background: #6e2f2f; }
 
+/* v0.9.0 item 3: the off-route visibility setting — 'dim' fades a found pub
+   that is not on the tour (it stays tappable); 'hide' drops it (no marker). */
+.pub-marker.dim { opacity: 0.35; }
+
 /* the number sits centred on the dot; light on the darkened (visited) dots */
 .pub-num {
   position: absolute;

@@ -55,6 +55,16 @@
           <h2>2 · Find pubs <span id="pub-count" class="count"></span></h2>
           <button class="btn primary wide" type="button" data-action="find" id="btn-find" disabled>Find pubs in area</button>
           <div id="find-message" class="hint"></div>
+          <!-- v0.9.0 item 3: the off-route map visibility — a persisted map
+               preference (it also governs the On-the-crawl map). -->
+          <div class="row">
+            <span class="hint" style="align-self:center;margin:0">Off route:</span>
+            <div class="segmented" role="group" aria-label="Off-route pubs on the map">
+              <button class="seg-btn active" type="button" data-action="off-route-view" data-mode="show" title="Show every found pub on the map">All</button>
+              <button class="seg-btn" type="button" data-action="off-route-view" data-mode="dim" title="Fade the found pubs that are not on the tour">Dim</button>
+              <button class="seg-btn" type="button" data-action="off-route-view" data-mode="hide" title="Hide the found pubs that are not on the tour">Hide</button>
+            </div>
+          </div>
           <details id="pub-dropdown" hidden>
             <summary id="pub-dropdown-summary">All found pubs</summary>
             <input type="search" id="pub-search" class="pub-search" placeholder="Filter by name…" aria-label="Filter pubs by name" autocomplete="off">

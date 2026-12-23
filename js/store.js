@@ -92,6 +92,12 @@ export const state = {
   // no attribution anywhere. A setup preference like units/crawlSettings: it is
   // NOT in clearAll's reset list, so it survives End crawl and Clear all.
   ratingsWorkerUrl: '',
+  // v0.9.0 item 3: the off-route map visibility — 'show' (every found pub, the
+  // default) | 'dim' (fade the found pubs that are NOT on the tour) | 'hide'
+  // (drop them from the map). A map preference like rankVisitedOnly: NOT in
+  // clearAll's reset list, so it survives End crawl and Clear all; old saves
+  // have no key → the default applies via Object.assign in load().
+  offRouteView: 'show',
   // v0.4.10 item 4, v0.4.11 item 3: the four-state crawl machine. ONE big
   // button (in the green Current-location box) moves the crawl: 'start'
   // --Start--> 'drinking' AT STOP 1 (the start pub; no travel leg)
@@ -134,6 +140,29 @@ export function toggleStar(id) {
     if (j >= 0) state.excludedIds.splice(j, 1);
   }
   markRouteStale();
+}
+
+// v0.9.0 item 3 (the Find-chain audit): Find replaces the pool wholesale, but
+// two things belong to the PUB, not the search — the star (the must-visit
+// intent; the solver's mandatory tier) and the Google placeId (the ratings
+// identity — Overpass never returns one, the v0.8.0 wrinkle). Both ride along
+// by id when the pub is found again; a pub the new pool does not carry loses
+// them (a different area keeps no stars). Pure — unit-tested against the real
+// import → star → find → plan chain.
+export function refindPool(newPois, oldPois, oldStarredIds) {
+  const byId = new Map();
+  for (const p of oldPois || []) if (p && p.id) byId.set(p.id, p);
+  const pois = (newPois || []).map((p) => {
+    if (!p || !p.id) return p;
+    if (typeof p.placeId === 'string' && p.placeId) return p; // already carries one
+    const old = byId.get(p.id);
+    return old && typeof old.placeId === 'string' && old.placeId
+      ? { ...p, placeId: old.placeId }
+      : p;
+  });
+  const found = new Set(pois.map((p) => p && p.id));
+  const starredIds = (oldStarredIds || []).filter((id) => found.has(id));
+  return { pois, starredIds };
 }
 
 // ---- pins: "undrop" a pub the last plan dropped (v0.4.12) -------------------
@@ -367,6 +396,7 @@ export function migratePersisted(data) {
   migrateV060(data);
   migrateV070(data);
   migrateV080(data);
+  migrateV090(data);
   return data;
 }
 
@@ -593,6 +623,14 @@ function migrateV080(data) {
   data.ratingsWorkerUrl = typeof data.ratingsWorkerUrl === 'string'
     ? data.ratingsWorkerUrl.trim()
     : '';
+}
+
+// v0.9.0 item 3: the off-route map visibility. Missing or garbage → 'show'
+// (the default — every found pub stays visible, the pre-v0.9.0 behaviour).
+function migrateV090(data) {
+  data.offRouteView = data.offRouteView === 'dim' || data.offRouteView === 'hide'
+    ? data.offRouteView
+    : 'show';
 }
 
 function validPoint(p) {

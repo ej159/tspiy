@@ -20,7 +20,7 @@ import {
   state, migratePersisted, clearAll, toggleStar, isPinned, togglePin, includePub, excludePub, moveToFront,
   setDinner, removeDinner, isDinnerStopId, setEndTime,
   setStartPoint, clearStartPoint, setStartPlan, startPoiId, isRoleLocked,
-  planFindMessage, DEFAULT_DWELL_PER_STOP,
+  planFindMessage, DEFAULT_DWELL_PER_STOP, refindPool,
 } from '../js/store.js';
 import {
   computeOncrawl, routeOrderFrom, dinnerSlack,
@@ -4209,6 +4209,108 @@ ok('abbr: degenerate inputs — empty set, missing/non-string names', () => {
   const m = codesForPubs([{ id: 'q', name: null }, { id: 'r' }]);
   assert.match(m.get('q'), /^P/, 'a null name falls to the id fallback');
   assert.match(m.get('r'), /^P/, 'a missing name falls to the id fallback');
+});
+
+console.log('v0.9.0: the Find chain + off-route visibility (item 3)');
+
+ok('migrate: offRouteView — saved values survive, garbage/missing → show', () => {
+  assert.strictEqual(migratePersisted({}).offRouteView, 'show', 'old saves → the default');
+  assert.strictEqual(migratePersisted({ offRouteView: 'dim' }).offRouteView, 'dim');
+  assert.strictEqual(migratePersisted({ offRouteView: 'hide' }).offRouteView, 'hide');
+  assert.strictEqual(migratePersisted({ offRouteView: 'banana' }).offRouteView, 'show', 'garbage → default');
+  assert.strictEqual(migratePersisted({ offRouteView: null }).offRouteView, 'show');
+});
+
+ok('refindPool: stars + placeIds ride along by id; un-found ids lose them', () => {
+  const oldPois = [
+    { id: 'a', name: 'The A', placeId: 'pla_A' },
+    { id: 'b', name: 'The B' },
+    { id: 'c', name: 'The C', placeId: 'pla_C' },
+  ];
+  // The SAME area re-found: Overpass returns the same pubs WITHOUT placeIds.
+  const fresh = [
+    { id: 'a', name: 'The A' },
+    { id: 'b', name: 'The B' },
+    { id: 'c', name: 'The C' },
+    { id: 'd', name: 'The D' }, // new in the pool
+  ];
+  const { pois, starredIds } = refindPool(fresh, oldPois, ['a', 'c', 'zz']);
+  assert.deepStrictEqual(starredIds, ['a', 'c'], 'stars survive; the un-found id is dropped');
+  assert.strictEqual(pois.find((p) => p.id === 'a').placeId, 'pla_A', 'the placeId rides along');
+  assert.strictEqual(pois.find((p) => p.id === 'b').placeId, undefined, 'no placeId invented');
+  assert.strictEqual(pois.find((p) => p.id === 'd').placeId, undefined, 'a new pub starts clean');
+  // A DIFFERENT area: none of the old ids come back.
+  const other = refindPool([{ id: 'x', name: 'The X' }], oldPois, ['a', 'c']);
+  assert.deepStrictEqual(other.starredIds, [], 'a new area keeps no stars');
+  assert.strictEqual(other.pois[0].placeId, undefined);
+});
+
+ok('refindPool: degenerate inputs', () => {
+  assert.deepStrictEqual(refindPool([], null, null), { pois: [], starredIds: [] });
+  const r = refindPool(
+    [{ id: 'a', name: 'A', placeId: 'keep' }],
+    [{ id: 'a', name: 'A', placeId: 'old' }],
+    ['a'],
+  );
+  assert.strictEqual(r.pois[0].placeId, 'keep', 'a placeId the search DID return wins');
+  assert.deepStrictEqual(r.starredIds, ['a']);
+});
+
+ok('chain v0.9.0: import → star → re-Find → plan — stars survive and the plan honours them', () => {
+  // 1. A session stars its must-visits; pub 'a' carries a Google placeId;
+  //    export the tour (the file embeds every referenced pub).
+  clearAll();
+  Object.assign(state, freshTarget());
+  state.pois = [
+    { id: 'a', name: 'The A', lat: 51.5, lng: -0.1, placeId: 'pla_A' },
+    { id: 'b', name: 'The B', lat: 51.51, lng: -0.1 },
+    { id: 'c', name: 'The C', lat: 51.52, lng: -0.1 },
+  ];
+  state.routeIds = ['b'];
+  toggleStar('a');
+  toggleStar('c');
+  const text = JSON.stringify(buildTourExport(state));
+  // 2. A fresh session imports the tour — stars and placeId come across.
+  clearAll();
+  Object.assign(state, freshTarget());
+  const parsed = parseTourImport(text, []);
+  assert.strictEqual(parsed.ok, true, parsed.error);
+  applyTourImport(state, parsed);
+  assert.deepStrictEqual(state.starredIds, ['a', 'c']);
+  assert.strictEqual(state.pois.find((p) => p.id === 'a').placeId, 'pla_A',
+    'the placeId came across in the file');
+  // 3. Find re-runs in the SAME area: Overpass returns the same pubs, no
+  //    placeIds (the v0.8.0 wrinkle). The stars and the placeId must ride
+  //    along — the old doFindPubs wiped the stars wholesale (app.js:1412).
+  const overpass = [
+    { id: 'a', name: 'The A', lat: 51.5, lng: -0.1 },
+    { id: 'b', name: 'The B', lat: 51.51, lng: -0.1 },
+    { id: 'c', name: 'The C', lat: 51.52, lng: -0.1 },
+  ];
+  const adopted = refindPool(overpass, state.pois, state.starredIds);
+  state.pois = adopted.pois;
+  state.starredIds = adopted.starredIds;
+  assert.deepStrictEqual(state.starredIds, ['a', 'c'], 'the stars survive the re-Find');
+  assert.strictEqual(state.pois.find((p) => p.id === 'a').placeId, 'pla_A',
+    'the ratings identity survives too');
+  // 4. Plan: the starred pubs form the mandatory tier (planningSet's rule).
+  //    A tight budget would drop 'c' on merit (40 min) — the star forces it
+  //    in, and the non-starred 'b' is what gets dropped instead.
+  const nodes = [{ id: 's', lat: 51.49, lng: -0.11 }, ...state.pois]; // depot leads
+  const idx = (id) => nodes.findIndex((p) => p.id === id);
+  const mandatory = state.starredIds.map(idx);
+  const candidates = nodes.map((_, i) => i).filter((i) => i > 0 && !mandatory.includes(i));
+  assert.deepStrictEqual(mandatory, [1, 3], 'a and c are the mandatory tier');
+  assert.deepStrictEqual(candidates, [2], 'b is the only free candidate');
+  const res = planTour(nodes, {
+    mandatory, candidates,
+    budget: { departureMin: 0, endMin: 55 }, dwellPerStop: 0,
+    durationMatrix: costMatrix(3, [10, 10, 40], 999), // a=10, b=10, c=40 min
+  });
+  assert.strictEqual(res.feasible, true, 'the mandatory core (depot+a+c = 50) fits');
+  assert.ok(res.included.includes(1) && res.included.includes(3), 'both stars are in the tour');
+  assert.ok(!res.included.includes(2), 'the non-starred b is what gets dropped');
+  assert.deepStrictEqual(res.dropped, [2]);
 });
 
 console.log('\n' + passed + ' checks passed' + (process.exitCode ? ' (with failures)' : ''));
