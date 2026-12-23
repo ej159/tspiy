@@ -33,7 +33,14 @@ export function resolveStop(state, id) {
       : { id, name: 'Start', lat: null, lng: null };
   }
   const pub = (state.pois || []).find((p) => p && p.id === id);
-  if (pub) return { id, name: pub.name || 'Unnamed pub', lat: pub.lat, lng: pub.lng };
+  if (pub) {
+    const out = { id, name: pub.name || 'Unnamed pub', lat: pub.lat, lng: pub.lng };
+    // v0.8.0: the Google place ID (the TOS-exempt keeper — ratings/names/
+    // addresses never persist) rides through to the journey exports when the
+    // pub has a matched one. Pseudo-stops never carry one.
+    if (typeof pub.placeId === 'string' && pub.placeId) out.placeId = pub.placeId;
+    return out;
+  }
   return { id, name: id, lat: null, lng: null };
 }
 
@@ -191,6 +198,9 @@ export function buildJourneyJson(state) {
       name: s.name,
       lat: s.lat,
       lng: s.lng,
+      // v0.8.0: the matched Google place ID, when the stop has one (only —
+      // ratings/Google names/addresses are session-only and never exported).
+      ...(s.placeId ? { placeId: s.placeId } : {}),
       checkIn: iso(s.in),
       checkOut: iso(s.out),
       durationMin: Math.round(s.durMin),
@@ -225,7 +235,7 @@ export function buildJourneyGpx(state) {
     <extensions>
       <tspiy>
         <order>${s.order}</order>
-        <durationMin>${Math.round(s.durMin)}</durationMin>
+        <durationMin>${Math.round(s.durMin)}</durationMin>${s.placeId ? `\n        <placeId>${escXml(s.placeId)}</placeId>` : ''}
       </tspiy>
     </extensions>
   </wpt>`).join('\n');

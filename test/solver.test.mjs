@@ -3016,6 +3016,27 @@ ok('buildJourneyGpx: names are XML-escaped; coordless stops are skipped', () => 
     'a <wpt> without lat/lon is invalid GPX — the coordless stop is skipped');
 });
 
+ok('v0.8.0: journey exports carry the matched placeId — JSON key + GPX <placeId>', () => {
+  const st = jState([
+    { id: 'a', in: J_T0, out: J_T0 + 30 * J_MIN },
+    { id: 'b', in: J_T0 + 50 * J_MIN, out: J_T0 + 90 * J_MIN },
+  ]);
+  st.pois[0].placeId = 'ChIJabc123'; // 'a' matched on Google; 'b' did not
+  const data = JSON.parse(buildJourneyJson(st));
+  assert.strictEqual(data.stops[0].placeId, 'ChIJabc123');
+  assert.ok(!('placeId' in data.stops[1]), 'an unmatched stop carries no placeId key');
+  const gpx = buildJourneyGpx(st);
+  assert.match(gpx, /<placeId>ChIJabc123<\/placeId>/);
+  assert.strictEqual((gpx.match(/<placeId>/g) || []).length, 1, 'only the matched stop');
+});
+
+ok('v0.8.0: no placeIds → exports are byte-unchanged (no empty keys)', () => {
+  const st = jState([{ id: 'a', in: J_T0, out: J_T0 + 30 * J_MIN }]);
+  const data = JSON.parse(buildJourneyJson(st));
+  assert.ok(!('placeId' in data.stops[0]));
+  assert.ok(!buildJourneyGpx(st).includes('placeId'));
+});
+
 console.log('v0.4.16: travelled-edge darkening (the dark-yellow progress overlay)');
 
 ok('travelledLegs: consecutive logged pairs, in order, with resolved coords', () => {
@@ -3190,6 +3211,30 @@ ok('round-trip: export → parse → apply reproduces the tour on a fresh state'
   assert.strictEqual(target.checkIn, null);
   assert.strictEqual(target.crawlPhase, 'start');
   assert.deepStrictEqual(target.visitedIds, []);
+});
+
+ok('v0.8.0: tour file round-trips the placeId; ratings/Google data never ride', () => {
+  const src = tourState();
+  const pa = src.pois.find((p) => p.id === 'a');
+  pa.placeId = 'ChIJxyz';
+  pa.rating = 4.5; // session-only — must NOT reach the file
+  const file = buildTourExport(src);
+  const exported = file.pubs.find((p) => p.id === 'a');
+  assert.strictEqual(exported.placeId, 'ChIJxyz');
+  assert.ok(!('rating' in exported), 'ratings are session-only (TOS) — never in the file');
+  // Round-trip: the parsed file carries the placeId onto the merged pub.
+  const parsed = parseTourImport(JSON.stringify(file), []);
+  assert.strictEqual(parsed.ok, true, parsed.error);
+  assert.strictEqual(parsed.pubs.find((p) => p.id === 'a').placeId, 'ChIJxyz');
+  // A pub without a placeId exports no key at all (byte-clean, like amenity).
+  assert.ok(!('placeId' in file.pubs.find((p) => p.id === 'c')));
+  // Garbage placeId is dropped (house idiom), never rejected — the tour is
+  // still valid without it.
+  const bad = JSON.parse(JSON.stringify(file));
+  bad.pubs.find((p) => p.id === 'a').placeId = 42;
+  const parsed2 = parseTourImport(JSON.stringify(bad), []);
+  assert.strictEqual(parsed2.ok, true, parsed2.error);
+  assert.ok(!('placeId' in parsed2.pubs.find((p) => p.id === 'a')));
 });
 
 ok('round-trip: a hand-picked dinner point (DINNER_ID) rides without a pub', () => {

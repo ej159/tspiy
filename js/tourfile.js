@@ -52,6 +52,12 @@ export function buildTourExport(state) {
       const out = { id: p.id, name: p.name || '', lat: p.lat, lng: p.lng };
       if (typeof p.amenity === 'string') out.amenity = p.amenity;
       if (typeof p.openingHours === 'string') out.openingHours = p.openingHours;
+      // v0.8.0: the Google place ID (the TOS-exempt keeper) round-trips so an
+      // imported tour keeps its ratings identity. Ratings, Google names and
+      // addresses are session-only and NEVER ride in the file. Optional field —
+      // no schema bump: the validator tolerates extras, so old builds import
+      // v0.8.0 files fine (dropping the placeId) and vice versa.
+      if (typeof p.placeId === 'string' && p.placeId) out.placeId = p.placeId;
       return out;
     });
   const d = state.dinner;
@@ -182,6 +188,9 @@ export function parseTourImport(text, knownPois = []) {
       const clean = { id: p.id, name: typeof p.name === 'string' ? p.name : '', lat: p.lat, lng: p.lng };
       if (typeof p.amenity === 'string') clean.amenity = p.amenity;
       if (typeof p.openingHours === 'string') clean.openingHours = p.openingHours;
+      // v0.8.0: placeId round-trips; a garbage value is dropped (house idiom —
+      // like amenity), never rejected: the tour itself is still valid.
+      if (typeof p.placeId === 'string' && p.placeId) clean.placeId = p.placeId;
       pubs.push(clean);
     }
   }
