@@ -82,6 +82,11 @@ export const state = {
   // preference, like crawlSettings); feeds the OP solver's drop choice as a
   // tie-break only (route.js planTour opts.prefScores).
   pubPrefs: {},
+  // v0.7.0: the Rank tab's Visited-only toggle (persisted, default off) — narrows
+  // the ranking universe (matrix + list + graph) to the visited stops. A UI
+  // preference, so it survives End crawl / Clear all like crawlSettings; old
+  // saves have no key → the default (off) applies via Object.assign in load().
+  rankVisitedOnly: false,
   // v0.4.10 item 4, v0.4.11 item 3: the four-state crawl machine. ONE big
   // button (in the green Current-location box) moves the crawl: 'start'
   // --Start--> 'drinking' AT STOP 1 (the start pub; no travel leg)

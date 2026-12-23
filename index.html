@@ -261,34 +261,32 @@
       </div>
 
       <!-- ============ RANK ============ -->
-      <!-- v0.7.0 item 1: the always-available ranking tab — the night's order
-           as BANDS (js/rankinggraph.js): each block is a run of pubs about the
-           same rank; boundaries come only from LOCKED (strongly supported)
-           wins, pubs with no comparisons wait at the bottom. Tap a pub, then
-           a pub in an ADJACENT band, to answer "who did you prefer?" — the
-           comparison record itself is the unchanged js/ranking.js engine.
-           Reachable with an empty tour: nothing to rank → say so. -->
+      <!-- v0.7.0: the always-available ranking tab — the night's order as a
+           comparison PANEL (A/B selectors + answer row + undo/skip + the
+           comparison matrix), a RANKING LIST (deriveOrder's order, visited
+           marked, unvisited muted) and a ranking GRAPH (hand-rolled SVG: every
+           win an arrow between any two bands, dashed when it contradicts the
+           consensus). Reachable with an empty tour: nothing to rank → say so. -->
       <div id="rank-view" hidden>
-        <div class="card" id="rank-bands-card">
-          <h2>🍻 Night's order</h2>
-          <div id="rank-bands"></div>
-          <div class="hint" id="rank-hint"></div>
+        <div class="card" id="rank-panel-card">
+          <h2>⚖️ Compare</h2>
+          <div id="rank-ab"></div>
+          <div id="rank-matrix"></div>
         </div>
-        <div class="card" id="rank-compare" hidden></div>
-
-        <!-- v0.7.0 item 2: the ranking chart — rank (best → worst, left to
-             right) × confidence (top = most preferred). Nodes share an x
-             within a band; edges ONLY between adjacent bands, labelled with
-             the win–loss record (solid = a locked win, dashed = weak).
-             Tap/hover a node → name + record. Hand-rolled canvas — no d3. -->
+        <div class="card" id="rank-list-card">
+          <h2>🍻 Night's order</h2>
+          <label class="rank-toggle"><input type="checkbox" id="rank-visited-only"> Visited only</label>
+          <div id="rank-list"></div>
+        </div>
         <div class="card" id="rank-chart-card" hidden>
-          <h2>Ranking chart</h2>
+          <h2>Ranking graph</h2>
           <div id="rank-chart-wrap">
-            <canvas id="rank-chart" aria-label="Ranking chart — pubs by band (left = best) and confidence (top = most preferred)"></canvas>
+            <div id="rank-chart-svg"></div>
             <div id="rank-tip" hidden></div>
           </div>
-          <div class="hint">left = best · top = most preferred · lines join adjacent bands — solid = a locked win</div>
+          <div class="hint">left = best · every win is an arrow · dashed = contradicts the consensus</div>
         </div>
+        <div class="hint" id="rank-hint"></div>
       </div>
     </section>
   </main>

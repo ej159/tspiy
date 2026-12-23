@@ -33,9 +33,9 @@ import {
 } from './oncrawl.js';
 import { journeyLog, crawlStats, travelledLegs, buildJourneyJson, buildJourneyGpx, resolveStop, rankedStops } from './journey.js';
 import {
-  recordComparison, prefScore,
+  recordComparison, undoComparison, deriveOrder, nextPair, pairKey, validComparison, prefScore,
 } from './ranking.js';
-import { bands, bandEdges, confidence, pubStats } from './rankinggraph.js'; // v0.7.0: the ranking graph layer (bands + chart edges over the engine)
+import { bands, winArrows, pubStats } from './rankinggraph.js'; // v0.7.0: the ranking graph layer (bands + win arrows over the engine)
 import { launchConfetti } from './confetti.js';
 import { buildTourExport, parseTourImport, applyTourImport } from './tourfile.js';
 import {
@@ -65,8 +65,8 @@ let dinnerFormOpen = false; // planner: dinner card shows the picker even with n
 let solving = false;        // a Drive solve is in flight
 let matrixHint = null;      // visible "road times unavailable — using crow" hint
 let selectedPoiId = null;   // on-crawl: pub picked for the Location card
-let rankPick = null;        // v0.7.0 item 1: rank tab — the pub picked for a head-to-head
-let rankPair = null;        // v0.7.0 item 1: rank tab — the pending {a, b} awaiting an answer
+let rankA = null;           // v0.7.0: A/B selector — the LEFT pub of the pending comparison (or null)
+let rankB = null;           // v0.7.0: A/B selector — the RIGHT pub (or null)
 let crawlStartMinutes = nowMinutes(); // crawl start time (default: now, editable)
 let lastPlan = null;        // v0.4.2: the last Plan tour's report (transient):
                             // { droppedIds, reason, violation, feasible, fellBack } —
@@ -146,8 +146,9 @@ $('#radius-slider').addEventListener('input', (e) => {
 $('#mode-planner').addEventListener('click', () => setMode('planner'));
 $('#mode-oncrawl').addEventListener('click', () => setMode('oncrawl'));
 $('#mode-rank').addEventListener('click', () => setMode('rank')); // v0.7.0 item 1: the always-available Rank tab
-// v0.7.0 item 2: keep the ranking chart crisp across rotation / resize.
-window.addEventListener('resize', () => { if (state.mode === 'rank') render(); });
+// v0.7.0: the ranking graph is SVG with a fixed viewBox — it scales to the card
+// on its own, so there is NO resize re-render (the v0.7.0-item-2 canvas needed
+// one; the SVG does not).
 $('#pub-search').addEventListener('input', (e) => {
   pubFilter = e.target.value;
   render();
@@ -431,8 +432,8 @@ function setMode(mode) {
   disarmEnd(); // v0.5 item f: switching views cancels a pending end-crawl arm
   pickStart = false;
   pickDinner = false;
-  rankPick = null; // v0.7.0 item 1: a half-done comparison does not survive a view switch
-  rankPair = null;
+  rankA = null; // v0.7.0: a half-done comparison does not survive a view switch
+  rankB = null;
   // v0.7.0 item 1: 'rank' is NOT gated on the tour — the Rank tab is reachable
   // with an empty route (nothing to rank → it says so). Only On the crawl needs
   // a route.
@@ -1024,38 +1025,47 @@ function onPanelClick(e) {
     case 'more-time':
       giveMoreTime(Number(el.dataset.min));
       break;
-    // v0.7.0 item 1: the rank tab's head-to-head. Tap a pub (rank-pick) → tap
-    // a pub in an ADJACENT band (or anyone while everything sits in ONE band —
-    // the bootstrap) → answer "who did you prefer?". The record goes through
-    // the UNCHANGED engine (recordComparison); the bands re-derive on render.
-    case 'rank-pick': {
-      if (rankPick === id) { rankPick = null; rankPair = null; render(); break; } // tap again: cancel
-      if (rankPick && !rankPair) {
-        // Second pick: an opponent for the first — must sit in an ADJACENT band
-        // (bands() over the visited set; one band total → anyone may be picked).
-        const bs = bands(state.comparisons, state.visitedIds);
-        const bi = bs.findIndex((b) => b.pubs.includes(rankPick));
-        const bj = bs.findIndex((b) => b.pubs.includes(id));
-        if (bs.length > 1 && !(bi >= 0 && bj >= 0 && Math.abs(bi - bj) === 1)) {
-          flashHint('Compare across a band boundary — pick a pub from the band above or below.');
-          break;
-        }
-        rankPair = { a: rankPick, b: id };
+    // v0.7.0: the Rank tab's comparison panel. Answer records rankA vs rankB
+    // through the UNCHANGED engine (recordComparison); a later answer for the
+    // same pair REPLACES it (deriveOrder is last-answer-wins). Undo reverses the
+    // last record (and its pubPrefs fold); Skip clears the selection. Taps on a
+    // list item / graph node (rank-load) and a matrix cell (rank-cell) load the
+    // A/B side.
+    case 'rank-answer': {
+      if (!rankA || !rankB) break;
+      const win = el.dataset.win === 'a' || el.dataset.win === 'b' ? el.dataset.win : 'tie';
+      if (recordComparison(state, rankA, rankB, win, Date.now())) {
+        rankA = null;
+        rankB = null; // re-pick to replace — the matrix cell now shows the latest
+        save();
         render();
-        break;
       }
-      rankPick = id;
-      rankPair = null;
+      break;
+    }
+    case 'rank-undo': {
+      if (undoComparison(state)) {
+        save();
+        render();
+      }
+      break;
+    }
+    case 'rank-skip': {
+      rankA = null;
+      rankB = null;
       render();
       break;
     }
-    case 'rank-answer': {
-      if (!rankPair) break;
-      const win = el.dataset.win === 'a' || el.dataset.win === 'b' ? el.dataset.win : 'tie';
-      if (recordComparison(state, rankPair.a, rankPair.b, win, Date.now())) {
-        rankPick = null;
-        rankPair = null;
-        save();
+    case 'rank-load': { // a list item / graph node tap → toggle it into A or B
+      rankToggleLoad(id);
+      break;
+    }
+    case 'rank-cell': { // a matrix cell tap → load that pair (row → A, column → B)
+      const u = rankUniverse();
+      const a = u[Number(el.dataset.i)];
+      const b = u[Number(el.dataset.j)];
+      if (a && b && a !== b) {
+        rankA = a;
+        rankB = b;
         render();
       }
       break;
@@ -2535,241 +2545,304 @@ function renderLocationBox(vm) {
     </div>`;
 }
 
-// v0.7.0 item 1: the RANK tab — the night's order as BANDS (js/rankinggraph.js
-// bands(): consecutive runs of deriveOrder's total order that no LOCKED win
-// straddles; pubs with no comparisons wait, muted, in the trailing band). Tap
-// a pub → tap a pub in an ADJACENT band (or anyone, with a single band — the
-// bootstrap) → "who did you prefer?" — the answer goes through the UNCHANGED
-// comparison engine (recordComparison) and the bands re-derive live. The old
-// alarm prompt (#rank-card) and the live ratings card (#rank-view-card) are
-// replaced by this tab; the done card's night's order (rankedStops) is untouched.
-function renderRankView() {
-  const bs = bands(state.comparisons, state.visitedIds);
-  const wrap = $('#rank-bands');
-  const hint = $('#rank-hint');
-  // -- the pending head-to-head, when one is picked --
-  const cmp = $('#rank-compare');
-  if (rankPair) {
-    const A = resolveStop(state, rankPair.a);
-    const B = resolveStop(state, rankPair.b);
-    cmp.hidden = false;
-    cmp.innerHTML = `
-      <div class="sub-title">Does ${esc(A.name)} beat ${esc(B.name)}?</div>
-      <div class="row rank-choices">
-        <button class="btn" type="button" data-action="rank-answer" data-win="a" title="${esc(A.name)} beats ${esc(B.name)}">🍺 ${esc(A.name)}</button>
-        <button class="btn ghost" type="button" data-action="rank-answer" data-win="tie" title="About the same">≈ Same</button>
-        <button class="btn" type="button" data-action="rank-answer" data-win="b" title="${esc(B.name)} beats ${esc(A.name)}">🍺 ${esc(B.name)}</button>
-      </div>
-      <div class="hint">The answer records a comparison — the bands re-derive straight away.</div>`;
-  } else {
-    cmp.hidden = true;
-    cmp.innerHTML = '';
+// v0.7.0: the Rank tab's stop universe — the night's pubs, numbered in route
+// order (routeIds first, then any visited stop not on the route). The
+// Visited-only toggle (persisted, default off) narrows it to the visited stops.
+function rankUniverse() {
+  const ids = [];
+  const seen = new Set();
+  const push = (id) => {
+    if (typeof id === 'string' && id && !seen.has(id)) { seen.add(id); ids.push(id); }
+  };
+  for (const id of state.routeIds || []) push(id);
+  for (const id of state.visitedIds || []) push(id);
+  if (state.rankVisitedOnly) {
+    const visited = new Set(state.visitedIds || []);
+    return ids.filter((id) => visited.has(id));
   }
-  // -- nothing to rank (yet) --
-  if (!bs.length) {
-    wrap.innerHTML = '';
+  return ids;
+}
+
+// v0.7.0: tap-to-load — a list item or graph node tap toggles the pub into the
+// A/B selection: fill A, then B; tap a loaded pub to unload it; a further pick
+// replaces A. Predictable, no modifier keys.
+function rankToggleLoad(id) {
+  if (typeof id !== 'string' || !id) return;
+  if (rankA === id) rankA = null;
+  else if (rankB === id) rankB = null;
+  else if (!rankA) rankA = id;
+  else if (!rankB) rankB = id;
+  else rankA = id;
+  render();
+}
+
+// v0.7.0: the A/B comparison controls — two selects (the universe) + the answer
+// row (A wins · ≈ Same · B wins) + undo ↩ / skip ⏭. The answer buttons carry the
+// picked names and stay disabled until BOTH sides are set.
+function rankPanelHtml(universe) {
+  const opt = (sel) => universe.map((id) => {
+    const s = resolveStop(state, id);
+    return `<option value="${esc(id)}"${id === sel ? ' selected' : ''}>${esc(s.name)}</option>`;
+  }).join('');
+  const ready = !!(rankA && rankB);
+  const dis = ready ? '' : ' disabled';
+  const aName = rankA ? resolveStop(state, rankA).name : 'A';
+  const bName = rankB ? resolveStop(state, rankB).name : 'B';
+  return `
+    <div class="row rank-ab">
+      <select class="rank-select" id="rank-sel-a" aria-label="Pub A"><option value="">A…</option>${opt(rankA)}</select>
+      <span class="rank-vs">vs</span>
+      <select class="rank-select" id="rank-sel-b" aria-label="Pub B"><option value="">B…</option>${opt(rankB)}</select>
+    </div>
+    <div class="row rank-choices">
+      <button class="btn" type="button" data-action="rank-answer" data-win="a"${dis}>🍺 ${esc(aName)}</button>
+      <button class="btn ghost" type="button" data-action="rank-answer" data-win="tie"${dis}>≈ Same</button>
+      <button class="btn" type="button" data-action="rank-answer" data-win="b"${dis}>🍺 ${esc(bName)}</button>
+    </div>
+    <div class="row rank-tools">
+      <button class="btn ghost tiny" type="button" data-action="rank-undo">↩ Undo</button>
+      <button class="btn ghost tiny" type="button" data-action="rank-skip">⏭ Skip</button>
+    </div>`;
+}
+
+// v0.7.0: the comparison matrix — rows × columns are the universe's stops,
+// numbered (the stop-number axes). A cell is the LATEST comparison between the
+// two stops (re-answering REPLACES it): green = the row beat the column, red =
+// the column beat the row, grey = a tie, dark = never compared. The current
+// stop's axes are amber; the suggested pair (nextPair) carries a dashed outline.
+// Tap a cell → load that pair into A/B. ~28px cells, scrollable when wide.
+function rankMatrixHtml(universe) {
+  const n = universe.length;
+  const cur = state.checkIn && state.checkIn.id;
+  const latest = new Map(); // pair key → the last record for that pair
+  for (const c of state.comparisons || []) {
+    if (!validComparison(c)) continue;
+    latest.set(pairKey(c.a, c.b), c);
+  }
+  const curId = universe.includes(cur) ? cur : universe[0];
+  const sug = nextPair(universe, state.comparisons, curId);
+  const sugKey = sug ? pairKey(sug.a, sug.b) : null;
+  const name = (i) => resolveStop(state, universe[i]).name;
+  let h = '<div class="rank-mx-scroll"><table class="rank-mx"><thead><tr><th class="rank-mx-corner"></th>';
+  for (let j = 0; j < n; j++) h += `<th class="rank-mx-num${universe[j] === cur ? ' cur' : ''}">${j + 1}</th>`;
+  h += '</tr></thead><tbody>';
+  for (let i = 0; i < n; i++) {
+    h += `<tr><th class="rank-mx-num${universe[i] === cur ? ' cur' : ''}">${i + 1}</th>`;
+    for (let j = 0; j < n; j++) {
+      if (i === j) { h += '<td class="rank-mx-cell dark"></td>'; continue; }
+      const key = pairKey(universe[i], universe[j]);
+      const rec = latest.get(key);
+      let cls = 'dark';
+      let title = `${name(i)} vs ${name(j)} — not compared`;
+      if (rec && rec.win === 'tie') {
+        cls = 'grey';
+        title = `${name(i)} vs ${name(j)} — about the same`;
+      } else if (rec) {
+        const rowWins = (rec.win === 'a' && rec.a === universe[i]) || (rec.win === 'b' && rec.b === universe[i]);
+        cls = rowWins ? 'green' : 'red';
+        title = rowWins ? `${name(i)} beats ${name(j)}` : `${name(j)} beats ${name(i)}`;
+      }
+      const isSug = sugKey && key === sugKey;
+      h += `<td class="rank-mx-cell ${cls}${isSug ? ' suggested' : ''}" data-action="rank-cell" data-i="${i}" data-j="${j}" title="${esc(title)}"></td>`;
+    }
+    h += '</tr>';
+  }
+  return h + '</tbody></table></div>';
+}
+
+// v0.7.0: the ranking list — deriveOrder's TOTAL order over the universe (best
+// first), every stop listed. Visited stops are marked ✓; unvisited wait muted.
+// Tap an item → toggle it into the A/B selection. The flat order; the graph
+// groups the same order into bands.
+function rankListHtml(universe) {
+  const order = deriveOrder(universe, state.comparisons);
+  const visited = new Set(state.visitedIds || []);
+  const items = order.map((id, i) => {
+    const s = resolveStop(state, id);
+    const isVisited = visited.has(id);
+    const inPair = rankA === id || rankB === id;
+    return `<li class="rank-list-item${isVisited ? '' : ' muted'}${inPair ? ' pair' : ''}" data-action="rank-load" data-id="${esc(id)}">`
+      + `<span class="rank-list-num">${i + 1}</span>`
+      + `<span class="rank-list-name">${isVisited ? '✓ ' : ''}${esc(s.name)}</span></li>`;
+  }).join('');
+  return `<ol class="rank-list">${items}</ol>`;
+}
+
+// v0.7.0: the RANK tab — the night's order, always available. THREE views of one
+// record: the comparison PANEL (A/B selectors + answer row + undo/skip + the
+// matrix), the RANKING LIST (deriveOrder's order, visited marked, unvisited
+// muted), and the ranking GRAPH (js/rankinggraph.js winArrows as SVG — every win
+// an arrow between any two bands, dashed when it contradicts the consensus). All
+// read the SAME state.comparisons; answers go through the unchanged engine
+// (recordComparison / undoComparison).
+function renderRankView() {
+  const universe = rankUniverse();
+  const bs = bands(state.comparisons, universe);
+  const hint = $('#rank-hint');
+  const vToggle = $('#rank-visited-only');
+  if (vToggle) vToggle.checked = !!state.rankVisitedOnly;
+  // -- nothing to rank (yet): an empty tour and no visits --
+  if (!universe.length) {
+    $('#rank-ab').innerHTML = '';
+    $('#rank-matrix').innerHTML = '';
+    $('#rank-list').innerHTML = '';
+    $('#rank-chart-card').hidden = true;
     hint.textContent = 'Nothing to rank yet — start a crawl and check in at pubs; '
       + 'the comparisons you make there build the night’s order here, any time.';
     return;
   }
-  // -- the bands, best first --
-  wrap.innerHTML = bs.map((band, i) => {
-    const label = band.unranked
-      ? 'Not compared yet'
-      : (i === 0 ? 'Band 1 · best' : `Band ${i + 1}`);
-    const rows = band.pubs.map((id) => {
-      const s = resolveStop(state, id);
-      const cls = rankPair && (rankPair.a === id || rankPair.b === id) ? ' pair'
-        : rankPick === id ? ' picked' : '';
-      return `<button class="btn tiny rank-pub${cls}" type="button" data-action="rank-pick" data-id="${esc(id)}">${esc(s.name)}</button>`;
-    }).join('');
-    return `<div class="rank-band${band.unranked ? ' unranked' : ''}">
-      <div class="rank-band-head">${esc(label)}</div>
-      <div class="chip-row">${rows}</div>
-    </div>`;
-  }).join('');
-  // -- the hint line --
+  $('#rank-ab').innerHTML = rankPanelHtml(universe);
+  $('#rank-matrix').innerHTML = rankMatrixHtml(universe);
+  $('#rank-list').innerHTML = rankListHtml(universe);
+  // -- the hint --
   const nComps = (state.comparisons || []).length;
-  if (bs.length === 1 && bs[0].pubs.length === 1) {
-    hint.textContent = 'One pub so far — check in at more pubs on the crawl to compare them.';
-  } else if (rankPick) {
-    const picked = resolveStop(state, rankPick);
-    hint.textContent = bs.length > 1
-      ? `Comparing ${picked.name} — tap a pub in the band above or below (tap it again to cancel).`
-      : `Comparing ${picked.name} — tap another pub to compare (tap it again to cancel).`;
+  const aName = rankA ? resolveStop(state, rankA).name : null;
+  const bName = rankB ? resolveStop(state, rankB).name : null;
+  if (aName && bName) {
+    hint.textContent = `Comparing ${aName} vs ${bName} — who did you prefer?`;
+  } else if (aName) {
+    hint.textContent = `${aName} picked — tap a second pub (a matrix cell, a list item or a graph node) to compare.`;
   } else {
-    hint.textContent = `${nComps} comparison${nComps === 1 ? '' : 's'} · best band first — `
-      + 'tap a pub, then a pub in an adjacent band, to ask who did you prefer.';
+    hint.textContent = `${nComps} comparison${nComps === 1 ? '' : 's'} · `
+      + 'tap a matrix cell, a pub in the list, or a graph node to start comparing.';
   }
-  drawRankChart(bs);
+  drawRankChart(bs, universe);
 }
 
-// v0.7.0 item 2: the RANKING CHART — hand-rolled canvas (no d3, like
-// confetti.js). x = band (best left, right), y = confidence in [-1, 1] (top =
-// most preferred); edges ONLY between adjacent bands (js/rankinggraph.js
-// bandEdges), labelled with the winner-first win–loss record — solid = a
-// locked win, dashed = weak evidence. Nodes share an x within a band; exact
-// confidence ties fan out horizontally so overlapping nodes stay tappable.
-// Tap/hover a node → the #rank-tip tooltip (name + record). The card shows
-// once at least one pub is ranked; the pure data (bands/edges/confidence) is
-// unit-tested in Node — only the pixels live here.
-let rankChartNodes = []; // last-drawn node hit areas, CSS px: {id, x, y, r, name, w, l, t}
-
-function drawRankChart(bs) {
+// v0.7.0: the ranking GRAPH — hand-rolled SVG (no d3). One node per pub, x =
+// band (best left), y = fanned within the band; EVERY win is an arrow between the
+// winner's and loser's nodes (js/rankinggraph.js winArrows) — ANY two bands, not
+// just adjacent. A win that contradicts the consensus order is DASHED; a tie
+// draws nothing. No confidence layer (the spec dropped it). Tap a node → load it
+// into A/B; hover → the #rank-tip record. A fixed viewBox scales the graph to the
+// card width, so no resize re-render is needed. The pure data (bands/winArrows)
+// is unit-tested in Node — only the pixels live here.
+function drawRankChart(bs, universe) {
   const card = $('#rank-chart-card');
-  const ranked = bs.some((b) => !b.unranked);
-  card.hidden = !ranked;
+  const wrap = $('#rank-chart-wrap');
   const tip = $('#rank-tip');
   tip.hidden = true; // a redraw invalidates any open tooltip
-  rankChartNodes = [];
-  if (!ranked) return;
-  const canvas = $('#rank-chart');
-  const wrap = $('#rank-chart-wrap');
-  const W = Math.max(240, Math.round(wrap.clientWidth) || 320);
-  const H = 240;
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  canvas.width = Math.round(W * dpr);
-  canvas.height = Math.round(H * dpr);
-  canvas.style.width = W + 'px';
-  canvas.style.height = H + 'px';
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const ranked = bs.some((b) => !b.unranked);
+  card.hidden = !ranked;
+  const host = $('#rank-chart-svg');
+  if (!ranked) { host.innerHTML = ''; return; }
+  const W = 640;
+  const H = 300;
+  const padL = 34;
+  const padR = 34;
+  const padT = 20;
+  const padB = 34;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const n = bs.length;
+  const bandX = (i) => (n === 1 ? W / 2 : padL + ((i + 0.5) * plotW) / n);
   // Theme colours from the CSS tokens — one source of truth, no duplicates.
   const css = getComputedStyle(document.documentElement);
   const col = (name, fb) => (css.getPropertyValue(name) || '').trim() || fb;
   const C_BLUE = col('--blue', '#4f9ddc');
   const C_MUTED = col('--muted', '#9a9ab0');
   const C_GREEN = col('--green', '#58c98a');
-  const C_TEXT = col('--text', '#ececf1');
   const C_CARD = col('--card', '#232338');
-  const C_LINE = col('--line', '#33334d');
-
-  const padL = 18, padR = 18, padT = 16, padB = 24;
-  const n = bs.length;
-  const bandX = (i) => (n === 1 ? W / 2 : padL + (i * (W - padL - padR)) / (n - 1));
-  const yOf = (conf) => padT + (1 - (conf + 1) / 2) * (H - padT - padB);
-
-  // -- nodes: one per pub, positioned by band (x) and confidence (y) --
+  // -- nodes: one per pub, fanned down the band's column --
+  const nodeOf = new Map();
   const nodes = [];
   bs.forEach((band, i) => {
-    const placed = band.pubs.map((id) => ({ id, conf: confidence(state.comparisons, id) }));
-    // Fan exact-confidence ties apart so they don't stack into one untappable blob.
-    const count = new Map();
-    for (const p of placed) count.set(p.conf, (count.get(p.conf) || 0) + 1);
-    const seen = new Map();
-    for (const p of placed) {
-      const k = seen.get(p.conf) || 0;
-      seen.set(p.conf, k + 1);
-      const total = count.get(p.conf);
-      const x = bandX(i) + (total > 1 ? (k - (total - 1) / 2) * 14 : 0);
-      const s = pubStats(state.comparisons, p.id);
-      nodes.push({
-        id: p.id, x, y: yOf(p.conf), r: 7,
-        name: resolveStop(state, p.id).name, w: s.w, l: s.l, t: s.t,
-        unranked: band.unranked,
-      });
-    }
+    const m = band.pubs.length;
+    band.pubs.forEach((id, j) => {
+      const s = pubStats(state.comparisons, id);
+      const nd = {
+        id, x: bandX(i), y: padT + ((j + 0.5) * plotH) / m, r: 8,
+        name: resolveStop(state, id).name, w: s.w, l: s.l, t: s.t, unranked: band.unranked,
+      };
+      nodes.push(nd);
+      nodeOf.set(id, nd);
+    });
   });
-  const nodeOf = new Map(nodes.map((nd) => [nd.id, nd]));
-
-  // -- the faint "even" line at confidence 0 --
-  ctx.strokeStyle = C_LINE;
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(padL - 6, yOf(0));
-  ctx.lineTo(W - padR + 6, yOf(0));
-  ctx.stroke();
-
-  // -- edges (adjacent bands only): solid = locked, dashed = weak --
-  for (const e of bandEdges(state.comparisons, state.visitedIds)) {
-    const A = nodeOf.get(e.a);
-    const B = nodeOf.get(e.b);
+  // -- arrows: every win, winner → loser; dashed when it contradicts --
+  let arrows = '';
+  for (const ar of winArrows(state.comparisons, universe)) {
+    const A = nodeOf.get(ar.winner);
+    const B = nodeOf.get(ar.winner === ar.a ? ar.b : ar.a);
     if (!A || !B) continue;
-    ctx.strokeStyle = e.locked ? C_GREEN : C_MUTED;
-    ctx.lineWidth = e.locked ? 2 : 1.5;
-    ctx.setLineDash(e.locked ? [] : [5, 4]);
-    ctx.beginPath();
-    ctx.moveTo(A.x, A.y);
-    ctx.lineTo(B.x, B.y);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    // Winner-first record at the midpoint, haloed so lines never eat the text.
-    const label = e.winner === e.a ? `${e.w}–${e.l}` : `${e.l}–${e.w}`;
-    const mx = (A.x + B.x) / 2;
-    const my = (A.y + B.y) / 2;
-    ctx.font = '10px system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.lineWidth = 3;
-    ctx.strokeStyle = C_CARD;
-    ctx.strokeText(label, mx, my);
-    ctx.fillStyle = C_TEXT;
-    ctx.fillText(label, mx, my);
+    const dx = B.x - A.x;
+    const dy = B.y - A.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const ux = dx / len;
+    const uy = dy / len;
+    // Trim to the node rims so the arrowhead sits on the loser's edge.
+    const x1 = A.x + ux * A.r;
+    const y1 = A.y + uy * A.r;
+    const x2 = B.x - ux * B.r;
+    const y2 = B.y - uy * B.r;
+    const stroke = ar.dashed ? C_MUTED : C_GREEN;
+    const dash = ar.dashed ? ' stroke-dasharray="5 4"' : '';
+    const marker = ar.dashed ? 'url(#ar-d)' : 'url(#ar-s)';
+    arrows += `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="${stroke}" stroke-width="1.6"${dash} marker-end="${marker}"/>`;
   }
-
   // -- band labels along the bottom --
-  ctx.font = '9px system-ui, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'alphabetic';
-  ctx.fillStyle = C_MUTED;
+  let labels = '';
   bs.forEach((band, i) => {
-    ctx.fillText(band.unranked ? 'not ranked' : `Band ${i + 1}`, bandX(i), H - 8);
+    labels += `<text x="${bandX(i).toFixed(1)}" y="${H - 12}" text-anchor="middle" font-size="10" fill="${C_MUTED}">${esc(band.unranked ? 'not ranked' : `Band ${i + 1}`)}</text>`;
   });
-
-  // -- nodes on top --
+  // -- nodes on top (tap → load, hover → tooltip; the record rides in data-*) --
+  let dots = '';
   for (const nd of nodes) {
-    ctx.beginPath();
-    ctx.arc(nd.x, nd.y, nd.r, 0, Math.PI * 2);
-    ctx.fillStyle = nd.unranked ? C_MUTED : C_BLUE;
-    ctx.fill();
-    ctx.lineWidth = 2;
-    ctx.strokeStyle = C_CARD;
-    ctx.stroke();
+    dots += `<circle data-id="${esc(nd.id)}" data-name="${esc(nd.name)}" data-w="${nd.w}" data-l="${nd.l}" data-t="${nd.t}" `
+      + `cx="${nd.x.toFixed(1)}" cy="${nd.y.toFixed(1)}" r="${nd.r}" fill="${nd.unranked ? C_MUTED : C_BLUE}" stroke="${C_CARD}" stroke-width="2"/>`;
   }
-  rankChartNodes = nodes;
+  host.innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Ranking graph — pubs by band, every win an arrow">
+    <defs>
+      <marker id="ar-s" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="4" markerHeight="4" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="${C_GREEN}"/></marker>
+      <marker id="ar-d" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="4" markerHeight="4" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="${C_MUTED}"/></marker>
+    </defs>
+    ${arrows}${labels}${dots}
+  </svg>`;
 }
 
-// Hit-test the chart nodes for the tooltip (CSS px, canvas-local coords).
-function rankChartHit(e) {
-  const rect = $('#rank-chart').getBoundingClientRect();
-  const x = e.clientX - rect.left;
-  const y = e.clientY - rect.top;
-  let best = null;
-  for (const nd of rankChartNodes) {
-    const d = Math.hypot(nd.x - x, nd.y - y);
-    if (d <= nd.r + 5 && (!best || d < best.d)) best = { nd, d };
-  }
-  return best ? best.nd : null;
-}
-
-// v0.7.0 item 2: the chart's tooltip — tap (touch) or hover (mouse) a node →
-// name + record; tap/hover empty canvas or leave → hide. One-shot wiring;
-// the nodes it hit-tests are whatever drawRankChart drew last.
+// v0.7.0: the graph's interaction — SVG nodes are real elements, so tap/hover
+// work through event delegation on the wrap (which survives each redraw). Tap a
+// node → load it into A/B; hover → the #rank-tip record. The A/B selects and the
+// Visited-only toggle are 'change' events, delegated on the rank view (the
+// selects are re-rendered each time; the toggle is stable).
 {
-  const chart = $('#rank-chart');
+  const wrap = $('#rank-chart-wrap');
   const tip = $('#rank-tip');
-  const showTip = (nd) => {
-    const rec = nd.w + nd.l + nd.t === 0
+  const showTip = (c) => {
+    const w = Number(c.dataset.w) || 0;
+    const l = Number(c.dataset.l) || 0;
+    const t = Number(c.dataset.t) || 0;
+    const rec = w + l + t === 0
       ? 'not compared yet'
-      : `${nd.w}W · ${nd.l}L${nd.t ? ` · ${nd.t}T` : ''}`;
-    tip.innerHTML = `<strong>${esc(nd.name)}</strong> · ${rec}`;
+      : `${w}W · ${l}L${t ? ` · ${t}T` : ''}`;
+    tip.innerHTML = `<strong>${esc(c.dataset.name)}</strong> · ${rec}`;
     tip.hidden = false;
-    // Clamp inside the wrap; flip below the node near the top edge.
-    const below = nd.y < 42;
+    // Position over the node, in wrap-local pixels; flip below near the top.
+    const wr = wrap.getBoundingClientRect();
+    const cr = c.getBoundingClientRect();
+    const cx = cr.left + cr.width / 2 - wr.left;
+    const cy = cr.top - wr.top;
+    const below = cy < 42;
     tip.classList.toggle('below', below);
-    tip.style.left = Math.min(Math.max(nd.x, 56), chart.clientWidth - 56) + 'px';
-    tip.style.top = (below ? nd.y + 13 : nd.y - 13) + 'px';
+    tip.style.left = Math.min(Math.max(cx, 56), wr.width - 56) + 'px';
+    tip.style.top = (below ? cy + cr.height + 6 : cy - 6) + 'px';
   };
-  chart.addEventListener('click', (e) => {
-    const nd = rankChartHit(e);
-    if (nd) showTip(nd); else tip.hidden = true;
+  wrap.addEventListener('mouseover', (e) => {
+    const c = e.target.closest && e.target.closest('circle[data-id]');
+    if (c) showTip(c);
   });
-  chart.addEventListener('mousemove', (e) => {
-    const nd = rankChartHit(e);
-    if (nd) showTip(nd); else tip.hidden = true;
+  wrap.addEventListener('mouseout', (e) => {
+    if (e.target.closest && e.target.closest('circle[data-id]')) tip.hidden = true;
   });
-  chart.addEventListener('mouseleave', () => { tip.hidden = true; });
+  wrap.addEventListener('click', (e) => {
+    const c = e.target.closest && e.target.closest('circle[data-id]');
+    if (c) rankToggleLoad(c.dataset.id);
+  });
+  $('#rank-view').addEventListener('change', (e) => {
+    const t = e.target;
+    if (t.id === 'rank-sel-a') { rankA = t.value || null; render(); }
+    else if (t.id === 'rank-sel-b') { rankB = t.value || null; render(); }
+    else if (t.id === 'rank-visited-only') { state.rankVisitedOnly = t.checked; save(); render(); }
+  });
 }
 
 // v0.4.15 item 2: the crawl-complete STATS screen — shown ONLY in the

@@ -135,33 +135,93 @@ main {
 .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .row.spread { justify-content: space-between; }
 
-/* v0.7.0 item 1: the rank tab's head-to-head answer buttons — three equal
-   columns that wrap on narrow screens (the two pub names get the room). */
+/* v0.7.0: the rank tab's answer buttons — three equal columns that wrap on
+   narrow screens (the two pub names get the room). */
 .rank-choices .btn { flex: 1 1 0; min-width: 120px; }
 
-/* v0.7.0 item 1: the RANK tab — stacked band blocks. Each block is a run of
-   pubs about the same rank (chips); boundaries come only from locked wins
-   (js/rankinggraph.js). .picked = the first pick of a head-to-head, .pair =
-   the pending pair; the unranked band waits muted at the bottom. */
-.rank-band { margin: 10px 0; }
-.rank-band-head {
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 1px;
-  color: var(--muted);
-  margin-bottom: 5px;
+/* v0.7.0: the A/B comparison controls — two selects + "vs", the undo/skip row
+   and the Visited-only toggle. */
+.rank-ab { margin: 4px 0 8px; }
+.rank-select {
+  flex: 1 1 0;
+  min-width: 120px;
+  padding: 8px 10px;
+  background: var(--card-2);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font: inherit;
 }
-.rank-band.unranked .rank-band-head { opacity: 0.75; }
-.rank-band.unranked .rank-pub { opacity: 0.55; }
-.rank-pub { border-radius: 999px; padding: 5px 11px; font-size: 13px; }
-.rank-pub.picked { border-color: var(--amber); color: var(--amber); }
-.rank-pub.pair { border-color: var(--blue); color: var(--blue); }
+.rank-vs { color: var(--muted); font-size: 13px; }
+.rank-tools { margin: 8px 0; }
+.rank-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--muted);
+  margin: 2px 0 8px;
+  cursor: pointer;
+}
 
-/* v0.7.0 item 2: the ranking chart — canvas card. The wrap is the tooltip's
-   positioning context; the canvas sets its own inline size from its measured
-   width (drawRankChart), so no width here. */
+/* v0.7.0: the comparison matrix — ~28px cells, scrollable when wide. Row/col
+   axes are the stop numbers; .cur = the current stop's axes (amber). A cell is
+   the LATEST comparison: .green row won, .red column won, .grey tie, .dark none.
+   .suggested (nextPair) carries a dashed outline. */
+.rank-mx-scroll { overflow: auto; max-height: 320px; margin: 6px 0; }
+.rank-mx { border-collapse: collapse; }
+.rank-mx th { font-weight: 400; }
+.rank-mx-corner { min-width: 22px; }
+.rank-mx-num {
+  min-width: 28px;
+  height: 22px;
+  font-size: 11px;
+  color: var(--muted);
+  text-align: center;
+}
+.rank-mx-num.cur { color: var(--amber); font-weight: 700; }
+.rank-mx-cell {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  border: 1px solid var(--bg);
+  cursor: pointer;
+  padding: 0;
+}
+.rank-mx-cell.green { background: var(--green); }
+.rank-mx-cell.red { background: var(--red); }
+.rank-mx-cell.grey { background: var(--muted); }
+.rank-mx-cell.dark { background: var(--card-2); cursor: default; }
+.rank-mx-cell.suggested { outline: 2px dashed var(--amber); outline-offset: -2px; }
+
+/* v0.7.0: the ranking list — deriveOrder's total order, visited marked ✓,
+   unvisited muted. Tap an item to load it into A/B. */
+.rank-list { list-style: none; margin: 4px 0; padding: 0; }
+.rank-list-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.rank-list-item:hover { background: var(--card-2); }
+.rank-list-item.muted { opacity: 0.5; }
+.rank-list-item.pair { outline: 1px solid var(--blue); }
+.rank-list-num {
+  min-width: 20px;
+  text-align: right;
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* v0.7.0: the ranking graph — hand-rolled SVG. The wrap is the tooltip's
+   positioning context; the SVG scales to the card via its viewBox (no inline
+   width), so no resize re-render is needed. */
 #rank-chart-wrap { position: relative; }
-#rank-chart { display: block; touch-action: manipulation; }
+#rank-chart-svg svg { display: block; width: 100%; height: auto; touch-action: manipulation; }
+#rank-chart-svg circle { cursor: pointer; }
 #rank-tip {
   position: absolute;
   transform: translate(-50%, -100%);
@@ -177,7 +237,7 @@ main {
 #rank-tip.below { transform: translate(-50%, 0); }
 
 /* v0.6 item 3: the ratings view — the night's order as a ranked list
-   (the done card still carries it; the Rank tab's bands replaced the live one). */
+   (the done card still carries it). */
 .rank-order { margin: 6px 0; padding-left: 22px; }
 .rank-order li { padding: 2px 0; }
 
