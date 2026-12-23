@@ -40,6 +40,7 @@ import {
 } from '../js/rankinggraph.js';
 import { buildTourExport, parseTourImport, applyTourImport, TOUR_SCHEMA } from '../js/tourfile.js';
 import { matchCandidate, nameScore, tokenizeName, MIN_SCORE } from '../js/placematch.js';
+import { ensureRatings, ratingsEntry, dropRatingsCache, resetRatingsStore } from '../js/placeratings.js';
 import { readFileSync } from 'node:fs';
 
 let passed = 0;
@@ -3875,6 +3876,172 @@ ok('placematch: deterministic tie-break — equal scores keep the FIRST candidat
   assert.strictEqual(matchCandidate(pub, true, cands), matchCandidate(pub, true, cands));
   // Reversed order → the other one wins (order matters, deterministically).
   assert.strictEqual(matchCandidate(pub, true, [second, first]), second);
+});
+
+console.log('placeratings.js: v0.8.0 session cache + fetch orchestration (injectable)');
+
+const R_PUB = { id: 'node/1', name: 'The Falcon', lat: 51.5, lng: -0.1 };
+const rFakeSession = () => {
+  const m = new Map();
+  return {
+    getItem: (k) => (m.has(k) ? m.get(k) : null),
+    setItem: (k, v) => { m.set(k, String(v)); },
+    removeItem: (k) => { m.delete(k); },
+  };
+};
+const rCand = (name, extra = {}) => ({
+  placeId: `pid-${name}`, name, rating: 4.3, userRatingsTotal: 1234,
+  businessStatus: 'OPERATIONAL', mapsUrl: 'https://maps.google.com/?x', ...extra,
+});
+const rRes = (data, ok = true) => ({ ok, status: ok ? 200 : 503, json: async () => data });
+
+await okAsync('placeratings: match flow — fetches, narrows to display fields, caches; second call is free', async () => {
+  resetRatingsStore();
+  let calls = 0;
+  const fetchImpl = async () => { calls++; return rRes({ found: true, candidates: [rCand('The Falcon')] }); };
+  const e1 = await ensureRatings(R_PUB, 'https://w.dev', { fetchImpl });
+  assert.strictEqual(e1.status, 'match');
+  assert.strictEqual(e1.match.placeId, 'pid-The Falcon');
+  assert.strictEqual(e1.match.rating, 4.3);
+  assert.strictEqual(e1.match.userRatingsTotal, 1234);
+  assert.strictEqual(e1.match.mapsUrl, 'https://maps.google.com/?x');
+  assert.ok(Number.isFinite(e1.at), 'the entry carries its timestamp');
+  // TOS surface: Google's name/address are NOT kept in the cached match.
+  assert.ok(!('name' in e1.match) && !('address' in e1.match), 'name/address dropped — minimal surface');
+  const e2 = await ensureRatings(R_PUB, 'https://w.dev', { fetchImpl });
+  assert.strictEqual(e2, e1, 'the cached entry comes back');
+  assert.strictEqual(calls, 1, 'no second request');
+});
+
+await okAsync('placeratings: wire shape — POST JSON, lon (never lng) on the wire, address when present', async () => {
+  resetRatingsStore();
+  let url = null;
+  let init = null;
+  const fetchImpl = async (u, i) => { url = u; init = i; return rRes({ found: true, candidates: [rCand('The Falcon')] }); };
+  await ensureRatings({ ...R_PUB, address: '1 High St' }, 'https://w.dev/lookup', { fetchImpl });
+  assert.strictEqual(url, 'https://w.dev/lookup');
+  assert.strictEqual(init.method, 'POST');
+  assert.strictEqual(init.headers['Content-Type'], 'application/json');
+  const body = JSON.parse(init.body);
+  assert.deepStrictEqual(body, { name: 'The Falcon', lat: 51.5, lon: -0.1, address: '1 High St' });
+  assert.ok(!('lng' in body), 'lon on the wire — never lng');
+});
+
+await okAsync('placeratings: no name match → notFound, cached (no retry)', async () => {
+  resetRatingsStore();
+  let calls = 0;
+  const fetchImpl = async () => { calls++; return rRes({ found: true, candidates: [rCand('Completely Different')] }); };
+  const e1 = await ensureRatings(R_PUB, 'https://w.dev', { fetchImpl });
+  assert.strictEqual(e1.status, 'notFound');
+  assert.strictEqual(e1.match, null);
+  await ensureRatings(R_PUB, 'https://w.dev', { fetchImpl });
+  assert.strictEqual(calls, 1, 'the notFound is cached for the session');
+});
+
+await okAsync('placeratings: found=false → notFound even with a perfect name (Worker distance gate)', async () => {
+  resetRatingsStore();
+  const fetchImpl = async () => rRes({ found: false, candidates: [rCand('The Falcon', { rating: 4.9 })] });
+  const e = await ensureRatings(R_PUB, 'https://w.dev', { fetchImpl });
+  assert.strictEqual(e.status, 'notFound', 'wrong town — nothing within 2 km');
+});
+
+await okAsync('placeratings: network failure → error entry, cached for the session (no retry storm)', async () => {
+  resetRatingsStore();
+  let calls = 0;
+  const fetchImpl = async () => { calls++; throw new Error('network down'); };
+  const e1 = await ensureRatings(R_PUB, 'https://w.dev', { fetchImpl });
+  assert.strictEqual(e1.status, 'error', 'infra failure ≠ notFound');
+  const e2 = await ensureRatings(R_PUB, 'https://w.dev', { fetchImpl });
+  assert.strictEqual(e2.status, 'error');
+  assert.strictEqual(calls, 1, 'a failed fetch is never retried within the session');
+});
+
+await okAsync('placeratings: HTTP error (429/500) → error entry, cached', async () => {
+  resetRatingsStore();
+  let calls = 0;
+  const fetchImpl = async () => { calls++; return rRes({ error: 'daily call limit reached' }, false); };
+  const e1 = await ensureRatings({ id: 'node/2', name: 'The Rose', lat: 51.5, lng: -0.1 }, 'https://w.dev', { fetchImpl });
+  assert.strictEqual(e1.status, 'error');
+  await ensureRatings({ id: 'node/2', name: 'The Rose', lat: 51.5, lng: -0.1 }, 'https://w.dev', { fetchImpl });
+  assert.strictEqual(calls, 1, 'the failure sticks for the session');
+});
+
+await okAsync('placeratings: garbage response body → error (not notFound), cached', async () => {
+  resetRatingsStore();
+  let calls = 0;
+  const fetchImpl = async () => { calls++; return rRes({ nonsense: true }); };
+  const e1 = await ensureRatings({ id: 'node/3', name: 'The Rose', lat: 51.5, lng: -0.1 }, 'https://w.dev', { fetchImpl });
+  assert.strictEqual(e1.status, 'error', 'a body without candidates is infra trouble, not a verdict');
+  await ensureRatings({ id: 'node/3', name: 'The Rose', lat: 51.5, lng: -0.1 }, 'https://w.dev', { fetchImpl });
+  assert.strictEqual(calls, 1);
+});
+
+await okAsync('placeratings: dedupe — concurrent calls for one pub share ONE request', async () => {
+  resetRatingsStore();
+  let calls = 0;
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const fetchImpl = async () => { calls++; await gate; return rRes({ found: true, candidates: [rCand('The Falcon')] }); };
+  const p1 = ensureRatings(R_PUB, 'https://w.dev', { fetchImpl });
+  const p2 = ensureRatings(R_PUB, 'https://w.dev', { fetchImpl });
+  release();
+  const [e1, e2] = await Promise.all([p1, p2]);
+  assert.strictEqual(calls, 1, 'one in-flight request per pub');
+  assert.strictEqual(e1, e2, 'both callers get the same entry');
+});
+
+await okAsync('placeratings: nameless pub → notFound WITHOUT spending a call', async () => {
+  resetRatingsStore();
+  let calls = 0;
+  const fetchImpl = async () => { calls++; return rRes({ found: true, candidates: [] }); };
+  const e = await ensureRatings({ id: 'node/4', name: null, lat: 51.5, lng: -0.1 }, 'https://w.dev', { fetchImpl });
+  assert.strictEqual(e.status, 'notFound', 'an unnamed pub can never match');
+  assert.strictEqual(calls, 0, 'no Worker call for a pub that cannot match');
+});
+
+await okAsync('placeratings: workerUrl empty → null, no fetch (feature off is structural)', async () => {
+  resetRatingsStore();
+  let calls = 0;
+  const fetchImpl = async () => { calls++; return rRes({ found: true, candidates: [] }); };
+  assert.strictEqual(await ensureRatings(R_PUB, '', { fetchImpl }), null);
+  assert.strictEqual(await ensureRatings(R_PUB, null, { fetchImpl }), null);
+  assert.strictEqual(calls, 0);
+});
+
+await okAsync('placeratings: session persistence — entries survive a simulated reload via sessionStorage', async () => {
+  resetRatingsStore();
+  globalThis.sessionStorage = rFakeSession();
+  const fetchImpl = async () => rRes({ found: true, candidates: [rCand('The Falcon')] });
+  await ensureRatings(R_PUB, 'https://w.dev', { fetchImpl });
+  assert.ok(globalThis.sessionStorage.getItem('tspiy.ratings.v1'), 'written to sessionStorage (not localStorage)');
+  dropRatingsCache(); // "page reload" — the in-memory cache goes, the session does not
+  const e = ratingsEntry(R_PUB.id);
+  assert.ok(e && e.status === 'match', 'the session result comes back after a reload');
+  // In-memory fallback (no sessionStorage — Node / private mode): the entry
+  // lives only in the Map and is gone on "reload".
+  delete globalThis.sessionStorage;
+  resetRatingsStore();
+  await ensureRatings(R_PUB, 'https://w.dev', { fetchImpl });
+  dropRatingsCache();
+  assert.strictEqual(ratingsEntry(R_PUB.id), null, 'memory-only entries do not survive a reload');
+});
+
+await okAsync('placeratings: garbage sessionStorage entries are dropped on load (trust boundary)', async () => {
+  resetRatingsStore();
+  globalThis.sessionStorage = rFakeSession();
+  globalThis.sessionStorage.setItem('tspiy.ratings.v1', JSON.stringify({
+    'node/1': { status: 'banana', at: 1 },          // unknown status
+    'node/2': { status: 'notFound', at: 'x' },     // garbage timestamp
+    'node/3': 'not-an-entry',                      // garbage value
+    'node/4': { status: 'error', at: 5 },          // the only valid one
+  }));
+  dropRatingsCache();
+  assert.strictEqual(ratingsEntry('node/1'), null);
+  assert.strictEqual(ratingsEntry('node/2'), null);
+  assert.strictEqual(ratingsEntry('node/3'), null);
+  assert.strictEqual(ratingsEntry('node/4').status, 'error');
+  delete globalThis.sessionStorage;
+  resetRatingsStore();
 });
 
 console.log('\n' + passed + ' checks passed' + (process.exitCode ? ' (with failures)' : ''));
