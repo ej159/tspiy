@@ -1,14 +1,53 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="100" fill="#1b1b2f"/>
-  <!-- pint glass -->
-  <path d="M166 158 L346 158 L324 404 Q322 420 306 420 L206 420 Q190 420 188 404 Z" fill="#f2a33c"/>
-  <!-- highlight -->
-  <path d="M190 178 L228 178 L214 398 L206 398 Z" fill="#ffc46b" opacity="0.65"/>
-  <!-- foam -->
-  <rect x="160" y="126" width="192" height="42" rx="21" fill="#fdf6e8"/>
-  <circle cx="182" cy="126" r="22" fill="#fdf6e8"/>
-  <circle cx="224" cy="110" r="27" fill="#fdf6e8"/>
-  <circle cx="270" cy="104" r="29" fill="#fdf6e8"/>
-  <circle cx="314" cy="114" r="25" fill="#fdf6e8"/>
-  <circle cx="344" cy="130" r="18" fill="#fdf6e8"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="TSPIY app icon: a pint of beer inside a closed pub-crawl route loop">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#182741"/>
+      <stop offset="1" stop-color="#0a1120"/>
+    </linearGradient>
+    <radialGradient id="warm" cx="50%" cy="48%" r="62%">
+      <stop offset="0" stop-color="#f0a63c" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#f0a63c" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="route" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f8bd62"/>
+      <stop offset="1" stop-color="#dd8722"/>
+    </linearGradient>
+    <linearGradient id="beer" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fcc470"/>
+      <stop offset="1" stop-color="#d97f1c"/>
+    </linearGradient>
+    <linearGradient id="foam" gradientUnits="userSpaceOnUse" x1="0" y1="140" x2="0" y2="222">
+      <stop offset="0" stop-color="#fffdf5"/>
+      <stop offset="1" stop-color="#f3e2c2"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="512" height="512" rx="112" fill="url(#tile)"/>
+  <rect width="512" height="512" rx="112" fill="url(#warm)"/>
+  <rect x="16" y="16" width="480" height="480" rx="96" fill="none" stroke="#ffffff" stroke-opacity="0.07" stroke-width="3"/>
+
+  <g>
+    <path d="M297 102 C341 108 381 164 397 205 C413 247 418 317 392 351 C366 385 289 409 243 407 C197 405 132 378 114 338 C96 299 103 209 133 170 C164 131 253 96 297 102 Z"
+          fill="none" stroke="url(#route)" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+    <g fill="#fff3dc">
+      <circle cx="297" cy="102" r="16"/>
+      <circle cx="397" cy="205" r="16"/>
+      <circle cx="392" cy="351" r="16"/>
+      <circle cx="243" cy="407" r="16"/>
+      <circle cx="114" cy="338" r="16"/>
+      <circle cx="133" cy="170" r="16"/>
+    </g>
+  </g>
+
+  <g>
+    <path d="M197 208 L211 350 Q211 364 226 364 L286 364 Q301 364 301 350 L315 208 Z"
+          fill="url(#beer)" stroke="#fff3dc" stroke-width="7" stroke-linejoin="round"/>
+    <rect x="214" y="226" width="10" height="100" rx="5" fill="#fff3dc" opacity="0.3"/>
+    <g fill="url(#foam)">
+      <circle cx="222" cy="190" r="30"/>
+      <circle cx="256" cy="182" r="33"/>
+      <circle cx="291" cy="190" r="30"/>
+    </g>
+    <rect x="198" y="188" width="116" height="26" rx="8" fill="url(#foam)"/>
+  </g>
 </svg>
