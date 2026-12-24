@@ -144,6 +144,8 @@ main {
 .rank-ab { margin: 4px 0 8px; }
 .rank-pairline { flex: 1 1 0; min-width: 120px; font-size: 15px; }
 .rank-vs { color: var(--muted); font-size: 13px; }
+/* v0.10.4 item 2: the A/B area's empty states (fewer than two pubs / ✓ order confirmed). */
+.rank-empty { color: var(--muted); font-size: 14px; margin: 6px 0; }
 .rank-tools { margin: 8px 0; }
 .rank-toggle {
   display: inline-flex;

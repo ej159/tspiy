@@ -34,6 +34,7 @@ import {
 import { journeyLog, crawlStats, travelledLegs, buildJourneyJson, buildJourneyGpx, resolveStop, rankedStops } from './journey.js';
 import {
   recordComparison, undoComparison, deriveOrder, nextPair, pairKey, validComparison, prefScore,
+  autoFillPair, // v0.10.4 item 2: the A/B auto-fill decision (pure, unit-tested)
 } from './ranking.js';
 import { bands, winArrows, pubStats, bandSlots } from './rankinggraph.js'; // v0.7.0: the ranking graph layer (bands + win arrows over the engine); v0.10.0: bandSlots — the d3 graph's deterministic slot targets
 import { codesForPubs } from './abbr.js'; // v0.9.0: deterministic pub codes for the Rank tab's matrix axes + graph nodes
@@ -70,6 +71,11 @@ let matrixHint = null;      // visible "OSRM slow — using straight-line estima
 let selectedPoiId = null;   // on-crawl: pub picked for the Location card
 let rankA = null;           // v0.7.0: the pending comparison's LEFT pub (or null). v0.10.4 item 1: no picker — tap-to-load only.
 let rankB = null;           // v0.7.0: the pending comparison's RIGHT pub (or null)
+// v0.10.4 item 2: pairKeys the user SKIPPED ("not this pair") — excluded from
+// the next suggestion (nextPair's skipKeys) and from the matrix's dashed
+// outline. Transient; cleared by the next answer ("until the next answer") and
+// by a view switch (the same transient session as A/B resets).
+let rankSkipped = new Set();
 // v0.10.0 item 2: the d3 ranking graph's live state — { sim, sig, svgSel, zoom,
 // posById } while a chart is drawn, null otherwise. ONE simulation at a time:
 // every redraw stops the previous one (no leaked timers). sig = the structural
@@ -463,6 +469,7 @@ function setMode(mode) {
   pickDinner = false;
   rankA = null; // v0.7.0: a half-done comparison does not survive a view switch
   rankB = null;
+  rankSkipped.clear(); // v0.10.4 item 2: the skip marks belong to the same transient session
   // v0.7.0 item 1: 'rank' is NOT gated on the tour — the Rank tab is reachable
   // with an empty route (nothing to rank → it says so). Only On the crawl needs
   // a route.
@@ -1057,15 +1064,20 @@ function onPanelClick(e) {
     // v0.7.0: the Rank tab's comparison panel. Answer records rankA vs rankB
     // through the UNCHANGED engine (recordComparison); a later answer for the
     // same pair REPLACES it (deriveOrder is last-answer-wins). Undo reverses the
-    // last record (and its pubPrefs fold); Skip clears the selection. Taps on a
-    // list item / graph node (rank-load) and a matrix cell (rank-cell) load the
-    // A/B side.
+    // last record (and its pubPrefs fold). v0.10.4 item 2: after an answer the
+    // pair clears and render's AUTO-FILL loads the engine's NEXT suggestion —
+    // the button-only run (answer → next pair → answer → …). Skip marks the
+    // shown pair "not this pair" (rankSkipped) so the next suggestion is the
+    // following one. Taps on a list item / graph node (rank-load) and a matrix
+    // cell (rank-cell) still load the A/B side manually — a valid manual pick
+    // survives the auto-fill.
     case 'rank-answer': {
       if (!rankA || !rankB) break;
       const win = el.dataset.win === 'a' || el.dataset.win === 'b' ? el.dataset.win : 'tie';
       if (recordComparison(state, rankA, rankB, win, Date.now())) {
         rankA = null;
-        rankB = null; // re-pick to replace — the matrix cell now shows the latest
+        rankB = null; // v0.10.4: render's auto-fill loads the NEXT suggestion
+        rankSkipped.clear(); // skips last "until the next answer"
         save();
         render();
       }
@@ -1079,6 +1091,9 @@ function onPanelClick(e) {
       break;
     }
     case 'rank-skip': {
+      // v0.10.4 item 2: mark the shown pair "not this pair" — the next
+      // auto-fill (and the matrix outline) shows the FOLLOWING suggestion.
+      if (rankA && rankB) rankSkipped.add(pairKey(rankA, rankB));
       rankA = null;
       rankB = null;
       render();
@@ -2817,21 +2832,26 @@ function rankToggleLoad(id) {
 // manual pair loading is tap-to-load (matrix cell, list item, graph node). The
 // answer row (A wins · ≈ Same · B wins) + undo ↩ / skip ⏭ stay. The answer
 // buttons carry the picked names and stay disabled until BOTH sides are set.
-function rankPanelHtml() {
-  const ready = !!(rankA && rankB);
-  const dis = ready ? '' : ' disabled';
-  const aName = rankA ? resolveStop(state, rankA).name : 'A';
-  const bName = rankB ? resolveStop(state, rankB).name : 'B';
+// v0.10.4 item 2: EMPTY STATES — fewer than two rankable pubs → a short hint;
+// the engine has nothing left to suggest (auto-fill found no pair) → "✓ order
+// confirmed". Otherwise the pair display + answer row.
+function rankPanelHtml(universe) {
+  if (universe.length < 2) {
+    return '<div class="rank-empty">Check in at a couple of pubs to start ranking.</div>';
+  }
+  if (!rankA || !rankB) {
+    return '<div class="rank-empty">✓ Order confirmed — nothing left to compare.</div>';
+  }
+  const aName = resolveStop(state, rankA).name;
+  const bName = resolveStop(state, rankB).name;
   return `
     <div class="row rank-ab">
-      <span class="rank-pairline">${ready
-        ? `${esc(aName)} <span class="rank-vs">vs</span> ${esc(bName)}`
-        : 'Tap a matrix cell — or a pub in the list / graph — to compare two.'}</span>
+      <span class="rank-pairline">${esc(aName)} <span class="rank-vs">vs</span> ${esc(bName)}</span>
     </div>
     <div class="row rank-choices">
-      <button class="btn" type="button" data-action="rank-answer" data-win="a"${dis}>🍺 ${esc(aName)}</button>
-      <button class="btn ghost" type="button" data-action="rank-answer" data-win="tie"${dis}>≈ Same</button>
-      <button class="btn" type="button" data-action="rank-answer" data-win="b"${dis}>🍺 ${esc(bName)}</button>
+      <button class="btn" type="button" data-action="rank-answer" data-win="a">🍺 ${esc(aName)}</button>
+      <button class="btn ghost" type="button" data-action="rank-answer" data-win="tie">≈ Same</button>
+      <button class="btn" type="button" data-action="rank-answer" data-win="b">🍺 ${esc(bName)}</button>
     </div>
     <div class="row rank-tools">
       <button class="btn ghost tiny" type="button" data-action="rank-undo">↩ Undo</button>
@@ -2856,7 +2876,9 @@ function rankMatrixHtml(universe, codes) {
     latest.set(pairKey(c.a, c.b), c);
   }
   const curId = universe.includes(cur) ? cur : universe[0];
-  const sug = nextPair(universe, state.comparisons, curId);
+  // v0.10.4 item 2: skip-aware — the outline marks the pair the auto-fill will
+  // load (skipped pairs excluded), so the two never disagree.
+  const sug = nextPair(universe, state.comparisons, curId, rankSkipped);
   const sugKey = sug ? pairKey(sug.a, sug.b) : null;
   const name = (i) => resolveStop(state, universe[i]).name;
   // v0.9.0 item 1: axis = the derived code; the title carries stop number + name.
@@ -2933,7 +2955,23 @@ function renderRankView() {
   // v0.9.0 item 1: short derived codes for the matrix axes + graph nodes —
   // recomputed per render from the universe's (id, name) pairs, never stored.
   const codes = codesForPubs(universe.map((id) => ({ id, name: resolveStop(state, id).name })));
-  $('#rank-ab').innerHTML = rankPanelHtml();
+  // v0.10.4 item 2: AUTO-FILL — pre-load the engine's suggested pair (the SAME
+  // nextPair call/inputs the matrix's dashed outline marks, current-stop context
+  // included) whenever A/B is empty or stale (a pub no longer in the universe).
+  // The user's workflow: answer a run of comparisons by pressing the answer
+  // buttons alone. A valid manual pick (both sides set, both still rankable) is
+  // kept; when the engine has nothing left to suggest, A/B stays empty and
+  // rankPanelHtml shows the "✓ order confirmed" state.
+  const cur = state.checkIn && state.checkIn.id;
+  const curId = universe.includes(cur) ? cur : universe[0];
+  const fill = autoFillPair(universe, state.comparisons, curId, rankA, rankB, rankSkipped);
+  if (fill) { rankA = fill.a; rankB = fill.b; }
+  // v0.10.4: a HALF-set pair (one side tapped, nothing left to suggest) is not
+  // answerable — drop it so the panel shows the clean empty state, never a
+  // confirmed message over a dangling pick. A valid manual pair is kept (fill
+  // is null but both sides are set, so neither branch fires).
+  else if (!rankA || !rankB) { rankA = null; rankB = null; }
+  $('#rank-ab').innerHTML = rankPanelHtml(universe);
   $('#rank-matrix').innerHTML = rankMatrixHtml(universe, codes);
   $('#rank-list').innerHTML = rankListHtml(universe);
   // -- the hint --
@@ -2942,11 +2980,14 @@ function renderRankView() {
   const bName = rankB ? resolveStop(state, rankB).name : null;
   if (aName && bName) {
     hint.textContent = `Comparing ${aName} vs ${bName} — who did you prefer?`;
-  } else if (aName) {
-    hint.textContent = `${aName} picked — tap a second pub (a matrix cell, a list item or a graph node) to compare.`;
-  } else {
+  } else if (universe.length < 2) {
+    // v0.10.4 item 2: only one pub so far — the A/B area carries the same hint.
     hint.textContent = `${nComps} comparison${nComps === 1 ? '' : 's'} · `
-      + 'tap a matrix cell, a pub in the list, or a graph node to start comparing.';
+      + 'check in at a couple of pubs to start ranking.';
+  } else {
+    // v0.10.4 item 2: the suggested run is done — manual comparison stays allowed.
+    hint.textContent = `${nComps} comparison${nComps === 1 ? '' : 's'} · `
+      + '✓ order confirmed — tap a matrix cell to compare any pair manually.';
   }
   drawRankChart(bs, universe, codes);
 }

@@ -34,6 +34,7 @@ import { pubPopupHtml } from '../js/map.js'; // pure popup builder — node-safe
 import { resolveStop, journeyLog, crawlStats, travelledLegs, buildJourneyJson, buildJourneyGpx, rankedStops } from '../js/journey.js';
 import {
   pairKey, validComparison, recordComparison, undoComparison, deriveOrder, nextPair, prefScore,
+  autoFillPair, // v0.10.4 item 2: the Rank tab's A/B auto-fill decision
 } from '../js/ranking.js';
 import {
   LOCK_MARGIN, pubStats, pairLocks, bands, winArrows, bandSlots,
@@ -3626,6 +3627,104 @@ ok('nextPair: garbage comparisons never crash the chooser', () => {
   const junk = [null, 'x', { a: 'E', b: 'E', win: 'a' }, { a: 'E', win: 'a' }, { a: 'E', b: 'A', win: 'zzz' }];
   const p = nextPair(['A', 'E'], junk, 'E');
   assert.deepStrictEqual(p, { a: 'E', b: 'A' }, 'the one valid pair is still asked');
+});
+
+// ---- v0.10.4 item 2: skipKeys + autoFillPair — the Rank tab's A/B auto-fill ----
+
+ok('nextPair: skipKeys excludes a skipped pair and asks the next-nearest unasked', () => {
+  const ids = ['A', 'B', 'C', 'D', 'E'];
+  // No skips → the midpoint pub C (matches the test above).
+  assert.deepStrictEqual(nextPair(ids, [], 'E'), { a: 'E', b: 'C' });
+  // Skip C → the next-nearest unasked to the middle slot is B (index 1, dist 1)
+  // over D (index 3, dist 1) — ties go to the lower index.
+  const skipC = new Set([pairKey('E', 'C')]);
+  assert.deepStrictEqual(nextPair(ids, [], 'E', skipC), { a: 'E', b: 'B' });
+  // A skip narrows NO window: with an answer that pins the window, skipKeys still
+  // only steers the candidate choice. E beats B → hi = 1, middle slot 0 → the
+  // nearest unasked unskipped pub to that slot is A.
+  const comps = [{ a: 'E', b: 'B', win: 'a' }]; // E beats B → hi = 1
+  assert.deepStrictEqual(nextPair(ids, comps, 'E', skipC), { a: 'E', b: 'A' });
+});
+
+ok('nextPair: skipKeys=null / absent is byte-for-byte the v0.7.0 behaviour', () => {
+  const ids = ['A', 'B', 'C', 'D', 'E'];
+  const comps = [{ a: 'E', b: 'C', win: 'a' }];
+  assert.deepStrictEqual(nextPair(ids, comps, 'E', null), nextPair(ids, comps, 'E'));
+  assert.deepStrictEqual(nextPair(ids, [], 'E', null), { a: 'E', b: 'C' });
+});
+
+ok('nextPair: skipping every remaining candidate → null (nothing left to suggest)', () => {
+  const ids = ['A', 'E'];
+  const skipAll = new Set([pairKey('E', 'A')]);
+  assert.strictEqual(nextPair(ids, [], 'E', skipAll), null);
+});
+
+ok('autoFillPair: a valid existing selection is KEPT (manual pick survives)', () => {
+  const ids = ['A', 'B', 'C'];
+  // Both set and both still in the universe → null (leave A/B alone), even though
+  // nextPair would suggest something else.
+  assert.strictEqual(autoFillPair(ids, [], 'C', 'A', 'B'), null);
+  assert.strictEqual(autoFillPair(ids, [], 'C', 'B', 'A'), null);
+});
+
+ok('autoFillPair: empty / half-set / STALE selection → the suggested pair', () => {
+  const ids = ['A', 'B', 'C'];
+  // Empty → nextPair(ids, [], 'C') asks the midpoint of [A,B] → A? order=[A,B],
+  // window 0..2, middle slot 1 → B. So { a:'C', b:'B' }.
+  assert.deepStrictEqual(autoFillPair(ids, [], 'C', null, null), { a: 'C', b: 'B' });
+  // Half-set (only A) → re-populate from the suggestion.
+  assert.deepStrictEqual(autoFillPair(ids, [], 'C', 'A', null), { a: 'C', b: 'B' });
+  // STALE — rankB names a pub no longer in the universe → re-populate.
+  assert.deepStrictEqual(autoFillPair(ids, [], 'C', 'A', 'GONE'), { a: 'C', b: 'B' });
+});
+
+ok('autoFillPair: nothing to suggest → null (the caller shows "✓ order confirmed")', () => {
+  // Single pub — no others to compare.
+  assert.strictEqual(autoFillPair(['A'], [], 'A', null, null), null);
+  // currentId not among the ids → null.
+  assert.strictEqual(autoFillPair(['A', 'B'], [], 'Z', null, null), null);
+  // Every other pub already compared with currentId → the engine is done.
+  const comps = [{ a: 'C', b: 'A', win: 'a' }, { a: 'C', b: 'B', win: 'a' }];
+  assert.strictEqual(autoFillPair(['A', 'B', 'C'], comps, 'C', null, null), null);
+  // Garbage universe → fails closed to null.
+  assert.strictEqual(autoFillPair(null, null, 'C', null, null), null);
+});
+
+ok('autoFillPair: skipKeys pass-through — a skipped suggestion is not re-loaded', () => {
+  const ids = ['A', 'B', 'C'];
+  // Without a skip the suggestion is { a:'C', b:'B' }; skip B → next-nearest is A.
+  assert.deepStrictEqual(autoFillPair(ids, [], 'C', null, null), { a: 'C', b: 'B' });
+  const skipB = new Set([pairKey('C', 'B')]);
+  assert.deepStrictEqual(autoFillPair(ids, [], 'C', null, null, skipB), { a: 'C', b: 'A' });
+  // Skip BOTH → nothing to suggest → null.
+  const skipAll = new Set([pairKey('C', 'B'), pairKey('C', 'A')]);
+  assert.strictEqual(autoFillPair(ids, [], 'C', null, null, skipAll), null);
+});
+
+ok('v0.10.4 auto-fill run: answer → next suggestion → … until the engine says done', () => {
+  // The user's button-only workflow, engine-side: autoFillPair suggests, the
+  // answer is recorded, autoFillPair suggests the NEXT pair … until nextPair has
+  // nothing left. Truth = visit order; each stop is placed against the others.
+  const truth = ['p1', 'p2', 'p3', 'p4', 'p5'];
+  const st = { comparisons: [], pubPrefs: {} };
+  const skipped = new Set();
+  let answered = 0;
+  for (const cur of truth) {
+    for (;;) {
+      const pair = autoFillPair(truth, st.comparisons, cur, null, null, skipped);
+      if (!pair) break; // engine: nothing left for this stop → "✓ order confirmed"
+      const win = truth.indexOf(pair.a) < truth.indexOf(pair.b) ? 'a' : 'b';
+      assert.ok(recordComparison(st, pair.a, pair.b, win, 1000 + answered));
+      answered++;
+      skipped.clear(); // v0.10.4: skips last "until the next answer"
+      assert.ok(answered < 30, 'the run terminates');
+    }
+  }
+  assert.ok(answered >= 1, 'the run actually asked something');
+  assert.deepStrictEqual(deriveOrder(truth, st.comparisons), truth, 'button-only run → exact order');
+  assert.strictEqual(
+    autoFillPair(truth, st.comparisons, 'p5', null, null, skipped),
+    null, 'done → null → the "✓ order confirmed" empty state');
 });
 
 // ---- v0.7.0 item 1: the ranking graph layer (js/rankinggraph.js) -----------

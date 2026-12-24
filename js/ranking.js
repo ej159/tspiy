@@ -187,7 +187,13 @@ export function deriveOrder(ids, comparisons) {
 // maximally informative one. Already-asked pairs (any recorded comparison
 // involving currentId) are never re-asked — that also makes the choice
 // reload-safe (comparisons persist).
-export function nextPair(ids, comparisons, currentId) {
+//
+// v0.10.4 item 2: `skipKeys` — an optional Set of pairKey() values for pairs
+// the user has SKIPPED ("not this pair"). Skipped candidates are never chosen
+// (a skip is not an answer: it narrows NO window); the next-nearest unasked,
+// unskipped pub is asked instead. null/absent = no skipping (the v0.7.0
+// behaviour, unchanged). The Rank tab's ⏭ fills this; the next answer clears it.
+export function nextPair(ids, comparisons, currentId, skipKeys = null) {
   if (typeof currentId !== 'string' || !currentId) return null;
   const list = (ids || []).filter((x) => typeof x === 'string' && x);
   if (!list.includes(currentId)) return null;
@@ -221,11 +227,34 @@ export function nextPair(ids, comparisons, currentId) {
   let bestDist = Infinity;
   for (let i = 0; i < order.length; i++) {
     if (asked.has(order[i])) continue;
+    if (skipKeys && skipKeys.has(pairKey(currentId, order[i]))) continue; // v0.10.4: skipped — "not this pair"
     const d = Math.abs(i - target);
     if (d < bestDist) { bestDist = d; best = i; }
   }
   if (best < 0) return null;
   return { a: currentId, b: order[best] };
+}
+
+// v0.10.4 item 2: the Rank tab's A/B AUTO-FILL decision (pure). The user's
+// workflow: answer a RUN of comparisons by pressing the answer buttons alone —
+// the engine's suggested pair (nextPair — the SAME call and inputs the matrix's
+// dashed outline marks, current-stop context included) is pre-loaded into A/B.
+// Given the rank universe, the recorded comparisons, the current stop's id, the
+// current A/B selection and the skipped-pair keys, decide the pair to show:
+//   - a VALID existing selection (both sides set, both still in the universe)
+//     is KEPT — returns null and the caller leaves A/B alone (a manual
+//     matrix-tap / tap-to-load pick survives the re-render);
+//   - otherwise (empty, half-set, or STALE — a pub no longer in the universe)
+//     the suggested pair comes back as { a, b } for the caller to load;
+//   - when the engine has nothing left to suggest (the order is fully
+//     determined, or every remaining candidate was skipped) it returns null too
+//     — the caller shows its "✓ order confirmed" empty state instead.
+// Garbage-safe: a null/empty universe or currentId fails closed to null.
+export function autoFillPair(universe, comparisons, currentId, rankA, rankB, skipKeys = null) {
+  const ids = Array.isArray(universe) ? universe : [];
+  if (rankA && rankB && ids.includes(rankA) && ids.includes(rankB)) return null;
+  const sug = nextPair(ids, comparisons, currentId, skipKeys);
+  return sug ? { a: sug.a, b: sug.b } : null;
 }
 
 // The cross-crawl preference score of a pubPrefs record {w,l,t}: net wins over
