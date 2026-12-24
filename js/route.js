@@ -723,6 +723,37 @@ export function planFullTour(nodes, opts = {}) {
   };
 }
 
+// ---- solver dispatch with the TSP→OP hand-off (v0.10.5) ----------------------
+
+/**
+ * The Plan-tour dispatch (was inline in app.js's runSelectedSolver — app.js
+ * isn't Node-importable, so the logic lives HERE where unit tests pin it).
+ *
+ * 'tsp' (the default): planFullTour — every pool point, depot pinned. A
+ *   feasible result, or ANY refusal other than the two hand-off triggers, is
+ *   returned as-is ('no-time' and friends mean "nothing is planned either
+ *   way"). A 'budget' overrun OR a 'too-many-pubs' refusal (the v0.4.14 cap)
+ *   hands off to planTour: the OP planner is deliberately UNCAPPED (v0.4.14)
+ *   and selection-from-a-big-pool is its purpose — so an oversized pool gets
+ *   the best tour that fits + the dropped list instead of dead-ending
+ *   INFEASIBLE ("press Plan, get the best tour", pools of 20 or 200).
+ * 'op' (anything else): planTour as-is, no hand-off.
+ *
+ * Returns { result, fellBack }: result is always planTour-shaped; fellBack is
+ * false, or the reason the hand-off fired ('budget' | 'too-many-pubs') — the
+ * caller's notice reads it to say WHICH failure sent the plan to OP.
+ */
+export function solveWithFallback(nodes, opts, solver) {
+  if (solver === 'tsp') {
+    const full = planFullTour(nodes, opts);
+    if (full.feasible || (full.reason !== 'budget' && full.reason !== 'too-many-pubs')) {
+      return { result: full, fellBack: false };
+    }
+    return { result: planTour(nodes, opts), fellBack: full.reason };
+  }
+  return { result: planTour(nodes, opts), fellBack: false };
+}
+
 // ---- dwell-inclusive forward simulation (v0.4, windowed in v0.4.1) ---------
 
 export const DEFAULT_DWELL_PER_STOP = 20; // minutes per pub ("a drink")

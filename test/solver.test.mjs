@@ -7,7 +7,7 @@ import {
 import {
   distanceMatrix, planRoute, planFromPosition, suggestDrop, tourLength,
   prepMatrix, UNROUTABLE, solveCircuit, cycleLength, simulateRoute, planTour,
-  planFullTour, MAX_PLAN_PUBS,
+  planFullTour, solveWithFallback, MAX_PLAN_PUBS,
 } from '../js/route.js';
 import {
   validateRoadResponse, pubSetKey, getRoadMatrix, MAX_STOPS,
@@ -2790,6 +2790,99 @@ ok('verdict: OP (planTour) is NOT capped — thousands of candidates still plan'
   assert.ok(op.order.length >= 2 && op.order.length < 40,
     `the OP tour stays budget-bound (got ${op.order.length} nodes)`);
   assert.ok(op.dropped.length > 1_000, 'the rest of the pool is dropped, with the reason');
+});
+
+// ---- v0.10.5: solveWithFallback — the TSP→OP hand-off (budget AND oversized) --
+// The dead-end this release removes: TSP mode + a pool over MAX_PLAN_PUBS used
+// to plan NOTHING (runSelectedSolver returned the 'too-many-pubs' refusal and
+// the INFEASIBLE home spoke). The dispatch now hands BOTH failure triggers —
+// 'budget' (v0.4.11) and 'too-many-pubs' (v0.10.5) — to the uncapped OP
+// planner: "press Plan, get the best tour", pools of 20 or 200. The dispatch
+// lives in route.js (app.js isn't Node-importable), so it is pinned HERE.
+
+console.log('v0.10.5: solveWithFallback — the TSP→OP hand-off');
+
+const allCandidates = (nodes) => nodes.map((_, i) => i).slice(1);
+
+ok('TSP + ≤50 feasible → the full tour, no hand-off', () => {
+  const nodes = capNodes(10);
+  const out = solveWithFallback(nodes, {
+    budget: { departureMin: 0, endMin: 10_000 }, // generous — the tour fits
+    dwellPerStop: 20,
+    candidates: allCandidates(nodes),
+  }, 'tsp');
+  assert.strictEqual(out.fellBack, false, 'no hand-off — TSP answered');
+  assert.strictEqual(out.result.feasible, true);
+  assert.strictEqual(out.result.reason, null);
+  assert.strictEqual(out.result.order.length, nodes.length, 'every node in the tour');
+  assert.strictEqual(out.result.order[0], 0, 'the depot leads');
+});
+
+ok('TSP + budget failure → OP result, fellBack budget (v0.4.11 pinned through the helper)', () => {
+  const nodes = capNodes(6);
+  const out = solveWithFallback(nodes, {
+    budget: { departureMin: 0, endMin: 60 }, // tight: 6×20 dwells alone eat it
+    dwellPerStop: 20,
+    candidates: allCandidates(nodes),
+  }, 'tsp');
+  assert.strictEqual(out.fellBack, 'budget', 'fellBack names the trigger for the notice');
+  assert.notStrictEqual(out.result.reason, 'budget', 'the OP result REPLACED the refusal');
+  assert.strictEqual(out.result.feasible, true, 'OP fits what it can');
+  assert.ok(out.result.dropped.length > 0, 'and drops the rest (the dropped list the UI shows)');
+});
+
+ok('TSP + oversized pool → OP result, fellBack too-many-pubs — no dead-end (v0.10.5)', () => {
+  const nodes = capNodes(MAX_PLAN_PUBS + 5); // 55 pubs — over the cap
+  const out = solveWithFallback(nodes, {
+    budget: { departureMin: 1200, endMin: 1200 + 8 * 60 },
+    dwellPerStop: 20,
+    candidates: allCandidates(nodes),
+  }, 'tsp');
+  assert.strictEqual(out.fellBack, 'too-many-pubs');
+  assert.notStrictEqual(out.result.reason, 'too-many-pubs', 'the refusal never reaches the UI');
+  assert.strictEqual(out.result.feasible, true, 'OP plans an oversized pool (it is uncapped)');
+  assert.ok(out.result.order.length >= 2 && out.result.order.length < 40,
+    `the OP tour stays budget-bound (got ${out.result.order.length} nodes)`);
+  assert.ok(out.result.dropped.length > 10, 'the rest of the pool is the dropped list');
+  assert.strictEqual(out.result.order[0], 0, 'the depot leads the handed-off tour');
+});
+
+ok("TSP + 'no-time' → returned as-is, no hand-off", () => {
+  const out = solveWithFallback(capNodes(3), {
+    budget: { departureMin: 600, endMin: 600 }, // finish-by at the start
+  }, 'tsp');
+  assert.strictEqual(out.fellBack, false);
+  assert.strictEqual(out.result.reason, 'no-time', 'shared with planTour — nothing is planned');
+  assert.deepStrictEqual(out.result.order, []);
+});
+
+ok('OP mode → planTour as-is, no hand-off (even oversized)', () => {
+  const nodes = capNodes(MAX_PLAN_PUBS + 5);
+  const out = solveWithFallback(nodes, {
+    budget: { departureMin: 1200, endMin: 1200 + 8 * 60 },
+    dwellPerStop: 20,
+    candidates: allCandidates(nodes),
+  }, 'op');
+  assert.strictEqual(out.fellBack, false, "OP mode never 'falls back' — it IS the fallback");
+  assert.strictEqual(out.result.feasible, true);
+  assert.notStrictEqual(out.result.reason, 'too-many-pubs');
+});
+
+ok('the hand-off honours the mandatory tier (starred/pinned stay in, shape only)', () => {
+  // The SAME opts (mandatory tier included) go to planTour — its existing
+  // mandatory machinery forces starred + pinned pubs in; the hand-off just
+  // passes them through. Starred pub 3 must be in the tour, off the dropped
+  // list. Budget 90: the 8-pub full tour (160+ dwell) still overruns → hand-off.
+  const nodes = capNodes(8);
+  const out = solveWithFallback(nodes, {
+    budget: { departureMin: 0, endMin: 90 },
+    dwellPerStop: 20,
+    mandatory: [3],
+    candidates: allCandidates(nodes),
+  }, 'tsp');
+  assert.strictEqual(out.fellBack, 'budget');
+  assert.ok(out.result.order.includes(3), 'the starred pub is in the handed-off tour');
+  assert.ok(!out.result.dropped.includes(3), 'and never on the dropped list');
 });
 
 // ---- v0.4.15: the journey log — stats from the ACTUAL stays/legs ----------

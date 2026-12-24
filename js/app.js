@@ -17,7 +17,7 @@ import {
   isDinnerStopId, isRoleLocked, startPoiId, planFindMessage,
 } from './store.js';
 import { findPubs } from './overpass.js';
-import { planRoute, planTour, planFullTour, simulateRoute, MAX_PLAN_PUBS } from './route.js';
+import { planRoute, solveWithFallback, simulateRoute, MAX_PLAN_PUBS } from './route.js';
 import { getRoadMatrix, cachedMatrixFor, projectedMatrixFor } from './matrix.js';
 import { routeGeomKey, cachedRouteGeometry, fetchRouteGeometry, matchRoadLeg } from './geometry.js';
 import {
@@ -88,8 +88,9 @@ let rankLastDragEnd = 0;
 let crawlStartMinutes = nowMinutes(); // crawl start time (default: now, editable)
 let lastPlan = null;        // v0.4.2: the last Plan tour's report (transient):
                             // { droppedIds, reason, violation, feasible, fellBack } —
-                            // what was dropped, why a plan is infeasible, and whether
-                            // the TSP full tour fell back to OP (v0.4.11). Not
+                            // what was dropped, why a plan is infeasible, and the
+                            // TSP→OP hand-off trigger if one fired ('budget' |
+                            // 'too-many-pubs'; v0.4.11, v0.10.5). Not
                             // persisted: re-planning regenerates it.
 
 function nowMinutes() {
@@ -1267,11 +1268,12 @@ function planOptsFor(set, matrix) {
 
 // Write a plan result into the state: routeIds BECOMES the planned tour;
 // lastPlan records the drops / infeasibility for the route card. A 'no-time'
-// result (finish-by at/before the start) OR a v0.4.14 'too-many-pubs' refusal
-// (the pool exceeds MAX_PLAN_PUBS — planFullTour refused before solving) plans
-// NOTHING — the current tour is kept and the card says why. `fellBack`: the
-// TSP full tour couldn't fit and the OP planner's result is what's shown
-// (v0.4.11 item 2).
+// result (finish-by at/before the start) plans NOTHING — the current tour is
+// kept and the card says why. (An oversized pool no longer dead-ends here in
+// TSP mode: solveWithFallback hands it to OP first — v0.10.5; the
+// 'too-many-pubs' guard stays for safety.) `fellBack`: false, or the trigger
+// ('budget' | 'too-many-pubs') that sent the plan to the OP planner, whose
+// result is what's shown (v0.4.11 item 2).
 function applyPlan(set, result, basis, fellBack = false) {
   if (result.reason === 'no-time' || result.reason === 'too-many-pubs') {
     lastPlan = { droppedIds: [], reason: result.reason, violation: 0, feasible: false, fellBack: false };
@@ -1289,22 +1291,18 @@ function applyPlan(set, result, basis, fellBack = false) {
   };
 }
 
-// v0.4.11 item 2: the SELECTED solver. 'tsp' (default) plans the FULL tour —
-// every pool point, depot pinned — and fails ('budget') when the
-// [departure, finish-by] bound can't fit them all; on that failure the OP
-// planner runs AUTOMATICALLY and its result (the best tour that fits + the
-// dropped list) is shown with a notice (fellBack). 'op' is the original
+// v0.4.11 item 2 / v0.10.5: the SELECTED solver — dispatch lives in
+// route.js's solveWithFallback (unit-tested; app.js isn't Node-importable).
+// 'tsp' (default) plans the FULL tour — every pool point, depot pinned — and
+// hands off to the OP planner (uncapped by design, v0.4.14) when the all-points
+// tour can't happen: a 'budget' overrun OR a 'too-many-pubs' refusal (an
+// oversized pool). The OP result (best tour that fits + dropped list) is shown
+// with a notice — fellBack names which trigger fired. 'op' is the original
 // behaviour, unchanged. 'no-time' (finish-by at/before the start) is shared:
 // nothing is planned either way. The dinner window is SOFT for TSP: dinner
 // stays in the tour, the violation is reported (the card warns how far off).
 function runSelectedSolver(set, matrix) {
-  const opts = planOptsFor(set, matrix);
-  if (state.solver === 'tsp') {
-    const full = planFullTour(set.nodes, opts);
-    if (full.feasible || full.reason !== 'budget') return { result: full, fellBack: false };
-    return { result: planTour(set.nodes, opts), fellBack: true };
-  }
-  return { result: planTour(set.nodes, opts), fellBack: false };
+  return solveWithFallback(set.nodes, planOptsFor(set, matrix), state.solver);
 }
 
 // v0.4.10 item 1: Drive is the default kind of distance. ONE solver path for
@@ -1384,7 +1382,10 @@ async function doPlanTour() {
     // v0.4.14: oversized pool on the degraded open path (no start set — the
     // open-path solve has the SAME O(n³) 2-opt hang as the circuit solvers).
     // Refuse like them instead: no solve, current tour kept, INFEASIBLE home
-    // says why. No depot in degraded mode, so every node is a pub.
+    // says why. No depot in degraded mode, so every node is a pub. v0.10.5:
+    // the cap STAYS here — planTour's contract is nodes[0] = depot, and the
+    // degraded path has none; OP is not wired for a no-depot solve. (The TSP
+    // started path no longer dead-ends on size: solveWithFallback hands off.)
     lastPlan = { droppedIds: [], reason: 'too-many-pubs', violation: 0, feasible: false, fellBack: false };
   } else {
     // Degraded open path (v0.4.1): no depot, no budget, no selection.
@@ -1833,17 +1834,24 @@ function renderPlanReport() {
   el.hidden = false;
   const endLabel = formatClock(endByMinutes());
   let html = '';
-  // v0.4.14: the hard pub cap — planFullTour refused an oversized pool before
-  // any solving (the 2-opt passes would never finish). Say how many were
+  // v0.4.14: the hard pub cap — the oversized-pool refusal. In TSP mode with
+  // a start this no longer dead-ends (v0.10.5: solveWithFallback hands the
+  // pool to OP); it reaches here from the degraded no-start path only
+  // (doPlanTour, no depot for OP to close a circuit on). Say how many were
   // found, the limit, and what to do. The current tour (if any) is untouched.
   if (lastPlan.reason === 'too-many-pubs') {
     const n = state.pois.length;
     html += `<div class="sim-bad">INFEASIBLE — ${n} pub${n === 1 ? '' : 's'} found, but a plan can't take more than ${MAX_PLAN_PUBS} at once: the route search can't finish over more than ${MAX_PLAN_PUBS} pubs. Exclude pubs (✕) or narrow the search area to ${MAX_PLAN_PUBS} or fewer, then press Plan tour again.</div>`;
   }
-  // v0.4.11: the TSP full tour couldn't fit and OP ran instead — only worth
-  // saying when OP actually found a tour (both failed → INFEASIBLE speaks).
+  // v0.4.11 / v0.10.5: the TSP full tour couldn't happen and OP ran instead —
+  // only worth saying when OP actually found a tour (both failed → INFEASIBLE
+  // speaks). fellBack names the trigger: a budget overrun says so with the end
+  // time; an oversized pool (the v0.10.5 hand-off) says how many were found —
+  // "the full-tour plan overruns …" would be false there (it never solved).
   if (lastPlan.fellBack && lastPlan.feasible) {
-    html += `<div class="sim-warn">Couldn't fit all pubs — showing the best tour that fits (the full-tour plan overruns ${endLabel}). The dropped pubs below stay candidates.</div>`;
+    html += lastPlan.fellBack === 'too-many-pubs'
+      ? `<div class="sim-warn">Found ${state.pois.length} pubs — a full tour can't take them all (max ${MAX_PLAN_PUBS}). Showing the best tour that fits; the dropped pubs below stay candidates.</div>`
+      : `<div class="sim-warn">Couldn't fit all pubs — showing the best tour that fits (the full-tour plan overruns ${endLabel}). The dropped pubs below stay candidates.</div>`;
   }
   if (lastPlan.reason === 'no-time') {
     html += `<div class="sim-bad">INFEASIBLE — the finish-by time (${endLabel}) is at or before the start. Set a later finish-by (or an earlier start) and plan again.</div>`;
