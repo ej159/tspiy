@@ -65,7 +65,8 @@ let pickStart = false;      // planner: next map tap sets the start point
 let pickDinner = false;     // planner: next map tap sets a hand-picked dinner point
 let dinnerFormOpen = false; // planner: dinner card shows the picker even with no reservation yet
 let solving = false;        // a Drive solve is in flight
-let matrixHint = null;      // visible "road times unavailable — using crow" hint
+let solvePhase = null;      // v0.10.0: live phase text while a plan runs (null = idle)
+let matrixHint = null;      // visible "OSRM slow — using straight-line estimate" hint
 let selectedPoiId = null;   // on-crawl: pub picked for the Location card
 let rankA = null;           // v0.7.0: A/B selector — the LEFT pub of the pending comparison (or null)
 let rankB = null;           // v0.7.0: A/B selector — the RIGHT pub (or null)
@@ -1284,17 +1285,35 @@ function runSelectedSolver(set, matrix) {
 // { result, fellBack, basis }; result is null only when there is no
 // resolvable start (the caller then does the degraded open path — v0.4.1: no
 // depot, no budget, no selection).
+// v0.10.0 item 1: yield one macrotask so a phase text painted by render()
+// actually reaches the screen before the next synchronous block. setTimeout,
+// NOT requestAnimationFrame: rAF never fires in a backgrounded tab, and a
+// plan must never stall there (the screen-off hang this item fixes).
+const nextPaint = () => new Promise((r) => setTimeout(r, 0));
+
 async function solveSet(set) {
   let basis = state.solveBasis;
   let out = null;
   if (basis === 'drive' && startNode()) {
+    // doPlanTour set solvePhase to "Requesting drive times…" and rendered
+    // before this await — the event loop is free during the fetch, so that
+    // phase is ON SCREEN for the whole wait (benched: the fetch is the only
+    // multi-second step; every solve below runs in single-digit ms).
     const res = await getRoadMatrix(set.nodes);
     if (res.ok) {
+      solvePhase = 'Optimising order…';
+      render();
+      await nextPaint();
       out = runSelectedSolver(set, res.durations);
     } else {
       console.info('OSRM fallback:', res.reason);
       basis = 'crow';
-      matrixHint = 'road times unavailable — using crow';
+      // v0.10.0: the fallback says itself out loud — the user SEES why the
+      // wait ended instead of staring at a hang.
+      matrixHint = 'OSRM slow — using straight-line estimate';
+      solvePhase = matrixHint;
+      render();
+      await nextPaint();
     }
   }
   if (!out && startNode()) out = runSelectedSolver(set, null);
@@ -1311,9 +1330,19 @@ async function doPlanTour() {
   if (set.nodes.length < 2 || solving) return;
   solving = true;
   matrixHint = null;
+  // v0.10.0 item 1: live phase text next to the button (renderPlanControls
+  // shows it in #plan-hint; the crawl pane's re-plan slot shows it too).
+  // The Drive fetch is the ONLY multi-second step in the path — named phase;
+  // the solves bench at <8 ms at the 50-pub cap, so they get a label, not
+  // chunking (threshold: 300 ms — see the v0.10.0 report).
+  const nPubs = set.nodes.length - (startNode() ? 1 : 0);
+  solvePhase = (state.solveBasis === 'drive' && startNode())
+    ? `Requesting drive times (${nPubs} pub${nPubs === 1 ? '' : 's'})…`
+    : 'Optimising order…';
   render();
   const { result, fellBack, basis } = await solveSet(set);
   solving = false;
+  solvePhase = null;
   // v0.4.12: the undrop pins are ONE-SHOT — they forced THIS plan's mandatory
   // tier; the plan has run, so the pins are spent. (Find and Clear all also
   // clear them; a pin never outlives the plan it was pressed for.)
@@ -1740,7 +1769,12 @@ function renderPlanControls() {
   btn.textContent = solving ? 'Planning…' : 'Plan tour';
   btn.classList.toggle('cta', stale); // stale plan: Plan tour is the primary CTA
   const hint = $('#plan-hint');
-  if (matrixHint) {
+  if (solving && solvePhase) {
+    // v0.10.0 item 1: the live phase list — what the plan is doing RIGHT NOW,
+    // next to the button, instead of one silent "Planning…".
+    hint.textContent = solvePhase;
+    hint.hidden = false;
+  } else if (matrixHint) {
     hint.textContent = matrixHint;
     hint.hidden = false;
   } else if (stale && state.routeIds.length > 0) {
@@ -2363,9 +2397,16 @@ function renderOncrawl() {
   // button (onPanelClick → doPlanTour), no new mid-crawl semantics.
   const staleHint = $('#crawl-stale-hint');
   const crawlStale = !state.routeSolved && state.routeIds.length > 0;
-  staleHint.hidden = !crawlStale;
-  if (crawlStale) staleHint.innerHTML =
-    'Plan changed — <button class="btn tiny" type="button" data-action="plan" title="Runs the same Plan tour as the Plan pane">Re-plan now</button> to re-apply.';
+  if (solving && solvePhase) {
+    // v0.10.0 item 1: the on-crawl re-plan entry gets the SAME live phase
+    // text as the Plan pane's hint — shown in the slot its button lived in.
+    staleHint.hidden = false;
+    staleHint.textContent = solvePhase;
+  } else {
+    staleHint.hidden = !crawlStale;
+    if (crawlStale) staleHint.innerHTML =
+      'Plan changed — <button class="btn tiny" type="button" data-action="plan" title="Runs the same Plan tour as the Plan pane">Re-plan now</button> to re-apply.';
+  }
 
   // v0.4.8: keep the crawl-settings controls in sync (never mid-typing).
   setInput($('#set-stayalarm'), String(state.crawlSettings.stayAlarmMin));

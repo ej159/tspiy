@@ -81,25 +81,27 @@ export async function getRoadMatrix(pubs) {
     const url = `${OSRM_BASE}/table/v1/driving/${coords}?annotations=duration,distance`;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
-    let res;
     try {
       // No User-Agent header can be set from a browser fetch (forbidden);
       // the browser's own UA satisfies OSRM's policy automatically.
-      res = await fetch(url, { signal: ctrl.signal });
+      const res = await fetch(url, { signal: ctrl.signal });
+      if (!res.ok) return { ok: false, reason: `OSRM: HTTP ${res.status}` };
+      // v0.10.0: the timer now covers the BODY read too (it used to be
+      // cleared once headers landed) — a stalled response can never hang
+      // planning past FETCH_TIMEOUT_MS. No silent waits anywhere.
+      const data = await res.json();
+      const err = validateRoadResponse(data, pubs.length);
+      if (err) return { ok: false, reason: err };
+      const matrix = {
+        ids: pubs.map((p) => p.id),
+        durations: data.durations,
+        distances: data.distances || null,
+      };
+      writeCache(key, matrix);
+      return { ok: true, ids: matrix.ids, durations: matrix.durations, distances: matrix.distances, source: 'network' };
     } finally {
       clearTimeout(timer);
     }
-    if (!res.ok) return { ok: false, reason: `OSRM: HTTP ${res.status}` };
-    const data = await res.json();
-    const err = validateRoadResponse(data, pubs.length);
-    if (err) return { ok: false, reason: err };
-    const matrix = {
-      ids: pubs.map((p) => p.id),
-      durations: data.durations,
-      distances: data.distances || null,
-    };
-    writeCache(key, matrix);
-    return { ok: true, ids: matrix.ids, durations: matrix.durations, distances: matrix.distances, source: 'network' };
   } catch (e) {
     return { ok: false, reason: `road times unavailable (${e.message || 'network error'})` };
   }

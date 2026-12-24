@@ -173,28 +173,30 @@ export async function fetchRouteGeometry(nodes, fetchFn = fetch) {
     const url = `${OSRM_BASE}/route/v1/driving/${coords}?geometries=geojson`;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
-    let res;
     try {
       // No User-Agent header can be set from a browser fetch (forbidden);
       // the browser's own UA satisfies OSRM's policy automatically.
-      res = await fetchFn(url, { signal: ctrl.signal });
+      const res = await fetchFn(url, { signal: ctrl.signal });
+      if (!res.ok) {
+        const reason = `OSRM: HTTP ${res.status}`;
+        cache.set(key, { reason });
+        return { ok: false, reason };
+      }
+      // v0.10.0: the timer covers the BODY read too (it used to be cleared
+      // once headers landed) — a stalled response can never hang the road-line
+      // swap forever; the crow line simply stays.
+      const data = await res.json();
+      const err = validateRouteGeometry(data, nodes.length);
+      if (err) {
+        cache.set(key, { reason: err });
+        return { ok: false, reason: err };
+      }
+      const legs = extractRouteLegs(data);
+      cache.set(key, { legs });
+      return { ok: true, legs, source: 'network' };
     } finally {
       clearTimeout(timer);
     }
-    if (!res.ok) {
-      const reason = `OSRM: HTTP ${res.status}`;
-      cache.set(key, { reason });
-      return { ok: false, reason };
-    }
-    const data = await res.json();
-    const err = validateRouteGeometry(data, nodes.length);
-    if (err) {
-      cache.set(key, { reason: err });
-      return { ok: false, reason: err };
-    }
-    const legs = extractRouteLegs(data);
-    cache.set(key, { legs });
-    return { ok: true, legs, source: 'network' };
   } catch (e) {
     const reason = `road geometry unavailable (${(e && e.message) || 'network error'})`;
     cache.set(key, { reason });
