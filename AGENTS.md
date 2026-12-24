@@ -4,6 +4,7 @@ Bar-crawl planning PWA: vanilla ES modules, no build step. See README.md for run
 
 ## Project rules
 - Leaflet 1.9.4 from the pinned CDN; no new dependencies, no frameworks, no bundler.
+- d3@7.9.2 from the pinned CDN is the ONE exception (user-authorised 2026-12-24): permitted for the Rank tab's ranking graph only (js/app.js drawRankChart). The no-dependency rule stands for everything else.
 - Bump the `CACHE` version in `sw.js` on EVERY shell change (index.html, css, js, sw). The browser needs a double-reload to pick it up.
 - Overpass mirrors: query `ovp.dresel.systems` and `overpass.atownsend.org.uk` FIRST (the maintainer's IP is banned on overpass-api.de); fall back only after both fail.
 - Drive matrix: OSRM Table API, coordinates are lon,lat; validate responses (reject null/zero/garbage — the server can return code Ok with all-zero durations); hard cap 100 coords → fall back to crow with a hint. The OSRM foot profile is FAKE (byte-identical to driving) — never use it for walking.
