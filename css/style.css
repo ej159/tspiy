@@ -139,19 +139,10 @@ main {
    narrow screens (the two pub names get the room). */
 .rank-choices .btn { flex: 1 1 0; min-width: 120px; }
 
-/* v0.7.0: the A/B comparison controls — two selects + "vs", the undo/skip row
-   and the Visited-only toggle. */
+/* v0.7.0: the A/B comparison controls — v0.10.4: the pair DISPLAY line (the
+   pick dropdown is gone), the undo/skip row and the Visited-only toggle. */
 .rank-ab { margin: 4px 0 8px; }
-.rank-select {
-  flex: 1 1 0;
-  min-width: 120px;
-  padding: 8px 10px;
-  background: var(--card-2);
-  color: var(--text);
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  font: inherit;
-}
+.rank-pairline { flex: 1 1 0; min-width: 120px; font-size: 15px; }
 .rank-vs { color: var(--muted); font-size: 13px; }
 .rank-tools { margin: 8px 0; }
 .rank-toggle {

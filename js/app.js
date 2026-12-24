@@ -68,8 +68,8 @@ let solving = false;        // a Drive solve is in flight
 let solvePhase = null;      // v0.10.0: live phase text while a plan runs (null = idle)
 let matrixHint = null;      // visible "OSRM slow — using straight-line estimate" hint
 let selectedPoiId = null;   // on-crawl: pub picked for the Location card
-let rankA = null;           // v0.7.0: A/B selector — the LEFT pub of the pending comparison (or null)
-let rankB = null;           // v0.7.0: A/B selector — the RIGHT pub (or null)
+let rankA = null;           // v0.7.0: the pending comparison's LEFT pub (or null). v0.10.4 item 1: no picker — tap-to-load only.
+let rankB = null;           // v0.7.0: the pending comparison's RIGHT pub (or null)
 // v0.10.0 item 2: the d3 ranking graph's live state — { sim, sig, svgSel, zoom,
 // posById } while a chart is drawn, null otherwise. ONE simulation at a time:
 // every redraw stops the previous one (no leaked timers). sig = the structural
@@ -2811,23 +2811,22 @@ function rankToggleLoad(id) {
   render();
 }
 
-// v0.7.0: the A/B comparison controls — two selects (the universe) + the answer
-// row (A wins · ≈ Same · B wins) + undo ↩ / skip ⏭. The answer buttons carry the
-// picked names and stay disabled until BOTH sides are set.
-function rankPanelHtml(universe) {
-  const opt = (sel) => universe.map((id) => {
-    const s = resolveStop(state, id);
-    return `<option value="${esc(id)}"${id === sel ? ' selected' : ''}>${esc(s.name)}</option>`;
-  }).join('');
+// v0.7.0: the A/B comparison controls — v0.10.4 item 1: the pub-pick DROPDOWN is
+// gone (user feedback: "the matrix does it ok"). The A/B area DISPLAYS the
+// current pair (A vs B — readable so the user knows what they're answering);
+// manual pair loading is tap-to-load (matrix cell, list item, graph node). The
+// answer row (A wins · ≈ Same · B wins) + undo ↩ / skip ⏭ stay. The answer
+// buttons carry the picked names and stay disabled until BOTH sides are set.
+function rankPanelHtml() {
   const ready = !!(rankA && rankB);
   const dis = ready ? '' : ' disabled';
   const aName = rankA ? resolveStop(state, rankA).name : 'A';
   const bName = rankB ? resolveStop(state, rankB).name : 'B';
   return `
     <div class="row rank-ab">
-      <select class="rank-select" id="rank-sel-a" aria-label="Pub A"><option value="">A…</option>${opt(rankA)}</select>
-      <span class="rank-vs">vs</span>
-      <select class="rank-select" id="rank-sel-b" aria-label="Pub B"><option value="">B…</option>${opt(rankB)}</select>
+      <span class="rank-pairline">${ready
+        ? `${esc(aName)} <span class="rank-vs">vs</span> ${esc(bName)}`
+        : 'Tap a matrix cell — or a pub in the list / graph — to compare two.'}</span>
     </div>
     <div class="row rank-choices">
       <button class="btn" type="button" data-action="rank-answer" data-win="a"${dis}>🍺 ${esc(aName)}</button>
@@ -2909,7 +2908,7 @@ function rankListHtml(universe) {
 }
 
 // v0.7.0: the RANK tab — the night's order, always available. THREE views of one
-// record: the comparison PANEL (A/B selectors + answer row + undo/skip + the
+// record: the comparison PANEL (A/B pair display + answer row + undo/skip + the
 // matrix), the RANKING LIST (deriveOrder's order, visited marked, unvisited
 // muted), and the ranking GRAPH (js/rankinggraph.js winArrows as SVG — every win
 // an arrow between any two bands, dashed when it contradicts the consensus). All
@@ -2934,7 +2933,7 @@ function renderRankView() {
   // v0.9.0 item 1: short derived codes for the matrix axes + graph nodes —
   // recomputed per render from the universe's (id, name) pairs, never stored.
   const codes = codesForPubs(universe.map((id) => ({ id, name: resolveStop(state, id).name })));
-  $('#rank-ab').innerHTML = rankPanelHtml(universe);
+  $('#rank-ab').innerHTML = rankPanelHtml();
   $('#rank-matrix').innerHTML = rankMatrixHtml(universe, codes);
   $('#rank-list').innerHTML = rankListHtml(universe);
   // -- the hint --
@@ -3189,9 +3188,8 @@ function drawRankChart(bs, universe, codes) {
 
 // v0.7.0: the graph's interaction — SVG nodes are real elements, so tap/hover
 // work through event delegation on the wrap (which survives each redraw). Tap a
-// node → load it into A/B; hover → the #rank-tip record. The A/B selects and the
-// Visited-only toggle are 'change' events, delegated on the rank view (the
-// selects are re-rendered each time; the toggle is stable).
+// node → load it into A/B; hover → the #rank-tip record. The Visited-only toggle
+// is a 'change' event, delegated on the rank view (the toggle is stable).
 {
   const wrap = $('#rank-chart-wrap');
   const tip = $('#rank-tip');
@@ -3237,9 +3235,9 @@ function drawRankChart(bs, universe, codes) {
   });
   $('#rank-view').addEventListener('change', (e) => {
     const t = e.target;
-    if (t.id === 'rank-sel-a') { rankA = t.value || null; render(); }
-    else if (t.id === 'rank-sel-b') { rankB = t.value || null; render(); }
-    else if (t.id === 'rank-visited-only') { state.rankVisitedOnly = t.checked; save(); render(); }
+    // v0.10.4 item 1: the A/B selects are gone (pair loading is tap-to-load) —
+    // only the Visited-only toggle remains here.
+    if (t.id === 'rank-visited-only') { state.rankVisitedOnly = t.checked; save(); render(); }
   });
 }
 
