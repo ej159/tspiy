@@ -3002,7 +3002,8 @@ function renderRankView() {
 // band column (bandSlots — pure, tested). A d3-force simulation settles the
 // nodes elastically around those slots: forceX/forceY hold the banding
 // (topological honesty — nodes never leave their column), forceLink tugs the
-// win arrows weakly, forceCollide + a gentle forceManyBody keep it airy. EVERY
+// win arrows weakly, forceCollide + forceManyBody keep it airy (v0.10.4:
+// stronger repulsion — see the force block). EVERY
 // win is an arrow between ANY two bands (winArrows); a contradiction is dashed;
 // a tie draws nothing. Unranked pubs wait muted in the trailing band (they
 // DRIFT into a ranked band on the reheat when compared). The current stop wears
@@ -3181,15 +3182,22 @@ function drawRankChart(bs, universe, codes) {
 
   // -- the elastic simulation: the band columns (forceX) + the fan slots
   // (forceY) hold the CONFIRMED banding; the weak link tug, the collide and
-  // the gentle charge are the physics. Reheat on a structural change (a new
+  // the charge are the physics. v0.10.4 item 3: MORE SPREAD — the charge is
+  // stronger (−90, still bounded at 240px so nothing is flung across the
+  // canvas) and the collide is a HARD minimum spacing (radius R+10 = 19, so
+  // 38px centre-to-centre, strength 1 — no more soft overlaps). The pins stay
+  // the dominant position-holding force (a node 40px off-target feels ~17×
+  // more pin than charge), so banding and the top-to-bottom fan order hold;
+  // they are raised a touch (0.12→0.16, 0.1→0.13) to keep columns crisp
+  // against the stronger repulsion. Reheat on a structural change (a new
   // answer re-layouts — confirmed); dormant when nothing changed. Alpha decay
   // stops it when settled; a node drag reheats it (below).
   const sim = d3.forceSimulation(nodes)
-    .force('x', d3.forceX((d) => d.targetX).strength(0.12))
-    .force('y', d3.forceY((d) => d.targetY).strength(0.1))
+    .force('x', d3.forceX((d) => d.targetX).strength(0.16))
+    .force('y', d3.forceY((d) => d.targetY).strength(0.13))
     .force('link', d3.forceLink(links).id((d) => d.id).strength(0.04).distance(70))
-    .force('collide', d3.forceCollide(RANK_NODE_R + 6).strength(0.85))
-    .force('charge', d3.forceManyBody().strength(-40).distanceMax(240))
+    .force('collide', d3.forceCollide(RANK_NODE_R + 10).strength(1))
+    .force('charge', d3.forceManyBody().strength(-90).distanceMax(240))
     .velocityDecay(0.42)
     .alpha(prev && prev.sig === sig ? 0 : 0.6)
     .on('tick', ticked);
