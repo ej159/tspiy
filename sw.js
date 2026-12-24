@@ -3,7 +3,7 @@
 // already cached by js/matrix.js under its own localStorage keys).
 // Bump CACHE when the shell changes so clients pick up updates.
 
-const CACHE = 'tspiy-v42';
+const CACHE = 'tspiy-v43';
 
 const SHELL = [
   './',
@@ -28,6 +28,7 @@ const SHELL = [
   './js/abbr.js', // v0.9.0 item 1: deterministic pub abbreviation codes
   './manifest.json',
   './icon.svg',
+  './icon-180.png', // v0.9.1: iOS apple-touch-icon (iOS ignores SVG touch icons)
 ];
 
 // v0.4.12: ONE flaky fetch must never block an update forever — the old
