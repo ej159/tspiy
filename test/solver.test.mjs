@@ -36,7 +36,7 @@ import {
   pairKey, validComparison, recordComparison, undoComparison, deriveOrder, nextPair, prefScore,
 } from '../js/ranking.js';
 import {
-  LOCK_MARGIN, pubStats, pairLocks, bands, winArrows,
+  LOCK_MARGIN, pubStats, pairLocks, bands, winArrows, bandSlots,
 } from '../js/rankinggraph.js';
 import { buildTourExport, parseTourImport, applyTourImport, TOUR_SCHEMA } from '../js/tourfile.js';
 import { matchCandidate, nameScore, tokenizeName, MIN_SCORE } from '../js/placematch.js';
@@ -3863,6 +3863,63 @@ ok('simulation: adaptive sessions build the hidden total order within a small bu
   }
   assert.deepStrictEqual(deriveOrder(st.visitedIds, st.comparisons), truth, 'exact total order from ≤3 questions per alarm');
   assert.ok(questions <= 11, 'question count ' + questions + ' — adaptive, not brute force');
+});
+
+// ---- v0.10.0 item 2: bandSlots — the d3 graph's slot geometry (pure) ---------
+console.log('rankinggraph.js: v0.10.0 bandSlots — slot targets for the d3 force graph');
+ok('bandSlots — empty and garbage bands → empty nodes and columns', () => {
+  assert.deepStrictEqual(bandSlots([], 640, 400), { nodes: [], bandX: [] });
+  assert.deepStrictEqual(bandSlots(null, 640, 400), { nodes: [], bandX: [] });
+});
+ok('bandSlots — one entry per pub, in band order; band index + unranked flag ride along', () => {
+  const bs = [
+    { pubs: ['a', 'b'], unranked: false },
+    { pubs: ['c'], unranked: false },
+    { pubs: ['d', 'e'], unranked: true },
+  ];
+  const { nodes } = bandSlots(bs, 640, 400);
+  assert.deepStrictEqual(nodes.map((n) => n.id), ['a', 'b', 'c', 'd', 'e']);
+  assert.deepStrictEqual(nodes.map((n) => n.band), [0, 0, 1, 2, 2]);
+  assert.deepStrictEqual(nodes.map((n) => n.unranked), [false, false, false, true, true]);
+});
+ok('bandSlots — columns strictly increase (best left); a single band centres the plot', () => {
+  const bs = [
+    { pubs: ['a'], unranked: false },
+    { pubs: ['b'], unranked: false },
+    { pubs: ['c'], unranked: false },
+  ];
+  const { bandX } = bandSlots(bs, 640, 400);
+  assert.ok(bandX[0] < bandX[1] && bandX[1] < bandX[2], 'columns increase left → right');
+  const one = bandSlots([{ pubs: ['a'], unranked: false }], 640, 400);
+  assert.strictEqual(one.bandX.length, 1);
+  assert.ok(Math.abs(one.bandX[0] - 320) < 1e-9, 'a single band centres');
+});
+ok('bandSlots — fan slots evenly spaced top → bottom, every node inside the padding', () => {
+  const { nodes } = bandSlots([{ pubs: ['a', 'b', 'c', 'd'], unranked: false }], 640, 400);
+  const ys = nodes.map((n) => n.y);
+  assert.ok(ys.every((y, i) => i === 0 || y > ys[i - 1]), 'top → bottom in pub order');
+  const gaps = ys.slice(1).map((y, i) => y - ys[i]);
+  assert.ok(gaps.every((g) => Math.abs(g - gaps[0]) < 1e-9), 'even spacing');
+  for (const n of nodes) {
+    assert.ok(n.x >= 40 && n.x <= 600, `x ${n.x} inside padding`);
+    assert.ok(n.y >= 24 && n.y <= 356, `y ${n.y} inside padding`);
+  }
+});
+ok('bandSlots — custom padding respected; deterministic; feeds end-to-end from bands()', () => {
+  const bs = [{ pubs: ['a', 'b'], unranked: false }];
+  const pad = { left: 100, right: 100, top: 50, bottom: 50 };
+  const r1 = bandSlots(bs, 800, 500, pad);
+  assert.deepStrictEqual(r1, bandSlots(bs, 800, 500, pad), 'deterministic');
+  assert.ok(r1.nodes.every((n) => n.x >= 100 && n.x <= 700 && n.y >= 50 && n.y <= 450));
+  // end to end: one weak win (no lock) → both compared pubs share band 0;
+  // the never-compared pub waits, muted, in the trailing unranked band.
+  const comparisons = [{ a: 'p1', b: 'p2', win: 'a' }];
+  const layout = bandSlots(bands(comparisons, ['p1', 'p2', 'p3']), 640, 400);
+  assert.strictEqual(layout.nodes.length, 3);
+  assert.strictEqual(layout.nodes.find((n) => n.id === 'p3').unranked, true);
+  assert.strictEqual(layout.nodes.find((n) => n.id === 'p3').band, 1, 'unranked rides last');
+  assert.ok(layout.nodes.filter((n) => !n.unranked).every((n) => n.band === 0));
+  assert.ok(layout.bandX[0] < layout.bandX[1], 'ranked column left of the unranked one');
 });
 
 console.log('placematch.js: v0.8.0 pub↔candidate matching (pure)');

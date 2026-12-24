@@ -35,7 +35,7 @@ import { journeyLog, crawlStats, travelledLegs, buildJourneyJson, buildJourneyGp
 import {
   recordComparison, undoComparison, deriveOrder, nextPair, pairKey, validComparison, prefScore,
 } from './ranking.js';
-import { bands, winArrows, pubStats } from './rankinggraph.js'; // v0.7.0: the ranking graph layer (bands + win arrows over the engine)
+import { bands, winArrows, pubStats, bandSlots } from './rankinggraph.js'; // v0.7.0: the ranking graph layer (bands + win arrows over the engine); v0.10.0: bandSlots — the d3 graph's deterministic slot targets
 import { codesForPubs } from './abbr.js'; // v0.9.0: deterministic pub codes for the Rank tab's matrix axes + graph nodes
 import { ensureRatings, ratingsEntry } from './placeratings.js'; // v0.8.0: Google ratings — session cache + lazy fetch
 import { launchConfetti } from './confetti.js';
@@ -70,6 +70,15 @@ let matrixHint = null;      // visible "OSRM slow — using straight-line estima
 let selectedPoiId = null;   // on-crawl: pub picked for the Location card
 let rankA = null;           // v0.7.0: A/B selector — the LEFT pub of the pending comparison (or null)
 let rankB = null;           // v0.7.0: A/B selector — the RIGHT pub (or null)
+// v0.10.0 item 2: the d3 ranking graph's live state — { sim, sig, svgSel, zoom,
+// posById } while a chart is drawn, null otherwise. ONE simulation at a time:
+// every redraw stops the previous one (no leaked timers). sig = the structural
+// fingerprint (bands + arrows) — it changes on a new answer (reheat) and not
+// on an A/B toggle (dormant). rankLastDragEnd: d3 suppresses the click that
+// follows a MOUSE drag itself, but a TOUCH drag can still fire one — the click
+// handler ignores any click this close after a drag ends (tap-to-load guard).
+let rankChart = null;
+let rankLastDragEnd = 0;
 let crawlStartMinutes = nowMinutes(); // crawl start time (default: now, editable)
 let lastPlan = null;        // v0.4.2: the last Plan tour's report (transient):
                             // { droppedIds, reason, violation, feasible, fellBack } —
@@ -149,9 +158,16 @@ $('#radius-slider').addEventListener('input', (e) => {
 $('#mode-planner').addEventListener('click', () => setMode('planner'));
 $('#mode-oncrawl').addEventListener('click', () => setMode('oncrawl'));
 $('#mode-rank').addEventListener('click', () => setMode('rank')); // v0.7.0 item 1: the always-available Rank tab
-// v0.7.0: the ranking graph is SVG with a fixed viewBox — it scales to the card
-// on its own, so there is NO resize re-render (the v0.7.0-item-2 canvas needed
-// one; the SVG does not).
+// v0.10.0 item 2: the graph's canvas is now PIXEL-sized (d3-zoom's pointer maths
+// is exact only at 1:1), so a resize re-renders while the Rank view is up —
+// debounced. Node positions seed from the previous layout (elastic continuity)
+// and the zoom transform lives on the svg element, so both survive the redraw.
+let rankResizeTimer = null;
+window.addEventListener('resize', () => {
+  if (state.mode !== 'rank' || !rankChart) return;
+  clearTimeout(rankResizeTimer);
+  rankResizeTimer = setTimeout(() => { render(); }, 250);
+});
 $('#pub-search').addEventListener('input', (e) => {
   pubFilter = e.target.value;
   render();
@@ -2936,16 +2952,37 @@ function renderRankView() {
   drawRankChart(bs, universe, codes);
 }
 
-// v0.7.0: the ranking GRAPH — hand-rolled SVG (no d3). One node per pub, x =
-// band (best left), y = fanned within the band; EVERY win is an arrow between the
-// winner's and loser's nodes (js/rankinggraph.js winArrows) — ANY two bands, not
-// just adjacent. A win that contradicts the consensus order is DASHED; a tie
-// draws nothing. No confidence layer (the spec dropped it). Tap a node → load it
-// into A/B; hover → the #rank-tip record. A fixed viewBox scales the graph to the
-// card width, so no resize re-render is needed. The pure data (bands/winArrows)
-// is unit-tested in Node — only the pixels live here. v0.9.0 item 1: each node
-// wears its derived pub code (js/abbr.js) beside the circle; the tooltip adds
-// the stop number to the full name.
+// v0.10.0 item 2: the ranking GRAPH — d3 (user-authorised 2026-12-24; the ONE
+// dependency exception — pinned CDN script in index.html, Leaflet-style, no
+// bundler). A rebuild of the v0.7.0 hand-rolled SVG: same semantics, bigger
+// canvas, zoomable, elastic physics.
+//
+// TOPOLOGY stays CONFIRMED (2026-12-22): bands are columns, best left
+// (js/rankinggraph.js bands()); every node has a deterministic fan slot in its
+// band column (bandSlots — pure, tested). A d3-force simulation settles the
+// nodes elastically around those slots: forceX/forceY hold the banding
+// (topological honesty — nodes never leave their column), forceLink tugs the
+// win arrows weakly, forceCollide + a gentle forceManyBody keep it airy. EVERY
+// win is an arrow between ANY two bands (winArrows); a contradiction is dashed;
+// a tie draws nothing. Unranked pubs wait muted in the trailing band (they
+// DRIFT into a ranked band on the reheat when compared). The current stop wears
+// a green ring. Tap a node → load into A/B (delegation below); hover → the
+// #rank-tip record.
+//
+// ZOOM/PAN: d3-zoom on the svg (wheel + pinch + drag), 0.5–8×, reset control
+// top-right. The svg element PERSISTS across redraws so the zoom transform
+// survives; its contents are rebuilt. NODE DRAG: d3-drag (fx/fy pin + reheat,
+// elastic snap-back on release); d3-drag's consumed events stop propagation so
+// a node drag never pans the zoom, and d3 suppresses the click that follows a
+// mouse drag (rankLastDragEnd guards the touch click-emulation case).
+//
+// LIFECYCLE: ONE simulation at a time — every redraw stops the previous (no
+// leaked timers). It REHEATS (alpha 0.6) only when the structure changes (a new
+// answer — the confirmed "re-layout per answer"); an A/B toggle or a check-in
+// ring move leaves it DORMANT (no pointless wobble). Alpha decay stops it when
+// settled. The pixels live here; bands/winArrows/bandSlots are unit-tested.
+const RANK_NODE_R = 9;
+
 function drawRankChart(bs, universe, codes) {
   const card = $('#rank-chart-card');
   const wrap = $('#rank-chart-wrap');
@@ -2954,17 +2991,12 @@ function drawRankChart(bs, universe, codes) {
   const ranked = bs.some((b) => !b.unranked);
   card.hidden = !ranked;
   const host = $('#rank-chart-svg');
-  if (!ranked) { host.innerHTML = ''; return; }
-  const W = 640;
-  const H = 300;
-  const padL = 34;
-  const padR = 34;
-  const padT = 20;
-  const padB = 34;
-  const plotW = W - padL - padR;
-  const plotH = H - padT - padB;
-  const n = bs.length;
-  const bandX = (i) => (n === 1 ? W / 2 : padL + ((i + 0.5) * plotW) / n);
+  if (!ranked) {
+    if (rankChart && rankChart.sim) rankChart.sim.stop(); // no orphan timer
+    rankChart = null;
+    host.innerHTML = '';
+    return;
+  }
   // Theme colours from the CSS tokens — one source of truth, no duplicates.
   const css = getComputedStyle(document.documentElement);
   const col = (name, fb) => (css.getPropertyValue(name) || '').trim() || fb;
@@ -2972,65 +3004,187 @@ function drawRankChart(bs, universe, codes) {
   const C_MUTED = col('--muted', '#9a9ab0');
   const C_GREEN = col('--green', '#58c98a');
   const C_CARD = col('--card', '#232338');
-  // -- nodes: one per pub, fanned down the band's column --
-  const nodeOf = new Map();
-  const nodes = [];
-  bs.forEach((band, i) => {
-    const m = band.pubs.length;
-    band.pubs.forEach((id, j) => {
-      const s = pubStats(state.comparisons, id);
-      const nd = {
-        id, x: bandX(i), y: padT + ((j + 0.5) * plotH) / m, r: 8,
-        name: resolveStop(state, id).name, w: s.w, l: s.l, t: s.t, unranked: band.unranked,
-      };
-      nodes.push(nd);
-      nodeOf.set(id, nd);
-    });
+
+  // -- canvas: the card's full width, the wrap's generous height (CSS
+  // min-height). PIXEL-sized (no viewBox) — d3-zoom's pointer maths is exact
+  // only at 1:1; a window resize redraws (debounced, listener below).
+  const W = Math.max(280, host.clientWidth || 640);
+  const H = Math.max(320, wrap.clientHeight || 480);
+
+  const arrows = winArrows(state.comparisons, universe);
+  // The structural fingerprint: bands + arrows. Changed → reheat; same →
+  // dormant (an A/B toggle must not wobble the graph).
+  const sig = JSON.stringify({
+    b: bs.map((x) => x.pubs),
+    a: arrows.map((x) => [x.a, x.b, x.winner, x.dashed ? 1 : 0]),
   });
-  // -- arrows: every win, winner → loser; dashed when it contradicts --
-  let arrows = '';
-  for (const ar of winArrows(state.comparisons, universe)) {
-    const A = nodeOf.get(ar.winner);
-    const B = nodeOf.get(ar.winner === ar.a ? ar.b : ar.a);
-    if (!A || !B) continue;
-    const dx = B.x - A.x;
-    const dy = B.y - A.y;
+  const prev = rankChart;
+  if (prev && prev.sim) prev.sim.stop(); // ONE simulation at a time — no leak
+
+  // -- nodes: the PURE slot targets, seeded from the previous positions
+  // (elastic continuity — a redraw never re-scatters); a brand-new pub gets a
+  // small jitter so collide can settle it in.
+  const { nodes: slots, bandX } = bandSlots(bs, W, H);
+  const stopNum = new Map(universe.map((id, i) => [id, i + 1]));
+  const cur = state.checkIn && state.checkIn.id;
+  const nodes = slots.map((s) => {
+    const old = prev && prev.posById.get(s.id);
+    const st = pubStats(state.comparisons, s.id);
+    return {
+      id: s.id, band: s.band, unranked: s.unranked,
+      targetX: s.x, targetY: s.y,
+      x: old ? old.x : s.x + (Math.random() - 0.5) * 16,
+      y: old ? old.y : s.y + (Math.random() - 0.5) * 16,
+      name: resolveStop(state, s.id).name,
+      code: codes.get(s.id) || '',
+      num: stopNum.get(s.id) || '',
+      w: st.w, l: st.l, t: st.t,
+    };
+  });
+  const nodeById = new Map(nodes.map((n) => [n.id, n]));
+  // -- links: every win record, winner → loser (forceLink resolves the ids).
+  const links = [];
+  for (const ar of arrows) {
+    const target = ar.winner === ar.a ? ar.b : ar.a;
+    if (nodeById.has(ar.winner) && nodeById.has(target)) {
+      links.push({ source: ar.winner, target, dashed: ar.dashed });
+    }
+  }
+
+  // -- SVG: the element persists (the zoom transform lives ON it and survives
+  // a redraw); everything inside is rebuilt.
+  let svg = host.querySelector('svg');
+  if (!svg) {
+    host.innerHTML = '';
+    svg = d3.create('svg')
+      .attr('role', 'img')
+      .attr('aria-label', 'Ranking graph — pubs by band, every win an arrow')
+      .node();
+    host.appendChild(svg);
+  }
+  const sel = d3.select(svg).attr('width', W).attr('height', H);
+  sel.selectAll('*').remove();
+  const defs = sel.append('defs');
+  for (const [id, fill] of [['ar-s', C_GREEN], ['ar-d', C_MUTED]]) {
+    defs.append('marker')
+      .attr('id', id).attr('viewBox', '0 0 10 10')
+      .attr('refX', 10).attr('refY', 5)
+      .attr('markerWidth', 4).attr('markerHeight', 4)
+      .attr('orient', 'auto')
+      .append('path').attr('d', 'M0,0 L10,5 L0,10 z').attr('fill', fill);
+  }
+  const layer = sel.append('g'); // the zoom/pan layer — everything rides it
+
+  // Band labels along the bottom (inside the layer — they pan/zoom with it).
+  layer.append('g').selectAll('text').data(bs).join('text')
+    .attr('x', (d, i) => bandX[i].toFixed(1))
+    .attr('y', H - 14)
+    .attr('text-anchor', 'middle')
+    .attr('font-size', 11)
+    .attr('fill', C_MUTED)
+    .text((d, i) => (d.unranked ? 'not ranked' : `Band ${i + 1}`));
+
+  const linkSel = layer.append('g').selectAll('line').data(links).join('line')
+    .attr('stroke', (d) => (d.dashed ? C_MUTED : C_GREEN))
+    .attr('stroke-width', 1.6)
+    .attr('stroke-dasharray', (d) => (d.dashed ? '5 4' : null))
+    .attr('marker-end', (d) => (d.dashed ? 'url(#ar-d)' : 'url(#ar-s)'));
+
+  // Nodes on top. Tap → load (the wrap delegation reads data-id); hover → the
+  // tooltip (data-name/num/w/l/t ride along — the delegation is UNCHANGED).
+  // v0.9.0: the derived code wears as the label beside the circle; the full
+  // name + stop number stay in the tooltip. v0.10.0: the current stop's green
+  // ring (the spec's keep-list).
+  const nodeSel = layer.append('g').selectAll('circle').data(nodes).join('circle')
+    .attr('r', RANK_NODE_R)
+    .attr('fill', (d) => (d.unranked ? C_MUTED : C_BLUE))
+    .attr('stroke', (d) => (d.id === cur ? C_GREEN : C_CARD))
+    .attr('stroke-width', (d) => (d.id === cur ? 2.5 : 2))
+    .attr('data-id', (d) => d.id)
+    .attr('data-name', (d) => d.name)
+    .attr('data-num', (d) => d.num)
+    .attr('data-w', (d) => d.w)
+    .attr('data-l', (d) => d.l)
+    .attr('data-t', (d) => d.t);
+
+  const codeSel = layer.append('g').selectAll('text').data(nodes).join('text')
+    .attr('font-size', 10)
+    .attr('fill', C_MUTED)
+    .attr('aria-hidden', 'true')
+    .attr('pointer-events', 'none')
+    .text((d) => d.code);
+
+  // Trim a link to the node rims so the arrowhead sits on the loser's edge
+  // (the v0.7.0 rule, now recomputed per tick — the nodes move).
+  function linkEnds(d) {
+    const dx = d.target.x - d.source.x;
+    const dy = d.target.y - d.source.y;
     const len = Math.hypot(dx, dy) || 1;
     const ux = dx / len;
     const uy = dy / len;
-    // Trim to the node rims so the arrowhead sits on the loser's edge.
-    const x1 = A.x + ux * A.r;
-    const y1 = A.y + uy * A.r;
-    const x2 = B.x - ux * B.r;
-    const y2 = B.y - uy * B.r;
-    const stroke = ar.dashed ? C_MUTED : C_GREEN;
-    const dash = ar.dashed ? ' stroke-dasharray="5 4"' : '';
-    const marker = ar.dashed ? 'url(#ar-d)' : 'url(#ar-s)';
-    arrows += `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="${stroke}" stroke-width="1.6"${dash} marker-end="${marker}"/>`;
+    return [
+      d.source.x + ux * RANK_NODE_R, d.source.y + uy * RANK_NODE_R,
+      d.target.x - ux * RANK_NODE_R, d.target.y - uy * RANK_NODE_R,
+    ];
   }
-  // -- band labels along the bottom --
-  let labels = '';
-  bs.forEach((band, i) => {
-    labels += `<text x="${bandX(i).toFixed(1)}" y="${H - 12}" text-anchor="middle" font-size="10" fill="${C_MUTED}">${esc(band.unranked ? 'not ranked' : `Band ${i + 1}`)}</text>`;
-  });
-  // -- nodes on top (tap → load, hover → tooltip; the record + stop number ride
-  // in data-*). v0.9.0 item 1: each node also wears its derived code (js/abbr.js)
-  // beside the circle — the full name stays in the tooltip. --
-  const stopNum = new Map(universe.map((id, i) => [id, i + 1]));
-  let dots = '';
-  let codeLabels = '';
-  for (const nd of nodes) {
-    dots += `<circle data-id="${esc(nd.id)}" data-name="${esc(nd.name)}" data-num="${stopNum.get(nd.id) || ''}" data-w="${nd.w}" data-l="${nd.l}" data-t="${nd.t}" `
-      + `cx="${nd.x.toFixed(1)}" cy="${nd.y.toFixed(1)}" r="${nd.r}" fill="${nd.unranked ? C_MUTED : C_BLUE}" stroke="${C_CARD}" stroke-width="2"/>`;
-    codeLabels += `<text x="${(nd.x + nd.r + 3).toFixed(1)}" y="${(nd.y + 3.5).toFixed(1)}" font-size="9" fill="${C_MUTED}" aria-hidden="true" pointer-events="none">${esc(codes.get(nd.id) || '')}</text>`;
+  function ticked() {
+    for (const el of linkSel.nodes()) {
+      const [x1, y1, x2, y2] = linkEnds(el.__data__);
+      el.setAttribute('x1', x1.toFixed(1));
+      el.setAttribute('y1', y1.toFixed(1));
+      el.setAttribute('x2', x2.toFixed(1));
+      el.setAttribute('y2', y2.toFixed(1));
+    }
+    nodeSel.attr('cx', (d) => d.x.toFixed(1)).attr('cy', (d) => d.y.toFixed(1));
+    codeSel.attr('x', (d) => (d.x + RANK_NODE_R + 3).toFixed(1)).attr('y', (d) => (d.y + 3.5).toFixed(1));
   }
-  host.innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Ranking graph — pubs by band, every win an arrow">
-    <defs>
-      <marker id="ar-s" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="4" markerHeight="4" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="${C_GREEN}"/></marker>
-      <marker id="ar-d" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="4" markerHeight="4" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="${C_MUTED}"/></marker>
-    </defs>
-    ${arrows}${labels}${dots}${codeLabels}
-  </svg>`;
+
+  // -- the elastic simulation: the band columns (forceX) + the fan slots
+  // (forceY) hold the CONFIRMED banding; the weak link tug, the collide and
+  // the gentle charge are the physics. Reheat on a structural change (a new
+  // answer re-layouts — confirmed); dormant when nothing changed. Alpha decay
+  // stops it when settled; a node drag reheats it (below).
+  const sim = d3.forceSimulation(nodes)
+    .force('x', d3.forceX((d) => d.targetX).strength(0.12))
+    .force('y', d3.forceY((d) => d.targetY).strength(0.1))
+    .force('link', d3.forceLink(links).id((d) => d.id).strength(0.04).distance(70))
+    .force('collide', d3.forceCollide(RANK_NODE_R + 6).strength(0.85))
+    .force('charge', d3.forceManyBody().strength(-40).distanceMax(240))
+    .velocityDecay(0.42)
+    .alpha(prev && prev.sig === sig ? 0 : 0.6)
+    .on('tick', ticked);
+  ticked(); // place everything now — a dormant sim never ticks
+
+  // Node drag: pin under the pointer (fx/fy), reheat so the neighbours make
+  // way, release on end — the elastic snap-back. d3-drag stops propagation of
+  // its consumed events (a node drag never pans the zoom) and suppresses the
+  // click that follows a MOUSE drag; rankLastDragEnd covers touch.
+  nodeSel.call(d3.drag()
+    .on('start', (event, d) => {
+      if (!event.active) sim.alphaTarget(0.3).restart();
+      d.fx = d.x; d.fy = d.y;
+    })
+    .on('drag', (event, d) => {
+      d.fx = event.x; d.fy = event.y;
+    })
+    .on('end', (event, d) => {
+      rankLastDragEnd = Date.now(); // the tap-to-load guard (see above)
+      if (!event.active) sim.alphaTarget(0);
+      d.fx = null; d.fy = null;
+    }));
+
+  // -- zoom/pan: wheel + pinch + drag on the svg, 0.5–8×. The transform is
+  // stored ON the svg element by d3 — it survives a redraw; re-call zoom each
+  // time (same namespaced listeners — they REPLACE, never stack) and carry
+  // the current transform onto the fresh layer.
+  const zoom = d3.zoom()
+    .scaleExtent([0.5, 8])
+    .on('zoom', (event) => layer.attr('transform', event.transform));
+  sel.call(zoom);
+  sel.on('dblclick.zoom', null); // a double-tap on a node is two loads, not a zoom
+  layer.attr('transform', d3.zoomTransform(svg));
+
+  rankChart = { sim, sig, svgSel: sel, zoom, posById: new Map(nodes.map((n) => [n.id, n])) };
 }
 
 // v0.7.0: the graph's interaction — SVG nodes are real elements, so tap/hover
@@ -3070,8 +3224,16 @@ function drawRankChart(bs, universe, codes) {
     if (e.target.closest && e.target.closest('circle[data-id]')) tip.hidden = true;
   });
   wrap.addEventListener('click', (e) => {
+    if (Date.now() - rankLastDragEnd < 400) return; // a drag's trailing tap, not a load
     const c = e.target.closest && e.target.closest('circle[data-id]');
     if (c) rankToggleLoad(c.dataset.id);
+  });
+  // v0.10.0 item 2: reset zoom — the transform lives on the svg element and
+  // survives redraws. INSTANT (no tween): a redraw mid-tween would keep
+  // dispatching into a detached layer and freeze the visible zoom.
+  $('#rank-zoom-reset').addEventListener('click', () => {
+    if (!rankChart) return;
+    rankChart.svgSel.call(rankChart.zoom.transform, d3.zoomIdentity);
   });
   $('#rank-view').addEventListener('change', (e) => {
     const t = e.target;

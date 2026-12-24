@@ -303,9 +303,10 @@
           <h2>Ranking graph</h2>
           <div id="rank-chart-wrap">
             <div id="rank-chart-svg"></div>
+            <button id="rank-zoom-reset" type="button" aria-label="Reset zoom" title="Reset zoom">1:1</button>
             <div id="rank-tip" hidden></div>
           </div>
-          <div class="hint">left = best · every win is an arrow · dashed = contradicts the consensus</div>
+          <div class="hint">left = best · every win is an arrow · dashed = contradicts the consensus · scroll/pinch to zoom, drag nodes</div>
         </div>
         <div class="hint" id="rank-hint"></div>
       </div>
@@ -313,6 +314,7 @@
   </main>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://unpkg.com/d3@7.9.2/dist/d3.min.js"></script>
     <script type="module" src="js/app.js"></script>
 </body>
 </html>

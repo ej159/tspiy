@@ -189,3 +189,38 @@ export function winArrows(comparisons, ids = null) {
   }
   return out;
 }
+
+/**
+ * v0.10.0 item 2: deterministic SLOT TARGETS for the d3 force graph — one
+ * {x, y} per pub: x = its band's column centre (bands run left → right, best
+ * first — the CONFIRMED v0.7.0 layout, kept), y = its evenly spaced fan slot
+ * inside the band (order preserved top → bottom). The simulation seeds from
+ * these and settles elastically around them (forceX/forceY targets); the
+ * renderer owns the pixels. `bs` is a bands() result; `padding` may override
+ * { left, right, top, bottom } (defaults mirror the v0.7.0 chart's margins).
+ * Pure geometry — Node-testable, like the rest of this module.
+ */
+export function bandSlots(bs, width, height, padding = {}) {
+  const pad = { left: 40, right: 40, top: 24, bottom: 44, ...padding };
+  const n = Array.isArray(bs) ? bs.length : 0;
+  const plotW = Math.max(1, width - pad.left - pad.right);
+  const plotH = Math.max(1, height - pad.top - pad.bottom);
+  const nodes = [];
+  const bandX = [];
+  for (let i = 0; i < n; i++) {
+    const x = n === 1 ? pad.left + plotW / 2 : pad.left + ((i + 0.5) * plotW) / n;
+    bandX.push(x);
+    const pubs = (bs[i] && bs[i].pubs) || [];
+    const m = pubs.length;
+    pubs.forEach((id, j) => {
+      nodes.push({
+        id,
+        band: i,
+        unranked: !!(bs[i] && bs[i].unranked),
+        x,
+        y: pad.top + ((j + 0.5) * plotH) / m,
+      });
+    });
+  }
+  return { nodes, bandX };
+}

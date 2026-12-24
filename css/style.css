@@ -216,12 +216,28 @@ main {
   font-variant-numeric: tabular-nums;
 }
 
-/* v0.7.0: the ranking graph — hand-rolled SVG. The wrap is the tooltip's
-   positioning context; the SVG scales to the card via its viewBox (no inline
-   width), so no resize re-render is needed. */
-#rank-chart-wrap { position: relative; }
-#rank-chart-svg svg { display: block; width: 100%; height: auto; touch-action: manipulation; }
+/* v0.10.0 item 2: the ranking graph — d3. The wrap is the tooltip's
+   positioning context AND the canvas height budget: the SVG is pixel-sized to
+   it (d3-zoom's pointer maths is exact only at 1:1), so a generous min-height
+   IS the "bigger canvas". touch-action: none lets d3 receive pinch/drag
+   gestures instead of the browser stealing them as page scrolls/zooms. */
+#rank-chart-wrap { position: relative; min-height: 60vh; }
+#rank-chart-svg svg { display: block; width: 100%; height: auto; touch-action: none; }
 #rank-chart-svg circle { cursor: pointer; }
+#rank-zoom-reset {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 6;
+  background: var(--card-2);
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+#rank-zoom-reset:active { color: var(--text); }
 #rank-tip {
   position: absolute;
   transform: translate(-50%, -100%);
